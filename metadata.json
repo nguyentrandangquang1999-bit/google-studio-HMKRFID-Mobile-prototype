@@ -1,0 +1,6 @@
+{
+  "name": "HMK RFID Mobile",
+  "description": "Functional Mobile App Prototype Foundation for HMK RFID Warehouse Operations",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

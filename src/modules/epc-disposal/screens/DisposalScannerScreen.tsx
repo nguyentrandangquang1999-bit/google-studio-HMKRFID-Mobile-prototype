@@ -1,0 +1,604 @@
+import {
+  AlertCircle,
+  ChevronDown,
+  ChevronUp,
+  Loader2,
+  Play,
+  Plus,
+  Square,
+} from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ModuleRouteRendererProps } from '../../../app/Router';
+import { AppHeader } from '../../../components/shared/AppHeader';
+import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import {
+  ScannerMode,
+  ScanSessionState,
+} from '../../../services/scanner/scannerContracts';
+import { scanSimulationService } from '../../../services/scanner/scanSimulationService';
+import { TransferConfirmationDialog } from '../../transfer-out/components/TransferConfirmationDialog';
+import { DisposalScanEpcCard } from '../components/DisposalScanEpcCard';
+import { ValidOnlyRecordingDialog } from '../components/ValidOnlyRecordingDialog';
+import { P7_ROUTE_PATHS } from '../p7Routes';
+import { validateDisposalScanBatch } from '../services/disposalEpcValidator';
+import {
+  buildP7ScanScenarios,
+  P7ScanScenarioId,
+} from '../services/disposalFixtureProvider';
+import { useEpcDisposal } from '../state/EpcDisposalContext';
+
+/**
+ * P7 RFID EPC Disposal Scanner Screen — Sources 2885:124, 2885:169, 2885:271, 2885:376 (02/06 REMASTERED).
+ * - Uses shared ScanSimulationService (IDLE / SCANNING / PAUSED / STOPPED / CANCELLED).
+ * - Classifies every EPC live during capture (NO 29/04 post-scan grouped result tabs).
+ * - Ghi nhận ({validCount} EPC):
+ *   Case A (all valid) -> persists DRAFT directly and opens Detail.
+ *   Case B (mixed valid + invalid) -> opens ValidOnlyRecordingDialog (2885:376).
+ *   Case C (0 valid) -> disabled, never creates an empty draft.
+ */
+export const DisposalScannerScreen: React.FC<ModuleRouteRendererProps> = ({
+  activeWarehouse,
+  onNavigate,
+  onBack,
+}) => {
+  const {
+    dataset,
+    recordScanIntoNewDraft,
+    setHasPendingScanAttempt,
+  } = useEpcDisposal();
+
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [sessionState, setSessionState] = useState<ScanSessionState>(
+    ScanSessionState.IDLE
+  );
+  const [capturedRawCodes, setCapturedRawCodes] = useState<string[]>([]);
+  const [selectedScenarioId, setSelectedScenarioId] =
+    useState<P7ScanScenarioId>(P7ScanScenarioId.P7_DEFAULT_MIXED);
+  const [simToolsExpanded, setSimToolsExpanded] = useState(false);
+  const [manualEpcInput, setManualEpcInput] = useState('');
+  const [validOnlyDialogOpen, setValidOnlyDialogOpen] = useState(false);
+  const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [isRecording, setIsRecording] = useState(false);
+
+  const timersRef = useRef<number[]>([]);
+  const recordingRequestIdRef = useRef<string | null>(null);
+
+  const scenarios = useMemo(
+    () => buildP7ScanScenarios(dataset, activeWarehouse.id),
+    [dataset, activeWarehouse.id]
+  );
+
+  const selectedScenario = useMemo(
+    () =>
+      scenarios.find((s) => s.id === selectedScenarioId) ?? scenarios[0],
+    [scenarios, selectedScenarioId]
+  );
+
+  // Create shared scanner session on mount; clean up timers & session on unmount
+  useEffect(() => {
+    const created = scanSimulationService.createSession({
+      moduleId: 'P7',
+      mode: ScannerMode.RFID,
+      warehouseId: activeWarehouse.id,
+    });
+    setSessionId(created.sessionId);
+    setSessionState(created.state);
+
+    const unsubscribe = scanSimulationService.subscribe((session, events) => {
+      if (session.sessionId !== created.sessionId) return;
+      setSessionState(session.state);
+      setCapturedRawCodes(events.map((e) => e.rawValue));
+    });
+
+    return () => {
+      timersRef.current.forEach((id) => window.clearTimeout(id));
+      timersRef.current = [];
+      unsubscribe();
+      const latest = scanSimulationService.getSession(created.sessionId);
+      if (
+        latest &&
+        latest.state !== ScanSessionState.STOPPED &&
+        latest.state !== ScanSessionState.CANCELLED
+      ) {
+        try {
+          scanSimulationService.cancel(created.sessionId);
+        } catch {
+          // Session already terminal
+        }
+      }
+      setHasPendingScanAttempt(false);
+    };
+  }, [activeWarehouse.id, setHasPendingScanAttempt]);
+
+  // Keep global navigation guard synchronized with live scan capture state
+  useEffect(() => {
+    const hasPending =
+      sessionState === ScanSessionState.SCANNING ||
+      capturedRawCodes.length > 0;
+    setHasPendingScanAttempt(hasPending);
+  }, [sessionState, capturedRawCodes.length, setHasPendingScanAttempt]);
+
+  // Live classification & deduplication against current SharedDomainDataset
+  const batchValidation = useMemo(
+    () =>
+      validateDisposalScanBatch(
+        dataset,
+        capturedRawCodes,
+        activeWarehouse.id
+      ),
+    [dataset, capturedRawCodes, activeWarehouse.id]
+  );
+
+  const clearScheduledInjections = () => {
+    timersRef.current.forEach((id) => window.clearTimeout(id));
+    timersRef.current = [];
+  };
+
+  const scheduleScenarioStream = (activeSessionId: string, codes: string[]) => {
+    clearScheduledInjections();
+    if (codes.length === 0) return;
+
+    codes.forEach((code, idx) => {
+      const timerId = window.setTimeout(() => {
+        const current = scanSimulationService.getSession(activeSessionId);
+        if (!current || current.state !== ScanSessionState.SCANNING) return;
+        try {
+          scanSimulationService.injectScanEvent({
+            sessionId: activeSessionId,
+            rawValue: code,
+            signalStrength: -48 - (idx % 5) * 3,
+          });
+        } catch {
+          // Ignore if session transitioned concurrently
+        }
+      }, 180 + idx * 210);
+      timersRef.current.push(timerId);
+    });
+  };
+
+  const handleToggleScan = () => {
+    if (!sessionId) return;
+    setErrorBanner(null);
+
+    if (sessionState === ScanSessionState.IDLE) {
+      scanSimulationService.start(sessionId);
+      if (selectedScenario?.available && selectedScenario.epcCodes.length > 0) {
+        scheduleScenarioStream(sessionId, selectedScenario.epcCodes);
+      }
+      return;
+    }
+
+    if (sessionState === ScanSessionState.SCANNING) {
+      clearScheduledInjections();
+      scanSimulationService.pause(sessionId);
+      return;
+    }
+
+    if (sessionState === ScanSessionState.PAUSED) {
+      scanSimulationService.resume(sessionId);
+      // Inject remaining scenario codes not yet emitted if user resumes
+      if (selectedScenario?.available && selectedScenario.epcCodes.length > 0) {
+        const existingNormalized = new Set(
+          capturedRawCodes.map((c) => c.trim().toUpperCase())
+        );
+        const remaining = selectedScenario.epcCodes.filter(
+          (code) => !existingNormalized.has(code.trim().toUpperCase())
+        );
+        if (remaining.length > 0) {
+          scheduleScenarioStream(sessionId, remaining);
+        }
+      }
+    }
+  };
+
+  const handleManualInject = () => {
+    const trimmed = manualEpcInput.trim();
+    if (!trimmed || !sessionId) return;
+    setErrorBanner(null);
+
+    const current = scanSimulationService.getSession(sessionId);
+    if (!current) return;
+
+    if (current.state === ScanSessionState.IDLE) {
+      scanSimulationService.start(sessionId);
+    } else if (current.state === ScanSessionState.PAUSED) {
+      scanSimulationService.resume(sessionId);
+    }
+
+    const latest = scanSimulationService.getSession(sessionId);
+    if (latest?.state === ScanSessionState.SCANNING) {
+      scanSimulationService.injectScanEvent({
+        sessionId,
+        rawValue: trimmed,
+        signalStrength: -45,
+      });
+      scanSimulationService.pause(sessionId);
+      setManualEpcInput('');
+    }
+  };
+
+  const executeRecordDraft = () => {
+    if (isRecording) return;
+    setErrorBanner(null);
+    setValidOnlyDialogOpen(false);
+    setIsRecording(true);
+
+    try {
+      const expectedValidEpcIds = batchValidation.validItems
+        .map((item) => item.epcId)
+        .filter((id): id is string => Boolean(id));
+
+      if (!recordingRequestIdRef.current) {
+        recordingRequestIdRef.current = `P7-REC-${Date.now()}-${Math.random()
+          .toString(36)
+          .slice(2, 8)}`;
+      }
+
+      const result = recordScanIntoNewDraft({
+        rawScannedCodes: capturedRawCodes,
+        expectedValidEpcIds,
+        recordingRequestId: recordingRequestIdRef.current,
+      });
+
+      if (!result.success || !result.document) {
+        recordingRequestIdRef.current = null;
+        setErrorBanner(
+          result.errorMessage ??
+            'Không thể ghi nhận phiếu tạm xuất hủy. Vui lòng kiểm tra lại.'
+        );
+        setIsRecording(false);
+        return;
+      }
+
+      // Stop scanner session cleanly and clear pending guard synchronously before navigating
+      clearScheduledInjections();
+      if (sessionId) {
+        const latest = scanSimulationService.getSession(sessionId);
+        if (
+          latest &&
+          (latest.state === ScanSessionState.SCANNING ||
+            latest.state === ScanSessionState.PAUSED)
+        ) {
+          try {
+            scanSimulationService.stop(sessionId);
+          } catch {
+            // Already terminal
+          }
+        }
+      }
+      setHasPendingScanAttempt(false);
+      onNavigate(P7_ROUTE_PATHS.DETAIL);
+    } finally {
+      setIsRecording(false);
+    }
+  };
+
+  const handleRecordClick = () => {
+    if (
+      sessionState === ScanSessionState.SCANNING ||
+      batchValidation.validCount === 0 ||
+      isRecording
+    ) {
+      return;
+    }
+    // Case B: Mixed valid + invalid -> show Source 2885:376 Valid-Only Recording Warning Dialog
+    if (batchValidation.invalidCount > 0) {
+      setValidOnlyDialogOpen(true);
+      return;
+    }
+    // Case A: All valid -> create draft directly
+    executeRecordDraft();
+  };
+
+  const handleCancelClick = () => {
+    if (
+      capturedRawCodes.length > 0 ||
+      sessionState === ScanSessionState.SCANNING
+    ) {
+      setCancelDialogOpen(true);
+      return;
+    }
+    confirmDiscardScan();
+  };
+
+  const confirmDiscardScan = () => {
+    setCancelDialogOpen(false);
+    clearScheduledInjections();
+    if (sessionId) {
+      const latest = scanSimulationService.getSession(sessionId);
+      if (
+        latest &&
+        latest.state !== ScanSessionState.STOPPED &&
+        latest.state !== ScanSessionState.CANCELLED
+      ) {
+        try {
+          scanSimulationService.cancel(sessionId);
+        } catch {
+          // Already terminal
+        }
+      }
+    }
+    setHasPendingScanAttempt(false);
+    onNavigate(P7_ROUTE_PATHS.CREATE);
+  };
+
+  const isScanning = sessionState === ScanSessionState.SCANNING;
+  const isPaused = sessionState === ScanSessionState.PAUSED;
+  const canRecord =
+    !isScanning && batchValidation.validCount > 0 && !isRecording;
+
+  const sourceNodeId = isScanning
+    ? '2885:169'
+    : capturedRawCodes.length > 0
+      ? '2885:271'
+      : '2885:124';
+
+  return (
+    <MobileAppShell screenId="P7-DISPOSAL-SCANNER" sourceNodeId={sourceNodeId}>
+      <AppHeader
+        title="Quét EPC (Xuất hủy)"
+        variant="submenu"
+        onBack={onBack}
+        backAriaLabel="Quay lại tạo phiếu xuất hủy"
+        sourceReference={sourceNodeId}
+      />
+
+      <main className="flex-1 bg-[#F9FAFB] px-[16px] pt-[14px] pb-[144px] space-y-[14px]">
+        {/* Error / Live Drift Banner */}
+        {errorBanner && (
+          <div
+            role="alert"
+            className="rounded-[12px] bg-[#FEF2F2] border border-[#FFC9C9] px-[14px] py-[12px] flex items-start gap-[10px] text-[13px] text-[#C10007]"
+          >
+            <AlertCircle size={18} className="shrink-0 mt-[1px]" aria-hidden="true" />
+            <p className="leading-[18px]">{errorBanner}</p>
+          </div>
+        )}
+
+        {/* Trạng thái quét container (Sources 2885:124, 2885:169, 2885:271) */}
+        <section className="bg-white border border-[#E5E7EB] rounded-[12px] px-[16px] py-[12px] flex items-center justify-between gap-[10px]">
+          <span className="text-[13px] font-medium text-[#6A7282]">
+            Trạng thái quét
+          </span>
+          <div className="flex items-center gap-[8px]">
+            {isScanning ? (
+              <>
+                <Loader2
+                  size={16}
+                  className="text-[#155DFC] animate-spin"
+                  aria-hidden="true"
+                />
+                <span className="text-[13px] font-semibold text-[#155DFC]">
+                  Đang quét EPC...
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="w-[8px] h-[8px] rounded-full bg-[#00A63E]" />
+                <span className="text-[13px] font-semibold text-[#008236]">
+                  {isPaused ? 'Tạm dừng quét' : 'Sẵn sàng quét'}
+                </span>
+              </>
+            )}
+          </div>
+        </section>
+
+        {/* White Counter Card with Light-Blue Border & Embedded Scan Toggle */}
+        <section className="bg-white border border-[#BEDBFF] rounded-[14px] px-[18px] py-[20px] text-center">
+          <p className="text-[40px] font-bold leading-[46px] text-[#101828] tabular-nums">
+            {batchValidation.totalCapturedCount}
+          </p>
+          <p className="mt-[4px] text-[14px] font-medium text-[#4A5565]">
+            EPC đã quét
+          </p>
+
+          {batchValidation.totalCapturedCount > 0 && (
+            <p className="mt-[6px] text-[12px] text-[#6A7282] tabular-nums">
+              <span className="font-semibold text-[#008236]">
+                {batchValidation.validCount} hợp lệ
+              </span>
+              {' • '}
+              <span
+                className={
+                  batchValidation.invalidCount > 0
+                    ? 'font-semibold text-[#D4183D]'
+                    : 'text-[#6A7282]'
+                }
+              >
+                {batchValidation.invalidCount} lỗi
+              </span>
+            </p>
+          )}
+
+          <button
+            type="button"
+            onClick={handleToggleScan}
+            className={`mt-[18px] w-full h-[46px] rounded-[10px] text-[15px] font-semibold text-white flex items-center justify-center gap-[8px] transition-colors cursor-pointer ${
+              isScanning
+                ? 'bg-[#8B4513] hover:bg-[#73380F]'
+                : isPaused
+                  ? 'bg-[#155DFC] hover:bg-[#1447E6]'
+                  : 'bg-[#00A63E] hover:bg-[#008236]'
+            }`}
+          >
+            {isScanning ? (
+              <>
+                <Square size={16} fill="currentColor" aria-hidden="true" />
+                <span>Dừng Quét</span>
+              </>
+            ) : isPaused ? (
+              <>
+                <Play size={16} fill="currentColor" aria-hidden="true" />
+                <span>Tiếp tục Quét</span>
+              </>
+            ) : (
+              <>
+                <Play size={16} fill="currentColor" aria-hidden="true" />
+                <span>Bắt đầu Quét</span>
+              </>
+            )}
+          </button>
+        </section>
+
+        {/* Collapsible Prototype Scenario & Manual EPC Input */}
+        <section className="bg-white border border-[#E5E7EB] rounded-[12px] overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setSimToolsExpanded((prev) => !prev)}
+            className="w-full px-[14px] py-[11px] flex items-center justify-between gap-[8px] text-left hover:bg-[#F9FAFB] cursor-pointer"
+          >
+            <div className="min-w-0">
+              <p className="text-[12px] font-semibold text-[#364153]">
+                Kịch bản mô phỏng RFID
+              </p>
+              <p className="text-[12px] text-[#6A7282] truncate">
+                {selectedScenario?.label ?? 'Chọn kịch bản'}
+              </p>
+            </div>
+            {simToolsExpanded ? (
+              <ChevronUp size={16} className="text-[#6A7282] shrink-0" />
+            ) : (
+              <ChevronDown size={16} className="text-[#6A7282] shrink-0" />
+            )}
+          </button>
+
+          {simToolsExpanded && (
+            <div className="px-[14px] pb-[14px] pt-[8px] border-t border-[#F3F4F6] space-y-[12px]">
+              <div>
+                <label
+                  htmlFor="p7-scenario-select"
+                  className="block text-[12px] font-medium text-[#364153] mb-[4px]"
+                >
+                  Chọn kịch bản dữ liệu thực
+                </label>
+                <select
+                  id="p7-scenario-select"
+                  value={selectedScenarioId}
+                  onChange={(e) =>
+                    setSelectedScenarioId(e.target.value as P7ScanScenarioId)
+                  }
+                  disabled={isScanning}
+                  className="w-full h-[40px] px-[10px] rounded-[8px] border border-[#D1D5DC] bg-white text-[13px] text-[#101828]"
+                >
+                  {scenarios.map((sc) => (
+                    <option key={sc.id} value={sc.id} disabled={!sc.available}>
+                      {sc.label}
+                      {sc.available ? ` (${sc.epcCodes.length})` : ' (Trống)'}
+                    </option>
+                  ))}
+                </select>
+                {selectedScenario && (
+                  <p className="mt-[4px] text-[12px] text-[#6A7282] leading-[16px]">
+                    {selectedScenario.available
+                      ? selectedScenario.description
+                      : selectedScenario.unavailableReason}
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <label
+                  htmlFor="p7-manual-epc"
+                  className="block text-[12px] font-medium text-[#364153] mb-[4px]"
+                >
+                  Hoặc nhập mã EPC thủ công
+                </label>
+                <div className="flex items-center gap-[8px]">
+                  <input
+                    id="p7-manual-epc"
+                    type="text"
+                    value={manualEpcInput}
+                    onChange={(e) => setManualEpcInput(e.target.value)}
+                    placeholder="VD: EPC79661087 hoặc EPC-UNKNOWN-9999"
+                    className="flex-1 min-w-0 h-[40px] px-[10px] rounded-[8px] border border-[#D1D5DC] bg-white text-[13px] text-[#101828]"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleManualInject}
+                    disabled={!manualEpcInput.trim()}
+                    className={`h-[40px] px-[12px] rounded-[8px] text-[13px] font-semibold flex items-center gap-[4px] shrink-0 ${
+                      manualEpcInput.trim()
+                        ? 'bg-[#155DFC] text-white cursor-pointer'
+                        : 'bg-[#E5E7EB] text-[#99A1AF] cursor-not-allowed'
+                    }`}
+                  >
+                    <Plus size={14} aria-hidden="true" />
+                    <span>Thêm</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* Live Classified EPC List (Sources 2885:169 & 2885:271) */}
+        <section>
+          <h2 className="text-[15px] font-semibold text-[#101828] mb-[10px] tabular-nums">
+            Danh sách EPC ({batchValidation.totalCapturedCount})
+          </h2>
+
+          {batchValidation.items.length === 0 ? (
+            <div className="bg-white border border-dashed border-[#D1D5DC] rounded-[12px] px-[16px] py-[28px] text-center">
+              <p className="text-[14px] text-[#6A7282]">
+                Chưa có EPC nào được quét
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-[10px]">
+              {batchValidation.items.map((item) => (
+                <DisposalScanEpcCard key={item.epcCode} item={item} />
+              ))}
+            </div>
+          )}
+        </section>
+      </main>
+
+      {/* Sticky Footer: Stacked Ghi nhận + Hủy */}
+      <footer className="sticky bottom-0 z-20 bg-white border-t border-[#E5E7EB] px-[16px] py-[12px] space-y-[8px]">
+        <button
+          type="button"
+          onClick={handleRecordClick}
+          disabled={!canRecord}
+          className={`w-full h-[46px] rounded-[10px] text-[15px] font-semibold transition-colors tabular-nums ${
+            canRecord
+              ? 'bg-[#000000] hover:bg-[#1E2939] text-white cursor-pointer'
+              : 'bg-[#E5E7EB] text-[#99A1AF] cursor-not-allowed'
+          }`}
+        >
+          Ghi nhận ({batchValidation.validCount} EPC)
+        </button>
+
+        <button
+          type="button"
+          onClick={handleCancelClick}
+          className="w-full h-[44px] rounded-[10px] bg-white border border-[#D1D5DC] hover:bg-[#F9FAFB] text-[14px] font-semibold text-[#364153] transition-colors cursor-pointer"
+        >
+          Hủy
+        </button>
+      </footer>
+
+      {/* Valid-Only Recording Warning Dialog (Source 2885:376) */}
+      <ValidOnlyRecordingDialog
+        open={validOnlyDialogOpen}
+        validCount={batchValidation.validCount}
+        invalidCount={batchValidation.invalidCount}
+        onConfirm={executeRecordDraft}
+        onCancel={() => setValidOnlyDialogOpen(false)}
+      />
+
+      {/* Cancel Scan Confirmation Dialog */}
+      <TransferConfirmationDialog
+        open={cancelDialogOpen}
+        title="Hủy quét?"
+        description="Tất cả EPC đã quét sẽ không được ghi nhận."
+        confirmLabel="Hủy quét"
+        cancelLabel="Không"
+        confirmTone="danger"
+        buttonLayout="stacked"
+        onCancel={() => setCancelDialogOpen(false)}
+        onConfirm={confirmDiscardScan}
+      />
+    </MobileAppShell>
+  );
+};

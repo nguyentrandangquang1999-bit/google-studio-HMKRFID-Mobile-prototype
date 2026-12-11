@@ -1,0 +1,102 @@
+@import "tailwindcss";
+
+:root {
+  /* Foundation Color Tokens (Section 7.1) */
+  --color-app-background: #F9FAFB;
+  --color-surface: #FFFFFF;
+  --color-text-primary: #101828;
+  --color-text-secondary: #6A7282;
+  --color-text-label: #4A5565;
+  --color-text-muted: #99A1AF;
+  --color-border-default: #E5E7EB;
+  --color-border-input: #D1D5DC;
+  --color-primary: #2B7FFF;
+  --color-primary-light: #EFF6FF;
+  --color-success: #00A63E;
+  --color-placeholder: rgba(10, 10, 10, 0.5);
+
+  /* Desktop Presentation Wrapper Token (Section VI) */
+  --color-desktop-canvas-backdrop: #ECEEF2;
+
+  /* Submenu Semantic Accent Tokens (Sections XI & XII) */
+  --color-accent-orange-bg: #FFF7ED;
+  --color-accent-orange-fg: #F97316;
+  --color-accent-red-bg: #FEF2F2;
+  --color-accent-red-fg: #EF4444;
+
+  /* Provisional Shared Semantic Tokens (Section 7.1 — extensible for P1–P10) */
+  --color-provisional-warning: #D97706;
+  --color-provisional-warning-bg: #FFFBEB;
+  --color-provisional-error: #DC2626;
+  --color-provisional-error-bg: #FEF2F2;
+  --color-provisional-disabled: #9CA3AF;
+  --color-provisional-disabled-bg: #F3F4F6;
+  --color-provisional-info: #2B7FFF;
+  --color-provisional-info-bg: #EFF6FF;
+
+  /* Typography (Section 7.2) */
+  --font-sans: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+
+  /* Spacing Tokens (Section 7.3 — 4px base unit) */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* Radius Tokens (Section 7.4 — Updated Design default: 10px) */
+  --radius-card: 10px;
+  --radius-warehouse-card: 10px;
+  --radius-input: 10px;
+  --radius-icon: 10px;
+
+  /* Optional Legacy Original Design Radius Variants (Section 7.4) */
+  --radius-variant-original-input: 14px;
+  --radius-variant-original-card: 16px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  font-family: var(--font-sans);
+  color: var(--color-text-primary);
+  background-color: var(--color-desktop-canvas-backdrop);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  overflow-x: hidden;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+}
+
+@keyframes radar-sweep-rotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.radar-sweep-active {
+  animation: radar-sweep-rotate 2.4s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .radar-sweep-active {
+    animation: none;
+  }
+}
