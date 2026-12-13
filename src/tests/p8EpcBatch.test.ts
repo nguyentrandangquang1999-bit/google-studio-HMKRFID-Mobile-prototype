@@ -61,8 +61,9 @@ import {
   P8_ROUTE_PATHS,
   registerP8Routes,
 } from '../modules/epc-batch/p8Routes';
+import { DEFAULT_DEMO_ACTOR } from '../domain/models/permissions';
 import {
-  completeEpcBatch,
+  completeEpcBatch as rawCompleteEpcBatch,
   evaluateBatchCompletionEligibility,
 } from '../modules/epc-batch/services/batchCompletionService';
 import { calculateBatchPersistedCounters } from '../modules/epc-batch/services/batchCounterCalculator';
@@ -72,9 +73,9 @@ import {
 } from '../modules/epc-batch/services/batchFixtureProvider';
 import { evaluateBatchNavigationGuard } from '../modules/epc-batch/services/batchNavigationGuard';
 import {
-  recordBatchScanSession,
-  resolveBatchInvalidObservation,
-  startBatchReconciliation,
+  recordBatchScanSession as rawRecordBatchScanSession,
+  resolveBatchInvalidObservation as rawResolveBatchInvalidObservation,
+  startBatchReconciliation as rawStartBatchReconciliation,
 } from '../modules/epc-batch/services/batchReconciliationService';
 import {
   DEFAULT_BATCH_LIST_FILTERS,
@@ -95,6 +96,25 @@ import {
   PersistenceOutcome,
   StorageAdapter,
 } from '../services/repositories/mockRepository';
+
+// R21-F05: Legacy test harness passes explicit authorized actor
+const startBatchReconciliation: typeof rawStartBatchReconciliation = (
+  repo,
+  params
+) =>
+  rawStartBatchReconciliation(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
+const recordBatchScanSession: typeof rawRecordBatchScanSession = (
+  repo,
+  params
+) => rawRecordBatchScanSession(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
+const resolveBatchInvalidObservation: typeof rawResolveBatchInvalidObservation =
+  (repo, params) =>
+    rawResolveBatchInvalidObservation(repo, {
+      actor: DEFAULT_DEMO_ACTOR,
+      ...params,
+    });
+const completeEpcBatch: typeof rawCompleteEpcBatch = (repo, params) =>
+  rawCompleteEpcBatch(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
 
 interface TestRecord {
   id: string;

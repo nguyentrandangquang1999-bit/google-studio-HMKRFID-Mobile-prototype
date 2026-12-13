@@ -69,8 +69,27 @@ export enum P10TagValidationOutcome {
 export interface ReturnAllocationReference {
   allocationId: string;
   sourceTransferDocumentId?: string | null;
+  sourceTransferLineId?: string | null;
   skuId: string;
   allocatedQuantity: number;
+}
+
+/**
+ * Durable ledger entry recording exact consumption of a RETURN_RETAGGING allocation
+ * by a completed supplier receiving document (R21-F01).
+ */
+export interface ReturnAllocationConsumptionRecord {
+  consumptionId: string;
+  allocationId: string;
+  packingListId: string;
+  packingListLineId: string;
+  receivingDocumentId: string;
+  sourceTransferDocumentId: string;
+  sourceTransferLineId: string;
+  warehouseId: string;
+  skuId: string;
+  consumedQuantity: number;
+  consumedAt: string;
 }
 
 /**

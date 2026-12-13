@@ -58,6 +58,8 @@ export type ReceivingErrorCode =
   | 'MISSING_DISPATCH_HANDOFF'
   | 'HAS_INVALID_EPCS'
   | 'MISSING_EXPECTED_EPCS'
+  | 'UNSCANNED_EPC_STATE_CONFLICT'
+  | 'STALE_SHORTAGE_CONFIRMATION'
   | 'NO_EXPECTED_ITEMS'
   | 'PENDING_SCAN_ATTEMPT'
   | 'INVALID_NON_RFID_QUANTITY'
@@ -69,10 +71,23 @@ export type ReceivingErrorCode =
   | 'PERMISSION_DENIED'
   | 'TRANSACTION_FAILED';
 
+export interface UnscannedEpcConflict {
+  epcId: string;
+  epcCode: string;
+  expectedSkuId: string;
+  observedLifecycle: string | null;
+  observedWarehouseId: string | null;
+  observedActiveTransferId: string | null;
+  observedSkuId: string | null;
+  reason: string;
+}
+
 export interface ReceivingEligibilityResult {
   eligible: boolean;
   requiresShortageConfirmation?: boolean;
   missingExpectedEpcCount?: number;
+  shortageSignature?: string;
+  unscannedConflicts?: UnscannedEpcConflict[];
   errorCode?: ReceivingErrorCode;
   errorMessage?: string;
   revalidatedValidEpcs?: P2RecordedEpc[];
@@ -87,6 +102,7 @@ export interface ReceivingMutationResult {
   receipt?: TransferReceipt;
   errorCode?: ReceivingErrorCode;
   errorMessage?: string;
+  unscannedConflicts?: UnscannedEpcConflict[];
   refreshedValidEpcs?: P2RecordedEpc[];
   refreshedUnexpectedEligibleEpcs?: P2RecordedEpc[];
   refreshedInvalidEpcs?: P2RecordedEpc[];
@@ -415,6 +431,40 @@ export function commitP2ScanRecordBatch(
  * - Unexpected eligible EPCs (`UNEXPECTED_ELIGIBLE_*`) NEVER block completion and NEVER satisfy expected counts.
  * - Supports explicit `shortageConfirmed` partial/zero expected receipt (`0 <= validCount < expectedCount`).
  */
+/**
+ * Computes a deterministic signature of the live RFID shortage confirmation state
+ * (scanned valid EPCs + unscanned dispatched EPCs and their exact live master state).
+ * Used to reject stale shortage confirmations if underlying EPC states changed (R21-F03).
+ */
+export function buildRfidShortageSignature(
+  dataset: SharedDomainDataset,
+  doc: TransferDocument,
+  revalidatedValidEpcs: P2RecordedEpc[]
+): string {
+  const validCodes = revalidatedValidEpcs
+    .map((e) => e.epcCode.trim().toUpperCase())
+    .sort();
+  const validSet = new Set(validCodes);
+  const dispatched = doc.handoff?.dispatchedEpcs ?? [];
+  const missingTokens = dispatched
+    .filter((d) => !validSet.has(d.epcCode.trim().toUpperCase()))
+    .map((d) => {
+      const entity = dataset.epcs.find(
+        (e) =>
+          e.id === d.epcId ||
+          e.epcCode.trim().toUpperCase() === d.epcCode.trim().toUpperCase()
+      );
+      return `${d.epcCode.trim().toUpperCase()}:${entity ? `${entity.lifecycleState}@${entity.warehouseId ?? 'NULL'}@${entity.activeTransferId ?? 'NULL'}@${entity.skuId}` : 'MISSING'}`;
+    })
+    .sort();
+
+  return [
+    `TRF=${doc.id}:${doc.status}:${doc.destinationWarehouseId}`,
+    `VALID=[${validCodes.join(',')}]`,
+    `MISSING=[${missingTokens.join(',')}]`,
+  ].join('::');
+}
+
 export function evaluateRfidReceiptEligibilityAgainstDataset(
   dataset: SharedDomainDataset,
   params: {
@@ -425,6 +475,7 @@ export function evaluateRfidReceiptEligibilityAgainstDataset(
     recordedInvalidEpcs: P2RecordedEpc[];
     hasPendingScanAttempt?: boolean;
     shortageConfirmed?: boolean;
+    reviewedShortageSignature?: string;
   }
 ): ReceivingEligibilityResult {
   const {
@@ -435,6 +486,7 @@ export function evaluateRfidReceiptEligibilityAgainstDataset(
     recordedInvalidEpcs,
     hasPendingScanAttempt = false,
     shortageConfirmed = false,
+    reviewedShortageSignature,
   } = params;
 
   const { doc } = findTransferInDataset(dataset, transferId);
@@ -554,14 +606,145 @@ export function evaluateRfidReceiptEligibilityAgainstDataset(
     revalidatedInvalid
   );
 
+  // R21-F03: Revalidate EVERY unscanned expected dispatched EPC against live EPC Master
+  // before allowing shortage confirmation or completion.
+  const validCodeSet = new Set(
+    revalidatedValid.map((e) => e.epcCode.trim().toUpperCase())
+  );
+  const unscannedConflicts: UnscannedEpcConflict[] = [];
+
+  for (const expected of doc.handoff.dispatchedEpcs) {
+    const codeKey = expected.epcCode.trim().toUpperCase();
+    if (validCodeSet.has(codeKey)) continue;
+
+    const epcEntity = dataset.epcs.find(
+      (e) =>
+        e.id === expected.epcId ||
+        e.epcCode.trim().toUpperCase() === codeKey
+    );
+
+    if (!epcEntity) {
+      unscannedConflicts.push({
+        epcId: expected.epcId,
+        epcCode: expected.epcCode,
+        expectedSkuId: expected.skuId,
+        observedLifecycle: null,
+        observedWarehouseId: null,
+        observedActiveTransferId: null,
+        observedSkuId: null,
+        reason: `EPC chưa quét ${expected.epcCode} không còn tồn tại trong danh mục EPC Master.`,
+      });
+      continue;
+    }
+
+    if (epcEntity.skuId !== expected.skuId) {
+      unscannedConflicts.push({
+        epcId: expected.epcId,
+        epcCode: expected.epcCode,
+        expectedSkuId: expected.skuId,
+        observedLifecycle: epcEntity.lifecycleState,
+        observedWarehouseId: epcEntity.warehouseId,
+        observedActiveTransferId: epcEntity.activeTransferId ?? null,
+        observedSkuId: epcEntity.skuId,
+        reason: `EPC chưa quét ${expected.epcCode} bị sai lệch SKU (${epcEntity.skuId} ≠ ${expected.skuId}).`,
+      });
+      continue;
+    }
+
+    const isEligibleInTransitForThisTransfer =
+      epcEntity.lifecycleState === ProductEpcLifecycleState.IN_TRANSIT &&
+      epcEntity.activeTransferId === doc.id &&
+      (epcEntity.intendedDestinationWarehouseId == null ||
+        epcEntity.intendedDestinationWarehouseId ===
+          doc.destinationWarehouseId);
+
+    if (!isEligibleInTransitForThisTransfer) {
+      let reason: string;
+      if (epcEntity.lifecycleState === ProductEpcLifecycleState.SOLD) {
+        reason = `EPC chưa quét ${expected.epcCode} hiện đã ở trạng thái Đã bán (SOLD), không thể đánh dấu thiếu/Mất.`;
+      } else if (
+        epcEntity.lifecycleState ===
+          ProductEpcLifecycleState.CANCELLED_OPERATIONAL ||
+        epcEntity.lifecycleState === ProductEpcLifecycleState.DISPOSED
+      ) {
+        reason = `EPC chưa quét ${expected.epcCode} đã bị Xuất hủy (${epcEntity.lifecycleState}), không thể đánh dấu thiếu/Mất.`;
+      } else if (
+        epcEntity.lifecycleState === ProductEpcLifecycleState.IN_TRANSIT &&
+        epcEntity.activeTransferId !== doc.id
+      ) {
+        reason = `EPC chưa quét ${expected.epcCode} đang vận chuyển trên phiếu khác (${epcEntity.activeTransferId ?? 'không xác định'}).`;
+      } else if (epcEntity.lifecycleState === ProductEpcLifecycleState.ACTIVE) {
+        reason = `EPC chưa quét ${expected.epcCode} hiện đang Active tại kho ${epcEntity.warehouseId ?? 'không xác định'}, xung đột quyền sở hữu với phiếu chuyển này.`;
+      } else if (epcEntity.lifecycleState === ProductEpcLifecycleState.LOST) {
+        reason = `EPC chưa quét ${expected.epcCode} đã ở trạng thái Mất (LOST) từ trước và không còn ở trạng thái Đang chuyển trên phiếu này.`;
+      } else {
+        reason = `EPC chưa quét ${expected.epcCode} có trạng thái thực tế (${epcEntity.lifecycleState}) không còn khớp trạng thái Đang chuyển của phiếu.`;
+      }
+
+      unscannedConflicts.push({
+        epcId: expected.epcId,
+        epcCode: expected.epcCode,
+        expectedSkuId: expected.skuId,
+        observedLifecycle: epcEntity.lifecycleState,
+        observedWarehouseId: epcEntity.warehouseId,
+        observedActiveTransferId: epcEntity.activeTransferId ?? null,
+        observedSkuId: epcEntity.skuId,
+        reason,
+      });
+    }
+  }
+
+  if (unscannedConflicts.length > 0) {
+    return {
+      eligible: false,
+      requiresShortageConfirmation: false,
+      missingExpectedEpcCount: grouping.totalMissingEpcCount,
+      unscannedConflicts,
+      errorCode: 'UNSCANNED_EPC_STATE_CONFLICT',
+      errorMessage:
+        unscannedConflicts.length === 1
+          ? `Xung đột trạng thái EPC chưa quét: ${unscannedConflicts[0].reason}`
+          : `Phát hiện ${unscannedConflicts.length} EPC chưa quét bị xung đột trạng thái: ${unscannedConflicts[0].reason}`,
+      revalidatedValidEpcs: revalidatedValid,
+      revalidatedUnexpectedEligibleEpcs: revalidatedUnexpected,
+      revalidatedInvalidEpcs: revalidatedInvalid,
+    };
+  }
+
+  const shortageSignature =
+    grouping.totalMissingEpcCount > 0
+      ? buildRfidShortageSignature(dataset, doc, revalidatedValid)
+      : undefined;
+
   if (grouping.totalMissingEpcCount > 0 && !shortageConfirmed) {
     return {
       eligible: false,
       requiresShortageConfirmation: true,
       missingExpectedEpcCount: grouping.totalMissingEpcCount,
+      shortageSignature,
       errorCode: 'MISSING_EXPECTED_EPCS',
       errorMessage:
         'Vui lòng xử lý EPC không hợp lệ và quét đủ số lượng EPC (hoặc xác nhận nhận thiếu) để hoàn thành.',
+      revalidatedValidEpcs: revalidatedValid,
+      revalidatedUnexpectedEligibleEpcs: revalidatedUnexpected,
+      revalidatedInvalidEpcs: revalidatedInvalid,
+    };
+  }
+
+  if (
+    grouping.totalMissingEpcCount > 0 &&
+    shortageConfirmed &&
+    reviewedShortageSignature !== undefined &&
+    reviewedShortageSignature.trim() !== shortageSignature
+  ) {
+    return {
+      eligible: false,
+      requiresShortageConfirmation: true,
+      missingExpectedEpcCount: grouping.totalMissingEpcCount,
+      shortageSignature,
+      errorCode: 'STALE_SHORTAGE_CONFIRMATION',
+      errorMessage:
+        'Danh sách hoặc trạng thái các EPC thiếu đã thay đổi sau khi xem xác nhận. Vui lòng kiểm tra và xác nhận lại.',
       revalidatedValidEpcs: revalidatedValid,
       revalidatedUnexpectedEligibleEpcs: revalidatedUnexpected,
       revalidatedInvalidEpcs: revalidatedInvalid,
@@ -572,6 +755,7 @@ export function evaluateRfidReceiptEligibilityAgainstDataset(
     eligible: true,
     requiresShortageConfirmation: false,
     missingExpectedEpcCount: grouping.totalMissingEpcCount,
+    shortageSignature,
     revalidatedValidEpcs: revalidatedValid,
     revalidatedUnexpectedEligibleEpcs: revalidatedUnexpected,
     revalidatedInvalidEpcs: [],
@@ -762,6 +946,7 @@ export function completeRfidReceipt(
     recordedInvalidEpcs: P2RecordedEpc[];
     hasPendingScanAttempt?: boolean;
     shortageConfirmed?: boolean;
+    reviewedShortageSignature?: string;
     operationId?: string;
     actor?: PermissionCheckInputActor;
     injectControlledFailure?: { reason: string } | null;
@@ -797,6 +982,7 @@ export function completeRfidReceipt(
   let alreadyCompletedDoc: TransferDocument | undefined;
   let failureCode: ReceivingErrorCode | undefined;
   let failureMessage: string | undefined;
+  let unscannedConflicts: UnscannedEpcConflict[] | undefined;
   let refreshedValidEpcs: P2RecordedEpc[] | undefined;
   let refreshedUnexpectedEligibleEpcs: P2RecordedEpc[] | undefined;
   let refreshedInvalidEpcs: P2RecordedEpc[] | undefined;
@@ -828,12 +1014,14 @@ export function completeRfidReceipt(
         recordedInvalidEpcs: params.recordedInvalidEpcs,
         hasPendingScanAttempt: params.hasPendingScanAttempt,
         shortageConfirmed: params.shortageConfirmed,
+        reviewedShortageSignature: params.reviewedShortageSignature,
       });
 
       if (!eligibility.eligible) {
         failureCode = eligibility.errorCode ?? 'TRANSACTION_FAILED';
         failureMessage =
           eligibility.errorMessage ?? 'Phiếu nhận chưa đủ điều kiện hoàn thành.';
+        unscannedConflicts = eligibility.unscannedConflicts;
         refreshedValidEpcs = eligibility.revalidatedValidEpcs;
         refreshedUnexpectedEligibleEpcs =
           eligibility.revalidatedUnexpectedEligibleEpcs;
@@ -951,20 +1139,25 @@ export function completeRfidReceipt(
             (receivedSkuCounts.get(expected.skuId) ?? 0) + 1
           );
         } else {
-          // Confirmed missing expected EPC -> transition to LOST if still IN_TRANSIT on this transfer
-          missingDispatchedEpcCodes.push(expected.epcCode);
+          // Confirmed missing expected EPC -> MUST still be IN_TRANSIT on this exact transfer & SKU (R21-F03)
           if (
-            epcEntity &&
-            epcEntity.lifecycleState === ProductEpcLifecycleState.IN_TRANSIT &&
-            epcEntity.activeTransferId === doc.id
+            !epcEntity ||
+            epcEntity.skuId !== expected.skuId ||
+            epcEntity.lifecycleState !== ProductEpcLifecycleState.IN_TRANSIT ||
+            epcEntity.activeTransferId !== doc.id
           ) {
-            epcEntity.lifecycleState = ProductEpcLifecycleState.LOST;
-            epcEntity.warehouseId = null;
-            epcEntity.locationId = null;
-            epcEntity.activeTransferId = null;
-            epcEntity.intendedDestinationWarehouseId = null;
-            epcEntity.lastKnownSourceWarehouseId = doc.sourceWarehouseId;
+            failureCode = 'UNSCANNED_EPC_STATE_CONFLICT';
+            failureMessage = `EPC chưa quét ${expected.epcCode} không còn ở trạng thái Đang chuyển trên phiếu này — không thể hoàn thành nhận thiếu.`;
+            throw new Error(failureMessage);
           }
+
+          missingDispatchedEpcCodes.push(expected.epcCode);
+          epcEntity.lifecycleState = ProductEpcLifecycleState.LOST;
+          epcEntity.warehouseId = null;
+          epcEntity.locationId = null;
+          epcEntity.activeTransferId = null;
+          epcEntity.intendedDestinationWarehouseId = null;
+          epcEntity.lastKnownSourceWarehouseId = doc.sourceWarehouseId;
         }
 
         missingSkuCounts.set(expected.skuId, skuTracker);
@@ -1133,6 +1326,7 @@ export function completeRfidReceipt(
       refreshedValidEpcs,
       refreshedUnexpectedEligibleEpcs,
       refreshedInvalidEpcs,
+      unscannedConflicts,
       persistenceOutcome: commitResult.persistenceOutcome,
       persistenceError: commitResult.persistenceError,
     };

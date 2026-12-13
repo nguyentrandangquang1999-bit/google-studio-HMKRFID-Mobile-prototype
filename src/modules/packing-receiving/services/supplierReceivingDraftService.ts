@@ -202,20 +202,30 @@ export function applyScanCaptureToWorkingReceipt(params: {
 export interface CommitReceivingScanWithAutoFixResult {
   success: boolean;
   updatedReceipt: SupplierReceivingDocument;
+  acceptedCount: number;
+  newlyInvalidCount: number;
   autoFixedCount: number;
+  emptySession?: boolean;
+  newlyInvalidObservations?: PendingInvalidEpcObservation[];
   errorCode?: string;
   errorMessage?: string;
 }
 
 /**
- * Durable `Ghi nhận` commit boundary for P10 RFID scanning (APP-M1-F4, CONFLICT-05, FINAL-F01):
- * - Blocks `Ghi nhận` while ordinary unresolved invalid EPCs remain in the scanner burst.
- * - Durably commits `LOST -> ACTIVE` Auto-Fix in `ACTIVE_RFID` (with Audit, Discrepancy,
- *   and Notification evidence) via `{ requireDurablePersistence: true }`.
- * - Records auto-fixed EPCs on the PN line with exact FRS explanation:
- *   `"EPC đã được tự động xử lý nhưng không thể Nhập hàng (Trạng thái hiện tại: Active)."`
- * - If durable storage fails (`PERSISTENCE_FAILED`), aborts with zero mutation to live repository
- *   or working receipt.
+ * Durable `Ghi nhận` commit boundary for P10 RFID scanning (APP-M1-F4, CONFLICT-05, FINAL-F01, R21-F04):
+ * - Blocks `Ghi nhận` while already-invalid observations remain in the scanner burst.
+ * - Cleanly returns `emptySession: true` without mutating the receipt when no captured tags exist.
+ * - Revalidates EVERY captured candidate and LOST Auto-Fix candidate against live `repository.getSnapshot()`
+ *   at the `Ghi nhận` boundary:
+ *   - Candidates that remain valid are associated to the target SKU line (partial association preserved).
+ *   - Candidates that became invalid since capture (e.g. `CANCELLED_BY_BATCH`, mapped by another PN,
+ *     reopened/replaced batch linkage, sold/disposed, or previously `LOST` tag that changed state)
+ *     are NEVER associated and NEVER Auto-Fixed; they are retained on the line as unresolved
+ *     `newlyInvalidObservations` so the operator sees accurate reasons and must resolve them before completion.
+ * - Durably commits `LOST -> ACTIVE` Auto-Fix ONLY for tags that are STILL `LOST` live in
+ *   `SharedDomainDataset.epcs` via `{ requireDurablePersistence: true }`.
+ * - Only tags actually committed in `autoFixRes.appliedRecords` are described with the FRS post-Auto-Fix
+ *   message (`P10_LOST_AUTO_FIXED_ACTIVE_MESSAGE`).
  */
 export function commitReceivingScanCaptureWithAutoFix(
   repository: MockDomainRepository,
@@ -225,6 +235,7 @@ export function commitReceivingScanCaptureWithAutoFix(
     evaluation: ReceivingScanCaptureEvaluation;
     sessionId: string;
     rawCount: number;
+    rawValues?: string[];
     activeWarehouseId: string;
     actor?: PermissionCheckInputActor | null;
     nowIso?: string;
@@ -236,6 +247,7 @@ export function commitReceivingScanCaptureWithAutoFix(
     evaluation,
     sessionId,
     rawCount,
+    rawValues,
     activeWarehouseId,
     actor,
   } = params;
@@ -250,6 +262,8 @@ export function commitReceivingScanCaptureWithAutoFix(
     return {
       success: false,
       updatedReceipt: workingReceipt,
+      acceptedCount: 0,
+      newlyInvalidCount: 0,
       autoFixedCount: 0,
       errorCode: perm.errorCode ?? 'PERMISSION_DENIED_ROLE',
       errorMessage: perm.message ?? 'Không có quyền nhập hàng.',
@@ -260,6 +274,8 @@ export function commitReceivingScanCaptureWithAutoFix(
     return {
       success: false,
       updatedReceipt: workingReceipt,
+      acceptedCount: 0,
+      newlyInvalidCount: 0,
       autoFixedCount: 0,
       errorCode: 'UNRESOLVED_SCANNER_INVALID_EPCS',
       errorMessage:
@@ -274,25 +290,187 @@ export function commitReceivingScanCaptureWithAutoFix(
     return {
       success: false,
       updatedReceipt: workingReceipt,
+      acceptedCount: 0,
+      newlyInvalidCount: 0,
       autoFixedCount: 0,
       errorCode: 'LINE_NOT_FOUND',
       errorMessage: 'Không tìm thấy dòng SKU trên phiếu nhập.',
     };
   }
 
-  const autoFixedObservations: PendingInvalidEpcObservation[] = [];
-  const lostCandidates = evaluation.lostAutoFixCandidates ?? [];
+  // Build deduplicated candidate inputs for live authoritative revalidation at Ghi nhận (R21-F04)
+  const priorAcceptedByCanonical = new Map(
+    evaluation.newAcceptedCandidates.map((cand) => [
+      canonicalizeReceivingEpcCode(cand.canonicalEpcCode),
+      cand,
+    ])
+  );
 
-  if (lostCandidates.length > 0) {
-    const snap = repository.getSnapshot();
-    const warehouse = snap.warehouses.find((w) => w.id === activeWarehouseId);
+  interface RevalidationInputItem {
+    rawCode: string;
+    canonical: string;
+    expectedSourceBatchId?: string;
+    expectedSourceBatchTagId?: string;
+  }
+
+  const revalidationItems: RevalidationInputItem[] = [];
+  const seenCanonicals = new Set<string>();
+  let liveCoalescedDuplicateCount = evaluation.coalescedDuplicateCount;
+
+  if (Array.isArray(rawValues) && rawValues.length > 0) {
+    for (const raw of rawValues) {
+      const canonical = canonicalizeReceivingEpcCode(raw);
+      if (!canonical) continue;
+      if (seenCanonicals.has(canonical)) {
+        continue;
+      }
+      seenCanonicals.add(canonical);
+      const priorCand = priorAcceptedByCanonical.get(canonical);
+      revalidationItems.push({
+        rawCode: raw,
+        canonical,
+        expectedSourceBatchId: priorCand?.sourceBatchId,
+        expectedSourceBatchTagId: priorCand?.sourceBatchTagId,
+      });
+    }
+  } else {
+    for (const cand of evaluation.newAcceptedCandidates) {
+      const canonical = canonicalizeReceivingEpcCode(cand.canonicalEpcCode);
+      if (!canonical || seenCanonicals.has(canonical)) continue;
+      seenCanonicals.add(canonical);
+      revalidationItems.push({
+        rawCode: cand.canonicalEpcCode,
+        canonical,
+        expectedSourceBatchId: cand.sourceBatchId,
+        expectedSourceBatchTagId: cand.sourceBatchTagId,
+      });
+    }
+    for (const lost of evaluation.lostAutoFixCandidates ?? []) {
+      const canonical = canonicalizeReceivingEpcCode(lost.canonicalEpcCode);
+      if (!canonical || seenCanonicals.has(canonical)) continue;
+      seenCanonicals.add(canonical);
+      revalidationItems.push({
+        rawCode: lost.rawCode,
+        canonical,
+      });
+    }
+  }
+
+  // Clean empty session handling (R21-F04): no mutation, no fabricated scan evidence
+  if (rawCount <= 0 || revalidationItems.length === 0) {
+    return {
+      success: true,
+      emptySession: true,
+      updatedReceipt: workingReceipt,
+      acceptedCount: 0,
+      newlyInvalidCount: 0,
+      autoFixedCount: 0,
+      newlyInvalidObservations: [],
+    };
+  }
+
+  // Live authoritative revalidation against latest persisted repository snapshot
+  const liveSnap = repository.getSnapshot();
+  const existingUnresolvedInvalids = new Set(
+    targetLine.pendingInvalidObservations
+      .filter((obs) => !obs.resolved)
+      .map((obs) => canonicalizeReceivingEpcCode(obs.canonicalEpcCode))
+  );
+
+  const liveAcceptedCandidates: typeof evaluation.newAcceptedCandidates = [];
+  const liveLostCandidates: Array<{
+    epcId: string;
+    canonicalEpcCode: string;
+    rawCode: string;
+  }> = [];
+  const newlyInvalidObservations: PendingInvalidEpcObservation[] = [];
+
+  revalidationItems.forEach((item, idx) => {
+    const liveEval = evaluateSingleReceivingTag({
+      dataset: liveSnap,
+      workingReceipt,
+      targetLine,
+      activeWarehouseId,
+      rawValue: item.rawCode,
+      expectedSourceBatchId: item.expectedSourceBatchId,
+      expectedSourceBatchTagId: item.expectedSourceBatchTagId,
+    });
+
+    if (liveEval.isDuplicateInCurrentLine) {
+      liveCoalescedDuplicateCount += 1;
+      return;
+    }
+
+    if (
+      liveEval.isValid &&
+      liveEval.sourceBatchId &&
+      liveEval.sourceBatchCode &&
+      liveEval.sourceBatchTagId
+    ) {
+      liveAcceptedCandidates.push({
+        candidateId: `P10-CAND-${sessionId}-${idx + 1}-${item.canonical}`,
+        canonicalEpcCode: item.canonical,
+        sourceBatchId: liveEval.sourceBatchId,
+        sourceBatchCode: liveEval.sourceBatchCode,
+        sourceBatchTagId: liveEval.sourceBatchTagId,
+        sourceBatchReconciliationRevision:
+          liveEval.sourceBatchReconciliationRevision ?? 0,
+        assignedLineId: targetLine.lineId,
+        assignedSkuId: targetLine.skuId,
+        assignedSkuCode: targetLine.skuCode,
+        capturedInSessionId: sessionId,
+        capturedAt: now,
+      });
+      return;
+    }
+
+    if (
+      liveEval.requiresAutoFix &&
+      liveEval.autoFixSourceEpcId &&
+      liveEval.validationOutcome ===
+        P10TagValidationOutcome.INVALID_LOST_AUTO_FIX_REQUIRED
+    ) {
+      liveLostCandidates.push({
+        epcId: liveEval.autoFixSourceEpcId,
+        canonicalEpcCode: item.canonical,
+        rawCode: item.rawCode,
+      });
+      return;
+    }
+
+    // Newly invalid at Ghi nhận (or previously LOST tag that changed state before Ghi nhận)
+    if (!existingUnresolvedInvalids.has(item.canonical)) {
+      existingUnresolvedInvalids.add(item.canonical);
+      newlyInvalidObservations.push({
+        observationId: `P10-OBS-REVAL-${sessionId}-${idx + 1}-${item.canonical}`,
+        rawCode: item.rawCode,
+        canonicalEpcCode: item.canonical,
+        targetLineId: targetLine.lineId,
+        targetSkuId: targetLine.skuId,
+        validationOutcome: liveEval.validationOutcome,
+        reason: liveEval.reason,
+        capturedInSessionId: sessionId,
+        capturedAt: now,
+        resolved: false,
+        resolvedAt: null,
+      });
+    }
+  });
+
+  const autoFixedObservations: PendingInvalidEpcObservation[] = [];
+  let committedAutoFixCount = 0;
+
+  if (liveLostCandidates.length > 0) {
+    const warehouse = liveSnap.warehouses.find(
+      (w) => w.id === activeWarehouseId
+    );
     const defaultLoc = warehouse?.defaultReceivingLocationId ?? null;
 
     const autoFixRes = commitAutoFixBatchAtRecordBoundary(repository, {
       operationScopeKey: `P10-${workingReceipt.id}-${sessionId}`,
       moduleId: 'P10',
       activeWarehouseId,
-      items: lostCandidates.map((c) => ({
+      items: liveLostCandidates.map((c) => ({
         epcCode: c.canonicalEpcCode,
         targetLocationId: defaultLoc,
       })),
@@ -308,6 +486,8 @@ export function commitReceivingScanCaptureWithAutoFix(
       return {
         success: false,
         updatedReceipt: workingReceipt,
+        acceptedCount: 0,
+        newlyInvalidCount: 0,
         autoFixedCount: 0,
         errorCode: autoFixRes.errorCode ?? 'PERSISTENCE_FAILED',
         errorMessage:
@@ -316,14 +496,18 @@ export function commitReceivingScanCaptureWithAutoFix(
       };
     }
 
-    const existingUnresolved = new Set(
-      targetLine.pendingInvalidObservations
-        .filter((obs) => !obs.resolved)
-        .map((obs) => canonicalizeReceivingEpcCode(obs.canonicalEpcCode))
+    // Only EPCs actually committed in appliedRecords may be marked as Auto-Fixed (R21-F04)
+    const committedCodes = new Set(
+      autoFixRes.appliedRecords.map((rec) =>
+        canonicalizeReceivingEpcCode(rec.epcCode)
+      )
     );
+    committedAutoFixCount = committedCodes.size;
 
-    lostCandidates.forEach((cand, idx) => {
-      if (existingUnresolved.has(cand.canonicalEpcCode)) return;
+    liveLostCandidates.forEach((cand, idx) => {
+      if (!committedCodes.has(cand.canonicalEpcCode)) return;
+      if (existingUnresolvedInvalids.has(cand.canonicalEpcCode)) return;
+      existingUnresolvedInvalids.add(cand.canonicalEpcCode);
       autoFixedObservations.push({
         observationId: `P10-OBS-AUTOFIX-${sessionId}-${idx + 1}-${cand.canonicalEpcCode}`,
         rawCode: cand.rawCode,
@@ -344,9 +528,11 @@ export function commitReceivingScanCaptureWithAutoFix(
     receipt: workingReceipt,
     packingListLineId,
     evaluation: {
-      ...evaluation,
-      newInvalidObservations: [],
+      newAcceptedCandidates: liveAcceptedCandidates,
+      newInvalidObservations: newlyInvalidObservations,
       lostAutoFixCandidates: [],
+      coalescedDuplicateCount: liveCoalescedDuplicateCount,
+      uniqueProcessedCount: revalidationItems.length,
     },
     sessionId,
     rawCount,
@@ -356,8 +542,12 @@ export function commitReceivingScanCaptureWithAutoFix(
 
   return {
     success: true,
+    emptySession: false,
     updatedReceipt,
-    autoFixedCount: lostCandidates.length,
+    acceptedCount: liveAcceptedCandidates.length,
+    newlyInvalidCount: newlyInvalidObservations.length,
+    autoFixedCount: committedAutoFixCount,
+    newlyInvalidObservations,
   };
 }
 

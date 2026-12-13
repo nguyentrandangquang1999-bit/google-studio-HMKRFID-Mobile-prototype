@@ -13,6 +13,7 @@ import type {
   ParentProduct,
   SkuLifecycleStatus,
 } from './parentProduct';
+import type { ReturnAllocationConsumptionRecord } from './packingReceiving';
 
 export enum TrackingMode {
   RFID = 'RFID',
@@ -208,5 +209,7 @@ export interface SharedDomainDataset {
   notificationIntents?: NotificationIntent[];
   autoFixOperations?: AutoFixOperationRecord[];
   migrationDiagnostics?: MigrationDiagnosticEntry[];
+  /** Optional Phase 07 R2.1 return re-tagging allocation consumption ledger */
+  returnAllocationConsumptions?: ReturnAllocationConsumptionRecord[];
 }
 

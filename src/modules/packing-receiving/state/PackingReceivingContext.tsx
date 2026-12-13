@@ -138,6 +138,7 @@ interface PackingReceivingContextValue {
     evaluation: EvaluatedReceivingScanResult;
     sessionId: string;
     rawCount: number;
+    rawValues?: string[];
   }) => CommitReceivingScanWithAutoFixResult;
   unassignEpcCandidate: (
     packingListLineId: string,
@@ -423,6 +424,7 @@ export const PackingReceivingProvider: React.FC<{
       evaluation: EvaluatedReceivingScanResult;
       sessionId: string;
       rawCount: number;
+      rawValues?: string[];
     }): CommitReceivingScanWithAutoFixResult => {
       if (
         !workingReceipt ||
@@ -432,6 +434,8 @@ export const PackingReceivingProvider: React.FC<{
         return {
           success: false,
           updatedReceipt: workingReceipt as SupplierReceivingDocument,
+          acceptedCount: 0,
+          newlyInvalidCount: 0,
           autoFixedCount: 0,
           errorCode: 'NO_ACTIVE_RECEIPT',
           errorMessage: 'Không có phiếu nhập nháp đang mở để ghi nhận.',
@@ -444,13 +448,16 @@ export const PackingReceivingProvider: React.FC<{
         evaluation: params.evaluation,
         sessionId: params.sessionId,
         rawCount: params.rawCount,
+        rawValues: params.rawValues,
         activeWarehouseId: activeWarehouse.id,
         actor: activeActor,
       });
 
       if (res.success) {
-        setWorkingReceipt(res.updatedReceipt);
-        setDirtySync(true);
+        if (!res.emptySession) {
+          setWorkingReceipt(res.updatedReceipt);
+          setDirtySync(true);
+        }
         setHasPendingScanAttempt(false);
       }
       return res;

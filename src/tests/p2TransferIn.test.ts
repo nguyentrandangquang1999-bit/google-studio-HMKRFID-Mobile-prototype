@@ -52,21 +52,53 @@ import {
   validateScannedBatchForReceipt,
   validateScannedEpcForReceipt,
 } from '../modules/transfer-in/services/receivingValidation';
+import { DEFAULT_DEMO_ACTOR } from '../domain/models/permissions';
 import {
-  completeNonRfidReceipt,
-  completeRfidReceipt,
+  completeNonRfidReceipt as rawCompleteNonRfidReceipt,
+  completeRfidReceipt as rawCompleteRfidReceipt,
   evaluateRfidReceiptEligibilityAgainstDataset,
-  saveRfidReceiptProgress,
+  saveRfidReceiptProgress as rawSaveRfidReceiptProgress,
 } from '../modules/transfer-in/services/transferInboundService';
 import { ScannerQueueController } from '../modules/transfer-out/services/scannerQueueController';
 import { ensureP1MasterFixturesSeeded } from '../modules/transfer-out/services/transferFixtureProvider';
 import {
   assertEditableTransfer,
-  completeTransferOutbound,
+  completeTransferOutbound as rawCompleteTransferOutbound,
   createWorkingDraftFromSetup,
   getTransferDocumentById,
-  saveTransferDraft,
+  saveTransferDraft as rawSaveTransferDraft,
 } from '../modules/transfer-out/services/transferOutboundService';
+
+// R21-F05: Legacy test harness passes explicit authorized actor (no silent SUPER_ADMIN fallback in production)
+const saveTransferDraft: typeof rawSaveTransferDraft = (
+  repo,
+  draft,
+  actor = DEFAULT_DEMO_ACTOR
+) => rawSaveTransferDraft(repo, draft, actor);
+const completeTransferOutbound: typeof rawCompleteTransferOutbound = (
+  repo,
+  draft,
+  actor = DEFAULT_DEMO_ACTOR,
+  options
+) => rawCompleteTransferOutbound(repo, draft, actor, options);
+const saveRfidReceiptProgress: typeof rawSaveRfidReceiptProgress = (
+  repo,
+  params
+) =>
+  rawSaveRfidReceiptProgress(repo, {
+    actor: DEFAULT_DEMO_ACTOR,
+    ...params,
+  });
+const completeRfidReceipt: typeof rawCompleteRfidReceipt = (repo, params) =>
+  rawCompleteRfidReceipt(repo, {
+    actor: DEFAULT_DEMO_ACTOR,
+    ...params,
+  });
+const completeNonRfidReceipt: typeof rawCompleteNonRfidReceipt = (repo, params) =>
+  rawCompleteNonRfidReceipt(repo, {
+    actor: DEFAULT_DEMO_ACTOR,
+    ...params,
+  });
 import { classifyEpcForP1 } from '../modules/transfer-out/services/transferScanValidator';
 import { getAvailableStockForSku } from '../modules/transfer-out/services/transferSelectors';
 import {
@@ -347,7 +379,7 @@ runTest(
       completeRes.document?.handoff?.status,
       TransferStatus.COMPLETED
     );
-    assert.equal(completeRes.document?.receivedByName, DEFAULT_P2_ACTOR.name);
+    assert.equal(completeRes.document?.receivedByName, DEFAULT_DEMO_ACTOR.actorName);
     assert.ok(completeRes.document?.receivedAt);
     assert.equal(
       completeRes.receipt?.progressStatus,
@@ -389,7 +421,7 @@ runTest(
     // 7. Verify P1 canonical document immediately sees COMPLETED status & receiver
     const p1View = getTransferDocumentById(repo, dispatched.id);
     assert.equal(p1View?.status, TransferStatus.COMPLETED);
-    assert.equal(p1View?.receivedByName, DEFAULT_P2_ACTOR.name);
+    assert.equal(p1View?.receivedByName, DEFAULT_DEMO_ACTOR.actorName);
   }
 );
 
@@ -1091,7 +1123,7 @@ runTest('P2_FILTERS', 'P2-T13_FILTER_VALIDATION_AND_DATE_SEMANTICS', () => {
   // Vietnamese accent-insensitive search by receiver & PN code
   const byAccentFreeReceiver = filterInboundTransfers(docs, {
     destinationWarehouseId: 'WH-B',
-    searchQuery: 'tran thi b',
+    searchQuery: 'le hoang admin',
     statusTab: 'ALL',
     filters: EMPTY_RECEIVING_FILTERS,
     warehouses: snap.warehouses,
@@ -1358,7 +1390,7 @@ runTest(
     const completed = completeRfidReceipt(repo, {
       transferId: trf.id,
       activeWarehouseId: 'WH-B',
-      actor: DEFAULT_P2_ACTOR,
+      actor: DEFAULT_DEMO_ACTOR,
       recordedValidEpcs: validEpcs,
       recordedInvalidEpcs: [],
       hasPendingScanAttempt: false,
@@ -1395,7 +1427,7 @@ runTest(
     const duplicateAttempt = completeRfidReceipt(repo, {
       transferId: trf.id,
       activeWarehouseId: 'WH-B',
-      actor: DEFAULT_P2_ACTOR,
+      actor: DEFAULT_DEMO_ACTOR,
       recordedValidEpcs: validEpcs,
       recordedInvalidEpcs: [],
       hasPendingScanAttempt: false,
@@ -1434,7 +1466,7 @@ runTest(
     const completed = completeNonRfidReceipt(repo, {
       transferId: trf.id,
       activeWarehouseId: 'WH-B',
-      actor: DEFAULT_P2_ACTOR,
+      actor: DEFAULT_DEMO_ACTOR,
       actualQuantitiesBySkuId: { 'SKU-001': 5 },
       operationId: 'OP-P2F01-NONRFID-01',
     });

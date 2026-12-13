@@ -235,11 +235,18 @@ export interface ConfirmBatchTagRealtimeParams {
   scanMethod: BatchScanMethod;
   explicitLogicalDuplicate?: boolean;
   expectedReconciliationRevision?: number;
+  /**
+   * When true (default), invalid observations are persisted immediately to `recordedInvalidResults`.
+   * When false (live RFID/QR scanner controller), valid tags confirm durably immediately while
+   * invalid observations remain uncommitted until `Ghi nhận` (or discarded cleanly on `Hủy`).
+   */
+  persistInvalidImmediately?: boolean;
   actor?: PermissionCheckInputActor;
 }
 
 export interface ConfirmBatchTagRealtimeResult {
   success: boolean;
+  alreadyProcessed?: boolean;
   coalescedRawDuplicate?: boolean;
   isValidTag?: boolean;
   shouldPauseScanner?: boolean;
@@ -249,6 +256,8 @@ export interface ConfirmBatchTagRealtimeResult {
   validationOutcome?: P8TagValidationOutcome;
   recordedValidResult?: RecordedBatchValidResult;
   recordedInvalidObservation?: RecordedBatchInvalidObservation;
+  /** Uncommitted invalid observation returned when `persistInvalidImmediately === false` */
+  uncommittedInvalidObservation?: SessionInvalidTagObservation;
   errorCode?:
     | 'PERMISSION_DENIED'
     | 'BATCH_NOT_FOUND'
@@ -337,15 +346,114 @@ export function confirmBatchTagRealtime(
     };
   }
 
+  const persistInvalidImmediately = params.persistInvalidImmediately ?? true;
   const canonical = normalizeCanonicalBatchEpc(params.rawCode);
+
+  // Fast idempotency check: if this exact scanEventId was already durably processed for this session
+  const existingSessionEv = existing.recordedSessionEvidence.find(
+    (s) => s.sessionId === params.sessionId
+  );
+  if (
+    existingSessionEv?.processedScanEventIds?.includes(params.scanEventId)
+  ) {
+    return {
+      success: true,
+      alreadyProcessed: true,
+      coalescedRawDuplicate: false,
+      shouldPauseScanner: false,
+      batch: existing,
+      canonicalEpcCode: canonical,
+    };
+  }
+
+  // If invalid observations are NOT persisted immediately, pre-evaluate against live snapshot:
+  // only valid tag confirmations touch storage immediately; invalid observations stay uncommitted
+  // until `Ghi nhận` (or are cleanly discarded on `Hủy`).
+  if (!persistInvalidImmediately) {
+    const preEval = evaluateSingleBatchTag(snap, existing, params.rawCode, {
+      scanMethod: params.scanMethod,
+      explicitLogicalDuplicate: params.explicitLogicalDuplicate,
+    });
+    const sameSessionMember = existing.expectedEpcMemberships.find(
+      (m) =>
+        normalizeCanonicalBatchEpc(m.canonicalEpcCode) === canonical &&
+        m.receiptState === BatchTagReceiptState.RECEIPT_CONFIRMED &&
+        m.confirmedSessionId === params.sessionId
+    );
+    if (
+      sameSessionMember &&
+      preEval.validationOutcome === P8TagValidationOutcome.ALREADY_CONFIRMED
+    ) {
+      const isDeliberateLogicalDuplicate =
+        Boolean(params.explicitLogicalDuplicate) ||
+        params.scanMethod === BatchScanMethod.QR;
+      if (!isDeliberateLogicalDuplicate) {
+        return {
+          success: true,
+          coalescedRawDuplicate: true,
+          isValidTag: false,
+          shouldPauseScanner: false,
+          batch: existing,
+          canonicalEpcCode: sameSessionMember.canonicalEpcCode,
+          validationOutcome: P8TagValidationOutcome.INVALID_DUPLICATE_SESSION,
+        };
+      }
+      const dupObs: SessionInvalidTagObservation = {
+        observationId: `OBS-UNCOMMITTED-${params.sessionId}-${params.scanEventId}`,
+        rawCode: params.rawCode,
+        canonicalEpcCode: sameSessionMember.canonicalEpcCode,
+        validationOutcome: P8TagValidationOutcome.INVALID_DUPLICATE_SESSION,
+        reason: 'Trùng phiên',
+        sourceBatchId: null,
+        sourceBatchCode: null,
+        capturedAt: new Date().toISOString(),
+      };
+      return {
+        success: true,
+        coalescedRawDuplicate: false,
+        isValidTag: false,
+        shouldPauseScanner: false,
+        batch: existing,
+        canonicalEpcCode: sameSessionMember.canonicalEpcCode,
+        validationOutcome: P8TagValidationOutcome.INVALID_DUPLICATE_SESSION,
+        uncommittedInvalidObservation: dupObs,
+      };
+    }
+
+    if (!preEval.isValid) {
+      const invObs: SessionInvalidTagObservation = {
+        observationId: `OBS-UNCOMMITTED-${params.sessionId}-${params.scanEventId}`,
+        rawCode: params.rawCode,
+        canonicalEpcCode: preEval.canonicalEpcCode || params.rawCode.trim(),
+        validationOutcome: preEval.validationOutcome,
+        reason: preEval.reason ?? 'EPC không hợp lệ',
+        sourceBatchId: preEval.sourceBatchId ?? null,
+        sourceBatchCode: preEval.sourceBatchCode ?? null,
+        capturedAt: new Date().toISOString(),
+      };
+      return {
+        success: true,
+        coalescedRawDuplicate: false,
+        isValidTag: false,
+        shouldPauseScanner: false,
+        batch: existing,
+        canonicalEpcCode: invObs.canonicalEpcCode,
+        validationOutcome: preEval.validationOutcome,
+        uncommittedInvalidObservation: invObs,
+      };
+    }
+  }
+
   const nowIso = new Date().toISOString();
   let updatedBatch: EpcBatchDocument | undefined;
+  let alreadyProcessed = false;
   let coalesced = false;
   let isValidTag = false;
   let confirmedTagId: string | undefined;
   let resolvedOutcome: P8TagValidationOutcome | undefined;
   let createdValidResult: RecordedBatchValidResult | undefined;
   let createdInvalidObservation: RecordedBatchInvalidObservation | undefined;
+  let uncommittedInvalidObservation: SessionInvalidTagObservation | undefined;
   let failureCode: ConfirmBatchTagRealtimeResult['errorCode'];
 
   const commitResult = repo.commitDomainUpdateWithResult(
@@ -383,6 +491,15 @@ export function confirmBatchTagRealtime(
         );
       }
 
+      const liveSessionEv = live.recordedSessionEvidence.find(
+        (s) => s.sessionId === params.sessionId
+      );
+      if (liveSessionEv?.processedScanEventIds?.includes(params.scanEventId)) {
+        alreadyProcessed = true;
+        updatedBatch = live;
+        return working;
+      }
+
       const liveEval = evaluateSingleBatchTag(working, live, params.rawCode, {
         scanMethod: params.scanMethod,
         explicitLogicalDuplicate: params.explicitLogicalDuplicate,
@@ -407,6 +524,22 @@ export function confirmBatchTagRealtime(
         if (!isDeliberateLogicalDuplicate) {
           coalesced = true;
           resolvedOutcome = P8TagValidationOutcome.INVALID_DUPLICATE_SESSION;
+          updatedBatch = live;
+          return working;
+        }
+
+        if (!persistInvalidImmediately) {
+          resolvedOutcome = P8TagValidationOutcome.INVALID_DUPLICATE_SESSION;
+          uncommittedInvalidObservation = {
+            observationId: `OBS-UNCOMMITTED-${params.sessionId}-${params.scanEventId}`,
+            rawCode: params.rawCode,
+            canonicalEpcCode: sameSessionMember.canonicalEpcCode,
+            validationOutcome: P8TagValidationOutcome.INVALID_DUPLICATE_SESSION,
+            reason: 'Trùng phiên',
+            sourceBatchId: null,
+            sourceBatchCode: null,
+            capturedAt: nowIso,
+          };
           updatedBatch = live;
           return working;
         }
@@ -495,7 +628,7 @@ export function confirmBatchTagRealtime(
         working.epcBatches[idx] = updatedBatch;
 
         appendAuditEvent(working, {
-          eventId: `AUD-P8-RT-${live.id}-${currentMember.tagId}-${Date.now()}`,
+          eventId: `AUD-P8-RT-${live.id}-${currentMember.tagId}-${params.scanEventId}`,
           eventType: 'EPC_BATCH_TAG_CONFIRMED_REALTIME',
           moduleId: 'P8',
           warehouseId: live.warehouseId,
@@ -512,6 +645,22 @@ export function confirmBatchTagRealtime(
           occurredAt: nowIso,
         });
 
+        return working;
+      }
+
+      if (!persistInvalidImmediately) {
+        resolvedOutcome = liveEval.validationOutcome;
+        uncommittedInvalidObservation = {
+          observationId: `OBS-UNCOMMITTED-${params.sessionId}-${params.scanEventId}`,
+          rawCode: params.rawCode,
+          canonicalEpcCode: liveEval.canonicalEpcCode || params.rawCode.trim(),
+          validationOutcome: liveEval.validationOutcome,
+          reason: liveEval.reason ?? 'EPC không hợp lệ',
+          sourceBatchId: liveEval.sourceBatchId ?? null,
+          sourceBatchCode: liveEval.sourceBatchCode ?? null,
+          capturedAt: nowIso,
+        };
+        updatedBatch = live;
         return working;
       }
 
@@ -594,6 +743,7 @@ export function confirmBatchTagRealtime(
 
   return {
     success: true,
+    alreadyProcessed,
     coalescedRawDuplicate: coalesced,
     isValidTag,
     shouldPauseScanner: false,
@@ -602,10 +752,12 @@ export function confirmBatchTagRealtime(
     canonicalEpcCode:
       createdValidResult?.canonicalEpcCode ??
       createdInvalidObservation?.canonicalEpcCode ??
+      uncommittedInvalidObservation?.canonicalEpcCode ??
       canonical,
     validationOutcome: resolvedOutcome,
     recordedValidResult: createdValidResult,
     recordedInvalidObservation: createdInvalidObservation,
+    uncommittedInvalidObservation,
     persistenceOutcome: commitResult.persistenceOutcome,
   };
 }
@@ -640,17 +792,25 @@ function appendRealtimeSessionMutation(
 
   if (sessionIdx >= 0) {
     const prev = nextEvidence[sessionIdx];
+    const nextProcessed = prev.processedScanEventIds
+      ? prev.processedScanEventIds.includes(mutation.scanEventId)
+        ? prev.processedScanEventIds
+        : [...prev.processedScanEventIds, mutation.scanEventId]
+      : [mutation.scanEventId];
+    const nextAcceptedTagIds =
+      mutation.newValid && !prev.acceptedTagIds.includes(mutation.newValid.tagId)
+        ? [...prev.acceptedTagIds, mutation.newValid.tagId]
+        : prev.acceptedTagIds;
     nextEvidence[sessionIdx] = {
       ...prev,
       recordedAt: mutation.nowIso,
-      validCount: prev.validCount + (mutation.newValid ? 1 : 0),
+      validCount: nextAcceptedTagIds.length,
       invalidCount: prev.invalidCount + (mutation.newInvalid ? 1 : 0),
-      acceptedTagIds: mutation.newValid
-        ? [...prev.acceptedTagIds, mutation.newValid.tagId]
-        : prev.acceptedTagIds,
+      acceptedTagIds: nextAcceptedTagIds,
       invalidObservationIds: mutation.newInvalid
         ? [...prev.invalidObservationIds, mutation.newInvalid.observationId]
         : prev.invalidObservationIds,
+      processedScanEventIds: nextProcessed,
     };
   } else {
     const freshEvidence: RecordedBatchSessionEvidence = {
@@ -665,6 +825,7 @@ function appendRealtimeSessionMutation(
         ? [mutation.newInvalid.observationId]
         : [],
       reconciliationRevision: getBatchReconciliationRevision(live),
+      processedScanEventIds: [mutation.scanEventId],
     };
     nextEvidence.push(freshEvidence);
   }
@@ -675,6 +836,308 @@ function appendRealtimeSessionMutation(
     recordedValidResults: nextValidResults,
     recordedInvalidResults: nextInvalidResults,
     recordedSessionEvidence: nextEvidence,
+  };
+}
+
+export interface FinalizeRealtimeBatchScanSessionParams {
+  batchId: string;
+  activeWarehouseId: string;
+  sessionId: string;
+  recordingRequestId: string;
+  scanMethod: BatchScanMethod;
+  uncommittedInvalidObservations: SessionInvalidTagObservation[];
+  expectedReconciliationRevision?: number;
+  actor?: PermissionCheckInputActor;
+}
+
+/**
+ * Finalizes a real-time P8 scanner session on `Ghi nhận` (R21-F02):
+ * - Valid tags were ALREADY durably confirmed event-by-event via `confirmBatchTagRealtime`;
+ *   this function NEVER re-confirms or duplicates `recordedValidResults`, `recordedSessionEvidence`,
+ *   or tag confirmation `auditEvents`.
+ * - Durably commits any uncommitted invalid observations captured during the session.
+ * - Strictly idempotent via `recordingRequestId`.
+ */
+export function finalizeRealtimeBatchScanSession(
+  repo: MockDomainRepository,
+  params: FinalizeRealtimeBatchScanSessionParams
+): RecordBatchScanSessionResult {
+  const perm = checkActorPermission(
+    params.actor,
+    AppCapability.RECONCILE_EPC_BATCH,
+    params.activeWarehouseId
+  );
+  if (!perm.allowed) {
+    return {
+      success: false,
+      errorCode: 'PERMISSION_DENIED',
+      errorMessage:
+        perm.message ?? 'Tài khoản không có quyền đối soát lô EPC.',
+    };
+  }
+
+  const snap = repo.getSnapshot();
+  const existing = snap.epcBatches
+    .filter(isEpcBatchDocument)
+    .find((b) => b.id === params.batchId);
+
+  if (!existing) {
+    return {
+      success: false,
+      errorCode: 'BATCH_NOT_FOUND',
+      errorMessage: 'Không tìm thấy lô EPC.',
+    };
+  }
+
+  if (existing.warehouseId !== params.activeWarehouseId) {
+    return {
+      success: false,
+      errorCode: 'INVALID_WAREHOUSE',
+      errorMessage: 'Lô EPC không thuộc kho đang làm việc.',
+    };
+  }
+
+  const alreadyFinalized = existing.recordedSessionEvidence.find(
+    (s) =>
+      s.recordingRequestId === params.recordingRequestId ||
+      s.finalizedRecordingRequestId === params.recordingRequestId
+  );
+  if (alreadyFinalized) {
+    return {
+      success: true,
+      alreadyRecorded: true,
+      batch: existing,
+      recordedValidCount: alreadyFinalized.validCount,
+      recordedInvalidCount: alreadyFinalized.invalidCount,
+    };
+  }
+
+  if (existing.status !== EpcBatchStatus.RECONCILING) {
+    return {
+      success: false,
+      errorCode: 'INVALID_BATCH_STATUS',
+      errorMessage:
+        'Chỉ có thể ghi nhận kết quả quét khi lô đang ở trạng thái Đang đối soát.',
+    };
+  }
+
+  if (
+    params.expectedReconciliationRevision !== undefined &&
+    params.expectedReconciliationRevision !==
+      getBatchReconciliationRevision(existing)
+  ) {
+    return {
+      success: false,
+      errorCode: 'SESSION_STATE_DRIFT',
+      errorMessage:
+        'Phiên quét thuộc chu kỳ đối soát cũ và không còn hiệu lực cho chu kỳ hiện tại.',
+    };
+  }
+
+  const existingSessionEv = existing.recordedSessionEvidence.find(
+    (s) => s.sessionId === params.sessionId
+  );
+  const alreadyConfirmedInSession = existingSessionEv?.acceptedTagIds.length ?? 0;
+
+  if (
+    alreadyConfirmedInSession === 0 &&
+    params.uncommittedInvalidObservations.length === 0
+  ) {
+    return {
+      success: false,
+      errorCode: 'EMPTY_SESSION',
+      errorMessage: 'Không có EPC nào trong phiên quét để ghi nhận.',
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  let updatedBatch: EpcBatchDocument | undefined;
+  let failureCode: RecordBatchScanSessionResult['errorCode'];
+  let recordedValidCount = 0;
+  let recordedInvalidCount = 0;
+
+  const commitResult = repo.commitDomainUpdateWithResult(
+    (working) => {
+      const idx = working.epcBatches.findIndex((b) => b.id === params.batchId);
+      if (idx < 0) {
+        failureCode = 'BATCH_NOT_FOUND';
+        throw new Error('Không tìm thấy lô EPC.');
+      }
+
+      const live = working.epcBatches[idx];
+      if (!isEpcBatchDocument(live)) {
+        failureCode = 'BATCH_NOT_FOUND';
+        throw new Error('Dữ liệu lô EPC không hợp lệ.');
+      }
+
+      if (live.warehouseId !== params.activeWarehouseId) {
+        failureCode = 'INVALID_WAREHOUSE';
+        throw new Error('Lô EPC không thuộc kho đang làm việc.');
+      }
+
+      const liveFinalized = live.recordedSessionEvidence.find(
+        (s) =>
+          s.recordingRequestId === params.recordingRequestId ||
+          s.finalizedRecordingRequestId === params.recordingRequestId
+      );
+      if (liveFinalized) {
+        updatedBatch = live;
+        recordedValidCount = liveFinalized.validCount;
+        recordedInvalidCount = liveFinalized.invalidCount;
+        return working;
+      }
+
+      if (live.status !== EpcBatchStatus.RECONCILING) {
+        failureCode = 'INVALID_BATCH_STATUS';
+        throw new Error('Lô EPC không còn ở trạng thái Đang đối soát.');
+      }
+
+      if (
+        params.expectedReconciliationRevision !== undefined &&
+        params.expectedReconciliationRevision !==
+          getBatchReconciliationRevision(live)
+      ) {
+        failureCode = 'SESSION_STATE_DRIFT';
+        throw new Error(
+          'Phiên quét thuộc chu kỳ đối soát cũ và không còn hiệu lực cho chu kỳ hiện tại.'
+        );
+      }
+
+      const existingObsIds = new Set(
+        live.recordedInvalidResults.map((o) => o.observationId)
+      );
+      const newInvalidResults: RecordedBatchInvalidObservation[] = [];
+      const newInvalidObsIds: string[] = [];
+
+      params.uncommittedInvalidObservations.forEach((obs, i) => {
+        const obsId = existingObsIds.has(obs.observationId)
+          ? `${obs.observationId}-FIN-${i}`
+          : obs.observationId;
+        existingObsIds.add(obsId);
+        newInvalidObsIds.push(obsId);
+        newInvalidResults.push({
+          observationId: obsId,
+          rawCode: obs.rawCode,
+          canonicalEpcCode: obs.canonicalEpcCode,
+          sessionId: params.sessionId,
+          scanMethod: params.scanMethod,
+          validationOutcome: obs.validationOutcome,
+          reason: obs.reason,
+          recordedAt: nowIso,
+          resolved: false,
+          resolvedAt: null,
+          sourceBatchId: obs.sourceBatchId ?? null,
+          sourceBatchCode: obs.sourceBatchCode ?? null,
+        });
+      });
+
+      const nextEvidence = [...live.recordedSessionEvidence];
+      const sessionIdx = nextEvidence.findIndex(
+        (s) => s.sessionId === params.sessionId
+      );
+
+      if (sessionIdx >= 0) {
+        const prev = nextEvidence[sessionIdx];
+        const mergedInvalidIds = [
+          ...prev.invalidObservationIds,
+          ...newInvalidObsIds,
+        ];
+        nextEvidence[sessionIdx] = {
+          ...prev,
+          recordedAt: nowIso,
+          invalidCount: mergedInvalidIds.length,
+          invalidObservationIds: mergedInvalidIds,
+          finalizedRecordingRequestId: params.recordingRequestId,
+        };
+        recordedValidCount = prev.acceptedTagIds.length;
+        recordedInvalidCount = mergedInvalidIds.length;
+      } else {
+        const freshEvidence: RecordedBatchSessionEvidence = {
+          sessionId: params.sessionId,
+          recordingRequestId: params.recordingRequestId,
+          finalizedRecordingRequestId: params.recordingRequestId,
+          scanMethod: params.scanMethod,
+          recordedAt: nowIso,
+          validCount: 0,
+          invalidCount: newInvalidObsIds.length,
+          acceptedTagIds: [],
+          invalidObservationIds: newInvalidObsIds,
+          reconciliationRevision: getBatchReconciliationRevision(live),
+          processedScanEventIds: [],
+        };
+        nextEvidence.push(freshEvidence);
+        recordedValidCount = 0;
+        recordedInvalidCount = newInvalidObsIds.length;
+      }
+
+      const nextDoc: EpcBatchDocument = {
+        ...live,
+        updatedAt: nowIso,
+        recordedInvalidResults: [
+          ...live.recordedInvalidResults,
+          ...newInvalidResults,
+        ],
+        recordedSessionEvidence: nextEvidence,
+      };
+      updatedBatch = nextDoc;
+      working.epcBatches[idx] = nextDoc;
+
+      appendAuditEvent(working, {
+        eventId: `AUD-P8-FIN-${live.id}-${params.recordingRequestId}`,
+        eventType: 'EPC_BATCH_SESSION_RECORDED',
+        moduleId: 'P8',
+        warehouseId: live.warehouseId,
+        actorId: perm.resolvedActorId,
+        actorName: perm.resolvedActorName,
+        actorRole: perm.resolvedRole,
+        entityType: 'EPC_BATCH',
+        entityId: live.id,
+        documentCode: live.documentCode,
+        afterState: {
+          sessionId: params.sessionId,
+          scanMethod: params.scanMethod,
+          recordedValidCount,
+          recordedInvalidCount,
+        },
+        summary: `Hoàn tất ghi nhận phiên quét ${params.scanMethod} cho ${live.documentCode} (${recordedValidCount} hợp lệ đã xác nhận thực, ${recordedInvalidCount} lỗi).`,
+        occurredAt: nowIso,
+      });
+
+      return working;
+    },
+    { requireDurablePersistence: true }
+  );
+
+  if (!commitResult.committed || !updatedBatch) {
+    const isPersistenceFailure =
+      !failureCode && commitResult.rejectionCode === 'PERSISTENCE_FAILED';
+
+    if (isPersistenceFailure) {
+      return {
+        success: false,
+        errorCode: 'PERSISTENCE_FAILED',
+        errorMessage:
+          'Không thể lưu kết quả ghi nhận vào bộ nhớ thiết bị. Các EPC hợp lệ đã xác nhận vẫn được bảo toàn.',
+        persistenceOutcome: commitResult.persistenceOutcome,
+      };
+    }
+
+    return {
+      success: false,
+      errorCode: failureCode ?? 'COMMIT_FAILED',
+      errorMessage:
+        commitResult.updaterError ??
+        'Không thể hoàn tất ghi nhận phiên quét.',
+      persistenceOutcome: commitResult.persistenceOutcome,
+    };
+  }
+
+  return {
+    success: true,
+    batch: updatedBatch,
+    recordedValidCount,
+    recordedInvalidCount,
+    persistenceOutcome: commitResult.persistenceOutcome,
   };
 }
 

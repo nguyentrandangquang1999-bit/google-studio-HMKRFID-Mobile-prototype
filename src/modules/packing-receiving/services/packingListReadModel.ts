@@ -34,6 +34,7 @@ import {
   resolveSkuRfidRequired,
   resolveSkuStatus,
 } from '../../../domain/models/parentProduct';
+import { validatePackingListLineReturnAllocations } from './returnAllocationLedger';
 import {
   SharedDomainDataset,
   TrackingMode,
@@ -247,6 +248,51 @@ export function isPackingListVisibleOnMobile(
     pl.status === PackingListStatus.WAITING_RECEIPT ||
     pl.status === PackingListStatus.RECEIVING
   );
+}
+
+/**
+ * Returns operational Packing Lists visible on Mobile for a warehouse
+ * (`WAITING_RECEIPT` and `RECEIVING` ONLY — excludes `DRAFT`, `CLOSED`, `CANCELLED`).
+ */
+export function getOperationalPackingListsForWarehouse(
+  packingLists: PackingListDocument[],
+  activeWarehouseId: string
+): PackingListDocument[] {
+  return packingLists.filter(
+    (pl) =>
+      pl.warehouseId === activeWarehouseId && isPackingListVisibleOnMobile(pl)
+  );
+}
+
+export interface OperationalPackingListCounts {
+  all: number;
+  waiting: number;
+  receiving: number;
+}
+
+/**
+ * Computes Mobile Packing List screen tab counters strictly from operational
+ * Packing Lists (`WAITING_RECEIPT` + `RECEIVING`) at the active warehouse (R21-F06).
+ */
+export function computeOperationalPackingListCounts(
+  packingLists: PackingListDocument[],
+  activeWarehouseId: string
+): OperationalPackingListCounts {
+  const operational = getOperationalPackingListsForWarehouse(
+    packingLists,
+    activeWarehouseId
+  );
+  const waiting = operational.filter(
+    (p) => p.status === PackingListStatus.WAITING_RECEIPT
+  ).length;
+  const receiving = operational.filter(
+    (p) => p.status === PackingListStatus.RECEIVING
+  ).length;
+  return {
+    all: waiting + receiving,
+    waiting,
+    receiving,
+  };
 }
 
 export function getPackingListsFromDataset(
@@ -491,29 +537,19 @@ export function validateReceiptAgainstAuthoritativePackingList(
     }
 
     if (packingListType === 'RETURN_RETAGGING') {
-      const allocations = authPlLine.returnAllocations ?? [];
-      const totalAllocated = allocations.reduce(
-        (sum, a) =>
-          a.skuId === authPlLine.skuId &&
-          Number.isInteger(a.allocatedQuantity) &&
-          a.allocatedQuantity > 0
-            ? sum + a.allocatedQuantity
-            : sum,
-        0
+      const allocValidation = validatePackingListLineReturnAllocations(
+        dataset,
+        livePl,
+        authPlLine
       );
-      const hasInvalidSkuAlloc = allocations.some(
-        (a) => a.skuId !== authPlLine.skuId || a.allocatedQuantity <= 0
-      );
-      if (
-        allocations.length === 0 ||
-        hasInvalidSkuAlloc ||
-        totalAllocated < authPlLine.expectedQuantity
-      ) {
+      if (!allocValidation.valid) {
         violations.push({
           code: 'INVALID_RETURN_ALLOCATION_PROVENANCE',
           packingListLineId: rLine.packingListLineId,
           skuId: authPlLine.skuId,
-          message: `Dòng ${authPlLine.skuCode} thuộc PL hàng hoàn dán lại nhãn nhưng thiếu phân bổ nguồn hàng hoàn hợp lệ.`,
+          message:
+            allocValidation.message ??
+            `Dòng ${authPlLine.skuCode} thuộc PL hàng hoàn dán lại nhãn nhưng thiếu phân bổ nguồn hàng hoàn hợp lệ.`,
         });
       }
     }
@@ -615,6 +651,7 @@ export function computePackingListSummary(
   const plType = packingList.packingListType ?? 'NEW_GOODS';
   const isEligibleForReceipt =
     isPackingListVisibleOnMobile(packingList) &&
+    (hasRfidLines || hasNonRfidLines) &&
     (plType === 'NEW_GOODS' || remainingTotal > 0);
 
   return {
@@ -751,6 +788,9 @@ export function filterPackingLists(
     .filter((pl) => {
       if (pl.warehouseId !== activeWarehouseId) return false;
       if ((!includeNonOperational || eligibleOnly) && !isPackingListVisibleOnMobile(pl)) {
+        return false;
+      }
+      if (eligibleOnly && (!Array.isArray(pl.expectedLines) || pl.expectedLines.length === 0)) {
         return false;
       }
 

@@ -83,6 +83,10 @@ import {
   generateNextReceivingDocumentCode,
   revalidateDraftAgainstLiveDataset,
 } from './supplierReceivingDraftService';
+import {
+  buildReturnAllocationSignatureToken,
+  planReturnAllocationConsumption,
+} from './returnAllocationLedger';
 
 export const RFID_EXCESS_BLOCK_MESSAGE =
   'Số lượng EPC quét vượt số lượng còn lại cần nhập trên Packing List';
@@ -189,16 +193,8 @@ export function buildReceivingCompletionSignature(
       : 'MISSING_SKU';
 
     const tempCentralPart =
-      plType === 'RETURN_RETAGGING'
-        ? `:TEMPCENTRAL=${getInventoryBucketQuantity(
-            dataset.inventoryRecords,
-            {
-              warehouseId: activeWarehouseId,
-              skuId: line.skuId,
-              inventoryType: InventoryType.TEMP_CENTRAL,
-            },
-            skuMap
-          )}`
+      plType === 'RETURN_RETAGGING' && livePlLine
+        ? `:${buildReturnAllocationSignatureToken(dataset, packingList, livePlLine)}`
         : '';
 
     return [
@@ -456,7 +452,7 @@ export function evaluateReceivingCompletionEligibility(
     }
   }
 
-  // RETURN_RETAGGING strictly blocks over-allocation and verifies available TEMP_CENTRAL stock
+  // RETURN_RETAGGING strictly blocks over-allocation and verifies exact provenance TEMP_CENTRAL stock
   if (plType === 'RETURN_RETAGGING') {
     if (excessLines.length > 0) {
       return {
@@ -473,20 +469,33 @@ export function evaluateReceivingCompletionEligibility(
 
     for (const line of workingReceipt.receiptLines) {
       if (line.sessionQuantity <= 0) continue;
-      const availableTempCentral = getInventoryBucketQuantity(
-        dataset.inventoryRecords,
-        {
-          warehouseId: activeWarehouseId,
-          skuId: line.skuId,
-          inventoryType: InventoryType.TEMP_CENTRAL,
-        },
-        skuMap
+      const authPlLine = packingList.expectedLines.find(
+        (plLine) => plLine.lineId === line.packingListLineId
       );
-      if (availableTempCentral < line.sessionQuantity) {
+      if (!authPlLine) {
         return {
           allowed: false,
-          blockCode: 'INSUFFICIENT_TEMP_CENTRAL_INVENTORY',
-          blockMessage: `Tồn tạm kho tổng (TEMP_CENTRAL) của SKU ${line.skuCode} không đủ (${availableTempCentral}/${line.sessionQuantity}) để hoàn tất nhập dán lại nhãn.`,
+          blockCode: 'AUTHORITATIVE_PL_INTEGRITY_ERROR',
+          blockMessage: `Dòng SKU ${line.skuCode} không còn tồn tại trong Packing List gốc.`,
+          totalUnits,
+          positiveSkuLineCount,
+          totalReceiptValue: computeWorkingReceiptValue(workingReceipt),
+          excessLines,
+          completionSignature: null,
+        };
+      }
+
+      const plan = planReturnAllocationConsumption(
+        dataset,
+        packingList,
+        authPlLine,
+        line.sessionQuantity
+      );
+      if (!plan.ok) {
+        return {
+          allowed: false,
+          blockCode: plan.errorCode,
+          blockMessage: plan.message,
           totalUnits,
           positiveSkuLineCount,
           totalReceiptValue: computeWorkingReceiptValue(workingReceipt),
@@ -755,24 +764,66 @@ export function completeSupplierReceivingDocument(
 
         let tempCentralDeducted = 0;
         if (plType === 'RETURN_RETAGGING') {
-          const deductTemp = deductInventoryBucketStrict(
-            working.inventoryRecords,
-            {
+          const authPlLine = livePl.expectedLines.find(
+            (plLine) => plLine.lineId === line.packingListLineId
+          );
+          if (!authPlLine) {
+            internalAbortCode = 'AUTHORITATIVE_PL_INTEGRITY_ERROR';
+            internalAbortMessage = `Không tìm thấy dòng Packing List "${line.packingListLineId}".`;
+            throw new Error('TX_ABORT_MISSING_RETURN_PL_LINE');
+          }
+
+          const allocationPlan = planReturnAllocationConsumption(
+            working,
+            livePl,
+            authPlLine,
+            qty
+          );
+          if (!allocationPlan.ok) {
+            internalAbortCode = allocationPlan.errorCode;
+            internalAbortMessage = allocationPlan.message;
+            throw new Error('TX_ABORT_RETURN_ALLOCATION_PLAN_FAILED');
+          }
+
+          if (!Array.isArray(working.returnAllocationConsumptions)) {
+            working.returnAllocationConsumptions = [];
+          }
+
+          for (const slice of allocationPlan.slices) {
+            const deductTemp = deductInventoryBucketStrict(
+              working.inventoryRecords,
+              {
+                warehouseId: activeWarehouseId,
+                skuId: line.skuId,
+                inventoryType: InventoryType.TEMP_CENTRAL,
+                sourceReferenceId: slice.sourceTransferDocumentId,
+                delta: slice.quantity,
+                allowWarehouseLevelFallback: true,
+              },
+              skuMap
+            );
+            if (!deductTemp.ok) {
+              internalAbortCode = 'INSUFFICIENT_TEMP_CENTRAL_INVENTORY';
+              internalAbortMessage = deductTemp.message;
+              throw new Error('TX_ABORT_INSUFFICIENT_TEMP_CENTRAL');
+            }
+            working.inventoryRecords = deductTemp.nextRecords;
+            tempCentralDeducted += slice.quantity;
+
+            working.returnAllocationConsumptions.push({
+              consumptionId: `RET-CONS-${nextDoc.id}-${slice.allocationId}-${working.returnAllocationConsumptions.length + 1}`,
+              allocationId: slice.allocationId,
+              packingListId: livePl.id,
+              packingListLineId: authPlLine.lineId,
+              receivingDocumentId: nextDoc.id,
+              sourceTransferDocumentId: slice.sourceTransferDocumentId,
+              sourceTransferLineId: slice.sourceTransferLineId,
               warehouseId: activeWarehouseId,
               skuId: line.skuId,
-              inventoryType: InventoryType.TEMP_CENTRAL,
-              delta: qty,
-              allowWarehouseLevelFallback: true,
-            },
-            skuMap
-          );
-          if (!deductTemp.ok) {
-            internalAbortCode = 'INSUFFICIENT_TEMP_CENTRAL_INVENTORY';
-            internalAbortMessage = deductTemp.message;
-            throw new Error('TX_ABORT_INSUFFICIENT_TEMP_CENTRAL');
+              consumedQuantity: slice.quantity,
+              consumedAt: now,
+            });
           }
-          working.inventoryRecords = deductTemp.nextRecords;
-          tempCentralDeducted = qty;
         }
 
         if (nextDoc.receivingType === SupplierReceivingType.RFID) {

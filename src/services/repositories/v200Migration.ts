@@ -70,6 +70,10 @@ export function migrateLegacyDatasetToV200(
     next.migrationDiagnostics = [];
     changed = true;
   }
+  if (!Array.isArray(next.returnAllocationConsumptions)) {
+    next.returnAllocationConsumptions = [];
+    changed = true;
+  }
 
   // 1. Ensure WH-KTT exists and existing WH-A / WH-B have warehouseType
   const existingWarehouseIds = new Set(next.warehouses.map((w) => w.id));

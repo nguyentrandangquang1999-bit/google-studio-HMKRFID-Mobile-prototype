@@ -25,6 +25,7 @@ import {
   DEFAULT_PACKING_LIST_FILTERS,
   filterPackingLists,
   formatIsoDateShort,
+  getOperationalPackingListsForWarehouse,
   PackingListFilters,
 } from '../services/packingListReadModel';
 import { usePackingReceiving } from '../state/PackingReceivingContext';
@@ -52,10 +53,12 @@ export const PackingListSelectionScreen: React.FC<ModuleRouteRendererProps> = ({
 
   const suppliers = useMemo(() => {
     const map = new Map<string, string>();
-    for (const pl of packingLists) {
-      if (pl.warehouseId === activeWarehouse.id) {
-        map.set(pl.supplierId, pl.supplierName);
-      }
+    const operational = getOperationalPackingListsForWarehouse(
+      packingLists,
+      activeWarehouse.id
+    );
+    for (const pl of operational) {
+      map.set(pl.supplierId, pl.supplierName);
     }
     return [...map.entries()].map(([id, name]) => ({ id, name }));
   }, [packingLists, activeWarehouse.id]);

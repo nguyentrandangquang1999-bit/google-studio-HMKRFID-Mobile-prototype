@@ -34,18 +34,33 @@ import {
   P1_SCAN_SCENARIOS,
   P1ScanScenarioId,
 } from '../modules/transfer-out/services/transferFixtureProvider';
+import { DEFAULT_DEMO_ACTOR } from '../domain/models/permissions';
 import {
   assertEditableTransfer,
-  completeTransferOutbound,
+  completeTransferOutbound as rawCompleteTransferOutbound,
   createWorkingDraftFromDocument,
   createWorkingDraftFromSetup,
   evaluateCompletionEligibility,
   getTransferDocumentById,
   getTransferDocumentsFromDataset,
-  saveTransferDraft,
+  saveTransferDraft as rawSaveTransferDraft,
   validateCreateSetup,
   validateNonRfidQuantity,
 } from '../modules/transfer-out/services/transferOutboundService';
+
+// R21-F05: Legacy test harness passes explicit authorized actor (no silent SUPER_ADMIN fallback in production)
+const saveTransferDraft: typeof rawSaveTransferDraft = (
+  repository,
+  workingDraft,
+  actor = DEFAULT_DEMO_ACTOR
+) => rawSaveTransferDraft(repository, workingDraft, actor);
+
+const completeTransferOutbound: typeof rawCompleteTransferOutbound = (
+  repository,
+  workingDraft,
+  actor = DEFAULT_DEMO_ACTOR,
+  options
+) => rawCompleteTransferOutbound(repository, workingDraft, actor, options);
 import {
   classifyEpcForP1,
   p1TransferScanValidator,

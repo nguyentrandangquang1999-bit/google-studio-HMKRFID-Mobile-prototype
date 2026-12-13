@@ -31,6 +31,7 @@ import { P8NavigationGuardKind } from '../services/batchNavigationGuard';
 import {
   confirmBatchTagRealtime,
   ConfirmBatchTagRealtimeResult,
+  finalizeRealtimeBatchScanSession,
   recordBatchScanSession,
   RecordBatchScanSessionResult,
   resolveBatchInvalidObservation,
@@ -88,6 +89,13 @@ interface EpcBatchContextValue {
     explicitLogicalDuplicate?: boolean;
     expectedReconciliationRevision?: number;
   }) => ConfirmBatchTagRealtimeResult;
+  finalizeActiveBatchRealtimeSession: (params: {
+    sessionId: string;
+    recordingRequestId: string;
+    scanMethod: BatchScanMethod;
+    uncommittedInvalidObservations: SessionInvalidTagObservation[];
+    expectedReconciliationRevision?: number;
+  }) => RecordBatchScanSessionResult;
   recordActiveBatchScan: (params: {
     sessionId: string;
     recordingRequestId: string;
@@ -302,6 +310,39 @@ export const EpcBatchProvider: React.FC<{ children: React.ReactNode }> = ({
     [activeWarehouse, activeBatchId, activeActor]
   );
 
+  const finalizeActiveBatchRealtimeSession = useCallback(
+    (params: {
+      sessionId: string;
+      recordingRequestId: string;
+      scanMethod: BatchScanMethod;
+      uncommittedInvalidObservations: SessionInvalidTagObservation[];
+      expectedReconciliationRevision?: number;
+    }): RecordBatchScanSessionResult => {
+      if (!activeWarehouse || !activeBatchId) {
+        return {
+          success: false,
+          errorCode: 'BATCH_NOT_FOUND',
+          errorMessage: 'Không tìm thấy lô EPC đang đối soát.',
+        };
+      }
+      const res = finalizeRealtimeBatchScanSession(mockDomainRepository, {
+        batchId: activeBatchId,
+        activeWarehouseId: activeWarehouse.id,
+        actor: activeActor,
+        ...params,
+      });
+      if (res.success) {
+        pendingScanRef.current = false;
+        setHasPendingScanAttemptState(false);
+        setDetailInitialTab(
+          (res.recordedValidCount ?? 0) > 0 ? 'VALID' : 'INVALID'
+        );
+      }
+      return res;
+    },
+    [activeWarehouse, activeBatchId, activeActor]
+  );
+
   const recordActiveBatchScan = useCallback(
     (params: {
       sessionId: string;
@@ -453,6 +494,7 @@ export const EpcBatchProvider: React.FC<{ children: React.ReactNode }> = ({
       setDetailInitialTab,
       beginBatchReconciliation,
       confirmActiveBatchTagRealtime,
+      finalizeActiveBatchRealtimeSession,
       recordActiveBatchScan,
       resolveActiveBatchInvalidObservation,
       completeActiveBatch,
@@ -484,6 +526,7 @@ export const EpcBatchProvider: React.FC<{ children: React.ReactNode }> = ({
       detailInitialTab,
       beginBatchReconciliation,
       confirmActiveBatchTagRealtime,
+      finalizeActiveBatchRealtimeSession,
       recordActiveBatchScan,
       resolveActiveBatchInvalidObservation,
       completeActiveBatch,

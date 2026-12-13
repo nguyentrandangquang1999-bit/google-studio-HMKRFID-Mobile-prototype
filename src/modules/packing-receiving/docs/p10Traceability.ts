@@ -34,88 +34,125 @@ export const P10_FIGMA_SOURCE_META = {
   legacyV1FrameCount: 15,
   notice1626_14:
     'Loại bỏ button Tìm EPC khỏi màn hình Quét RFID (1710:907); chỉ giữ button Tìm EPC trên thẻ EPC ở màn hình Chi tiết EPC (1710:1029/1198/1270/2223).',
-  targetVersion: '2.0.0',
+  targetVersion: '2.0.1',
 } as const;
 
 /**
- * Complete 57-frame coverage matrix for V2 section `1710:3429` (FINAL-F04 exact authoritative set).
+ * Complete 57-frame coverage matrix for V2 section `1710:3429` (R21-F06 exact semantic reconciliation).
+ * Preserves the exact 57 authoritative node IDs with verified cluster/title/screen mappings.
  */
 export const P10_V2_SOURCE_COVERAGE_MATRIX: readonly P10FigmaNodeTraceability[] = [
   // Foundation (3)
   { nodeId: '1710:3', cluster: 'FOUNDATION', title: 'Home (Chưa chọn kho)', implementedBy: 'HomeScreen' },
-  { nodeId: '1710:129', cluster: 'FOUNDATION', title: 'Home (Đã chọn kho - menu Packing List & Nhập hàng)', implementedBy: 'HomeScreen' },
-  { nodeId: '1710:262', cluster: 'FOUNDATION', title: 'Submenu Packing List & Nhập hàng', implementedBy: 'SubmenuScreen (FOUNDATION-PACKING-RECEIVING)' },
+  { nodeId: '1710:129', cluster: 'FOUNDATION', title: 'Home (Đã chọn kho — menu Nhập hàng)', implementedBy: 'HomeScreen' },
+  { nodeId: '1710:262', cluster: 'FOUNDATION', title: 'Submenu Nhập hàng (Phiếu đóng gói / Nhập hàng)', implementedBy: 'SubmenuScreen (FOUNDATION-PACKING-RECEIVING)' },
 
   // Entry, Lists & Create (7)
-  { nodeId: '1710:304', cluster: 'ENTRY_AND_LISTS', title: 'Danh sách Packing List (M1-F1)', implementedBy: 'PackingListScreen' },
-  { nodeId: '1710:400', cluster: 'ENTRY_AND_LISTS', title: 'Bộ lọc Danh sách Packing List', implementedBy: 'PackingListFilterSheet' },
-  { nodeId: '1710:480', cluster: 'ENTRY_AND_LISTS', title: 'Danh sách Phiếu nhập hàng (đã lọc theo PL / mặc định)', implementedBy: 'SupplierReceivingListScreen' },
-  { nodeId: '1710:536', cluster: 'ENTRY_AND_LISTS', title: 'Danh sách Phiếu nhập hàng (Empty State)', implementedBy: 'SupplierReceivingListScreen' },
-  { nodeId: '1710:559', cluster: 'ENTRY_AND_LISTS', title: 'Bộ lọc Danh sách Phiếu nhập hàng', implementedBy: 'ReceivingListFilterSheet' },
-  { nodeId: '1710:2318', cluster: 'ENTRY_AND_LISTS', title: 'Chọn loại hàng tạo Phiếu nhập (RFID / Non-RFID)', implementedBy: 'SelectReceivingTypeModal' },
-  { nodeId: '1710:1824', cluster: 'ENTRY_AND_LISTS', title: 'Chọn Packing List để tạo Phiếu nhập', implementedBy: 'PackingListSelectionScreen' },
+  { nodeId: '1710:304', cluster: 'ENTRY_AND_LISTS', title: 'Danh sách Nhập hàng (M1-F4 — Trạng thái danh sách mặc định / rỗng)', implementedBy: 'SupplierReceivingListScreen' },
+  { nodeId: '1710:400', cluster: 'ENTRY_AND_LISTS', title: 'Danh sách Packing List (M1-F1 — Có dữ liệu Chờ Nhập / Đang Nhập)', implementedBy: 'PackingListScreen' },
+  { nodeId: '1710:480', cluster: 'ENTRY_AND_LISTS', title: 'Chọn PL Tạo phiếu (Chọn Packing List khả dụng)', implementedBy: 'PackingListSelectionScreen' },
+  { nodeId: '1710:536', cluster: 'ENTRY_AND_LISTS', title: 'Phương thức tạo phiếu nhập (Chọn Hàng RFID / Hàng Thường)', implementedBy: 'ReceivingTypeDialog' },
+  { nodeId: '1710:559', cluster: 'ENTRY_AND_LISTS', title: 'Phương thức tạo phiếu nhập (Trạng thái disable loại hàng không có trên PL)', implementedBy: 'ReceivingTypeDialog' },
+  { nodeId: '1710:2318', cluster: 'ENTRY_AND_LISTS', title: 'Phương thức tạo phiếu nhập mở từ Chi tiết Packing List', implementedBy: 'ReceivingTypeDialog' },
+  { nodeId: '1710:1824', cluster: 'ENTRY_AND_LISTS', title: 'Danh sách Packing List cập nhật trạng thái sau khi Hoàn thành Phiếu Nhập', implementedBy: 'PackingListScreen' },
 
-  // Packing List Detail (3)
-  { nodeId: '1710:1904', cluster: 'PACKING_LIST_DETAIL', title: 'Chi tiết Packing List (M1-F2)', implementedBy: 'PackingListDetailScreen' },
-  { nodeId: '1710:2929', cluster: 'PACKING_LIST_DETAIL', title: 'Chi tiết Packing List sau khi hoàn thành nhập', implementedBy: 'PackingListDetailScreen' },
+  // Packing List Detail (4)
+  { nodeId: '1710:1904', cluster: 'PACKING_LIST_DETAIL', title: 'Chi tiết Packing List (M1-F2 — Danh sách SKU RFID / Thường)', implementedBy: 'PackingListDetailScreen' },
+  { nodeId: '1710:2929', cluster: 'PACKING_LIST_DETAIL', title: 'Chi tiết Packing List sau khi hoàn thành nhập hàng (cập nhật tiến độ)', implementedBy: 'PackingListDetailScreen' },
   { nodeId: '1710:2855', cluster: 'PACKING_LIST_DETAIL', title: 'Chi tiết Packing List có hiển thị nhập dư (+N)', implementedBy: 'PackingListDetailScreen' },
+  { nodeId: '1829:1480', cluster: 'PACKING_LIST_DETAIL', title: 'Chi tiết Packing List — Thao tác mở tạo Phiếu Nhập từ PL Detail', implementedBy: 'PackingListDetailScreen' },
 
-  // RFID Editor (9)
-  { nodeId: '1829:2', cluster: 'RFID_EDITOR', title: 'Tạo Phiếu nhập RFID — Tab Chưa quét (ban đầu)', implementedBy: 'SupplierReceivingEditorScreen' },
-  { nodeId: '1829:159', cluster: 'RFID_EDITOR', title: 'Tạo Phiếu nhập RFID — Tab Hợp lệ (Empty)', implementedBy: 'SupplierReceivingEditorScreen' },
-  { nodeId: '1829:325', cluster: 'RFID_EDITOR', title: 'Tạo Phiếu nhập RFID — Tab Không hợp lệ (Empty)', implementedBy: 'SupplierReceivingEditorScreen' },
-  { nodeId: '1829:407', cluster: 'RFID_EDITOR', title: 'Phiếu nhập RFID — Tab Không hợp lệ (có SKU lỗi)', implementedBy: 'SupplierReceivingEditorScreen' },
-  { nodeId: '1829:553', cluster: 'RFID_EDITOR', title: 'Phiếu nhập RFID — Tab Hợp lệ (sau khi xử lý lỗi)', implementedBy: 'SupplierReceivingEditorScreen' },
-  { nodeId: '1829:614', cluster: 'RFID_EDITOR', title: 'Phiếu nhập RFID — Tab Chưa quét (còn SKU chưa quét)', implementedBy: 'SupplierReceivingEditorScreen' },
-  { nodeId: '1829:811', cluster: 'RFID_EDITOR', title: 'Phiếu nhập RFID — Kết quả sau quét bổ sung', implementedBy: 'SupplierReceivingEditorScreen' },
-  { nodeId: '1829:912', cluster: 'RFID_EDITOR', title: 'Phiếu nhập RFID — Trạng thái Nháp đã mở lại', implementedBy: 'SupplierReceivingEditorScreen' },
-  { nodeId: '1829:975', cluster: 'RFID_EDITOR', title: 'Phiếu nhập RFID — Đủ điều kiện Hoàn thành', implementedBy: 'SupplierReceivingEditorScreen' },
+  // RFID Editor & Draft Resume (7)
+  { nodeId: '1829:2', cluster: 'RFID_EDITOR', title: 'Tạo Phiếu Nhập RFID — Tab Chưa quét (ban đầu)', implementedBy: 'SupplierReceivingEditorScreen' },
+  { nodeId: '1829:159', cluster: 'RFID_EDITOR', title: 'Tạo Phiếu Nhập RFID — Tab Hợp lệ (Empty)', implementedBy: 'SupplierReceivingEditorScreen' },
+  { nodeId: '1829:325', cluster: 'RFID_EDITOR', title: 'Tạo Phiếu Nhập RFID — Tab Không hợp lệ (Empty)', implementedBy: 'SupplierReceivingEditorScreen' },
+  { nodeId: '1829:1583', cluster: 'RFID_EDITOR', title: 'Phiếu Nhập RFID — Xem & đối chiếu SKU sau khi quét EPC', implementedBy: 'SupplierReceivingEditorScreen' },
+  { nodeId: '1829:1670', cluster: 'RFID_EDITOR', title: 'Phiếu Nhập RFID — Đủ điều kiện Hoàn thành / hiển thị lệch dư (+N)', implementedBy: 'SupplierReceivingEditorScreen' },
+  { nodeId: '1710:2653', cluster: 'RFID_EDITOR', title: 'Mở lại Phiếu Nhập Nháp (Draft Resume — tiếp tục quét / chỉnh sửa)', implementedBy: 'SupplierReceivingEditorScreen' },
+  { nodeId: '1710:2772', cluster: 'RFID_EDITOR', title: 'Chỉnh sửa / Hủy gán EPC trong Phiếu Nhập Nháp đã mở lại', implementedBy: 'ReceivingEpcDetailScreen' },
 
   // RFID Scanner & EPC Detail (8)
-  { nodeId: '1710:907', cluster: 'RFID_SCANNER_AND_EPC_DETAIL', title: 'Quét RFID cho dòng SKU (không có Tìm EPC theo Notice 1626:14)', implementedBy: 'ReceivingRfidScannerScreen' },
-  { nodeId: '1710:1029', cluster: 'RFID_SCANNER_AND_EPC_DETAIL', title: 'Chi tiết EPC — Tab Hợp lệ (Chế độ xem + Tìm EPC)', implementedBy: 'ReceivingEpcDetailScreen' },
-  { nodeId: '1710:1152', cluster: 'RFID_SCANNER_AND_EPC_DETAIL', title: 'Chi tiết EPC — Tìm kiếm mã EPC', implementedBy: 'ReceivingEpcDetailScreen' },
-  { nodeId: '1710:1198', cluster: 'RFID_SCANNER_AND_EPC_DETAIL', title: 'Chi tiết EPC — Tab Không hợp lệ (có nút xóa lỗi)', implementedBy: 'ReceivingEpcDetailScreen' },
+  { nodeId: '1710:907', cluster: 'RFID_SCANNER_AND_EPC_DETAIL', title: 'Quét EPC (Nhận hàng) — Quét RFID thô (không có Tìm EPC theo Notice 1626:14)', implementedBy: 'ReceivingRfidScannerScreen' },
+  { nodeId: '1710:1029', cluster: 'RFID_SCANNER_AND_EPC_DETAIL', title: 'Chi tiết EPC — Tab Hợp lệ (Chế độ xem + nút Tìm EPC)', implementedBy: 'ReceivingEpcDetailScreen' },
+  { nodeId: '1710:1152', cluster: 'RFID_SCANNER_AND_EPC_DETAIL', title: 'Chi tiết EPC — Tìm kiếm mã EPC trong danh sách đã quét', implementedBy: 'ReceivingEpcDetailScreen' },
+  { nodeId: '1710:1198', cluster: 'RFID_SCANNER_AND_EPC_DETAIL', title: 'Chi tiết EPC — Tab Không hợp lệ (hiển thị lý do lỗi & nút xóa)', implementedBy: 'ReceivingEpcDetailScreen' },
   { nodeId: '1710:1270', cluster: 'RFID_SCANNER_AND_EPC_DETAIL', title: 'Chi tiết EPC — Chế độ Chỉnh sửa (Hủy gán / Lưu kết quả / Hủy)', implementedBy: 'ReceivingEpcDetailScreen' },
-  { nodeId: '1710:1425', cluster: 'RFID_SCANNER_AND_EPC_DETAIL', title: 'Modal Xác nhận xóa EPC lỗi khỏi danh sách', implementedBy: 'ConfirmRemoveInvalidEpcModal' },
-  { nodeId: '1710:1670', cluster: 'RFID_SCANNER_AND_EPC_DETAIL', title: 'Quét bổ sung RFID từ màn Chi tiết EPC', implementedBy: 'ReceivingRfidScannerScreen' },
-  { nodeId: '1710:2223', cluster: 'RFID_SCANNER_AND_EPC_DETAIL', title: 'Chi tiết EPC đã hoàn thành (Read-only + Tìm EPC)', implementedBy: 'ReceivingEpcDetailScreen' },
+  { nodeId: '1710:1425', cluster: 'RFID_SCANNER_AND_EPC_DETAIL', title: 'Modal Xác nhận xóa EPC không hợp lệ khỏi danh sách', implementedBy: 'ConfirmDeleteInvalidEpcDialog' },
+  { nodeId: '1710:1670', cluster: 'RFID_SCANNER_AND_EPC_DETAIL', title: 'Quét bổ sung RFID từ màn Chi tiết EPC (cộng dồn không xóa cũ)', implementedBy: 'ReceivingRfidScannerScreen' },
+  { nodeId: '1710:2223', cluster: 'RFID_SCANNER_AND_EPC_DETAIL', title: 'Chi tiết EPC đã hoàn thành (Read-only + nút Tìm EPC)', implementedBy: 'ReceivingEpcDetailScreen' },
 
-  // RFID Completion & History (4)
-  { nodeId: '1710:1805', cluster: 'RFID_COMPLETION_AND_HISTORY', title: 'Modal Hoàn thành phiếu nhập? (RFID)', implementedBy: 'ConfirmCompleteReceiptModal' },
+  // RFID Completion & History (6)
+  { nodeId: '1710:1805', cluster: 'RFID_COMPLETION_AND_HISTORY', title: 'Modal Xác nhận Hoàn thành Phiếu Nhập RFID', implementedBy: 'CompleteReceiptConfirmDialog' },
   { nodeId: '1710:1818', cluster: 'RFID_COMPLETION_AND_HISTORY', title: 'Toast Đã tạo phiếu nhập hàng thành công (RFID)', implementedBy: 'ReceivingToastBanner' },
-  { nodeId: '1710:2043', cluster: 'RFID_COMPLETION_AND_HISTORY', title: 'Danh sách Phiếu nhập hàng sau khi hoàn thành RFID', implementedBy: 'SupplierReceivingListScreen' },
-  { nodeId: '1710:2161', cluster: 'RFID_COMPLETION_AND_HISTORY', title: 'Chi tiết Phiếu nhập hàng RFID Đã hoàn thành (Read-only)', implementedBy: 'SupplierReceivingEditorScreen' },
+  { nodeId: '1829:1757', cluster: 'RFID_COMPLETION_AND_HISTORY', title: 'Toast & điều hướng cập nhật sau khi hoàn thành Phiếu Nhập từ PL Detail', implementedBy: 'ReceivingToastBanner' },
+  { nodeId: '1710:2043', cluster: 'RFID_COMPLETION_AND_HISTORY', title: 'Danh sách Nhập hàng sau khi hoàn thành Phiếu Nhập RFID', implementedBy: 'SupplierReceivingListScreen' },
+  { nodeId: '1710:2161', cluster: 'RFID_COMPLETION_AND_HISTORY', title: 'Chi tiết Phiếu Nhập RFID Đã hoàn thành (Read-only)', implementedBy: 'SupplierReceivingEditorScreen' },
+  { nodeId: '1710:3006', cluster: 'RFID_COMPLETION_AND_HISTORY', title: 'Chi tiết Phiếu Nhập RFID Đã hoàn thành (Read-only — mở từ Danh sách Nhập hàng)', implementedBy: 'SupplierReceivingEditorScreen' },
 
-  // Non-RFID Editor (7)
-  { nodeId: '1829:1167', cluster: 'NON_RFID_EDITOR', title: 'Tạo Phiếu nhập Non-RFID — Tab Chưa nhập (ban đầu)', implementedBy: 'SupplierReceivingEditorScreen' },
-  { nodeId: '1829:1301', cluster: 'NON_RFID_EDITOR', title: 'Tạo Phiếu nhập Non-RFID — Tab Khớp (Empty)', implementedBy: 'SupplierReceivingEditorScreen' },
-  { nodeId: '1829:1408', cluster: 'NON_RFID_EDITOR', title: 'Tạo Phiếu nhập Non-RFID — Tab Lệch (Empty)', implementedBy: 'SupplierReceivingEditorScreen' },
-  { nodeId: '1829:1480', cluster: 'NON_RFID_EDITOR', title: 'Phiếu nhập Non-RFID — Tab Lệch (nhập thiếu một phần)', implementedBy: 'SupplierReceivingEditorScreen' },
-  { nodeId: '1829:1583', cluster: 'NON_RFID_EDITOR', title: 'Phiếu nhập Non-RFID — Tab Khớp (nhập đúng SL còn lại)', implementedBy: 'SupplierReceivingEditorScreen' },
-  { nodeId: '1829:1670', cluster: 'NON_RFID_EDITOR', title: 'Phiếu nhập Non-RFID — Tab Lệch (nhập vượt SL còn lại +N)', implementedBy: 'SupplierReceivingEditorScreen' },
-  { nodeId: '1829:1757', cluster: 'NON_RFID_EDITOR', title: 'Phiếu nhập Non-RFID — Đã lưu tạm (Nháp)', implementedBy: 'SupplierReceivingEditorScreen' },
+  // Non-RFID Editor (9)
+  { nodeId: '1829:407', cluster: 'NON_RFID_EDITOR', title: 'Tạo Phiếu Nhập Thường (Non-RFID) — Danh sách SKU chưa nhập ban đầu', implementedBy: 'SupplierReceivingEditorScreen' },
+  { nodeId: '1829:553', cluster: 'NON_RFID_EDITOR', title: 'Phiếu Nhập Thường (Non-RFID) — Nhập số lượng một phần (Lệch thiếu)', implementedBy: 'SupplierReceivingEditorScreen' },
+  { nodeId: '1829:614', cluster: 'NON_RFID_EDITOR', title: 'Phiếu Nhập Thường (Non-RFID) — Nhập số lượng khớp SL dự kiến', implementedBy: 'SupplierReceivingEditorScreen' },
+  { nodeId: '1829:811', cluster: 'NON_RFID_EDITOR', title: 'Phiếu Nhập Thường (Non-RFID) — Nhập vượt SL còn lại (Lệch dư +N)', implementedBy: 'SupplierReceivingEditorScreen' },
+  { nodeId: '1829:912', cluster: 'NON_RFID_EDITOR', title: 'Phiếu Nhập Thường (Non-RFID) — Chỉnh sửa thay thế số lượng SKU', implementedBy: 'SupplierReceivingEditorScreen' },
+  { nodeId: '1829:975', cluster: 'NON_RFID_EDITOR', title: 'Phiếu Nhập Thường (Non-RFID) — Đủ điều kiện Lưu tạm / Hoàn thành', implementedBy: 'SupplierReceivingEditorScreen' },
+  { nodeId: '1829:1167', cluster: 'NON_RFID_EDITOR', title: 'Tạo Phiếu Nhập Thường (Non-RFID) — 3-tab Chưa nhập / Khớp / Lệch', implementedBy: 'SupplierReceivingEditorScreen' },
+  { nodeId: '1829:1301', cluster: 'NON_RFID_EDITOR', title: 'Phiếu Nhập Thường (Non-RFID) — Tab Khớp', implementedBy: 'SupplierReceivingEditorScreen' },
+  { nodeId: '1829:1408', cluster: 'NON_RFID_EDITOR', title: 'Phiếu Nhập Thường (Non-RFID) — Tab Lệch', implementedBy: 'SupplierReceivingEditorScreen' },
 
-  // Non-RFID Quantity (6)
-  { nodeId: '1710:2491', cluster: 'NON_RFID_QUANTITY', title: 'Nhập số lượng sản phẩm Non-RFID (ban đầu)', implementedBy: 'ReceivingQuantityScreen' },
-  { nodeId: '1710:2541', cluster: 'NON_RFID_QUANTITY', title: 'Nhập số lượng sản phẩm Non-RFID (đang nhập giá trị)', implementedBy: 'ReceivingQuantityScreen' },
-  { nodeId: '1710:2653', cluster: 'NON_RFID_QUANTITY', title: 'Nhập số lượng sản phẩm Non-RFID (lỗi số không hợp lệ)', implementedBy: 'ReceivingQuantityScreen' },
-  { nodeId: '1710:2772', cluster: 'NON_RFID_QUANTITY', title: 'Chỉnh sửa số lượng sản phẩm Non-RFID (thay thế SL hiện tại)', implementedBy: 'ReceivingQuantityScreen' },
-  { nodeId: '1710:2789', cluster: 'NON_RFID_QUANTITY', title: 'Nhập số lượng sản phẩm Non-RFID vượt SL còn lại (cảnh báo lệch dư)', implementedBy: 'ReceivingQuantityScreen' },
-  { nodeId: '1710:3124', cluster: 'NON_RFID_QUANTITY', title: 'Xem lại số lượng Non-RFID từ phiếu Nháp', implementedBy: 'ReceivingQuantityScreen' },
+  // Non-RFID Quantity (4)
+  { nodeId: '1710:2491', cluster: 'NON_RFID_QUANTITY', title: 'Nhập số lượng sản phẩm Thường (Non-RFID — Màn nhập số lượng ban đầu)', implementedBy: 'ReceivingQuantityScreen' },
+  { nodeId: '1710:2541', cluster: 'NON_RFID_QUANTITY', title: 'Nhập số lượng sản phẩm Thường (Non-RFID — Đang nhập giá trị)', implementedBy: 'ReceivingQuantityScreen' },
+  { nodeId: '1710:2789', cluster: 'NON_RFID_QUANTITY', title: 'Nhập số lượng sản phẩm Thường vượt SL còn lại (Cảnh báo lệch dư +N)', implementedBy: 'ReceivingQuantityScreen' },
+  { nodeId: '1710:3124', cluster: 'NON_RFID_QUANTITY', title: 'Xem / chỉnh sửa số lượng Non-RFID từ phiếu Nháp', implementedBy: 'ReceivingQuantityScreen' },
 
-  // Non-RFID Draft, Completion & History (10)
-  { nodeId: '1829:1237', cluster: 'NON_RFID_DRAFT_COMPLETION_AND_HISTORY', title: 'Danh sách Phiếu nhập có bản Nháp Non-RFID', implementedBy: 'SupplierReceivingListScreen' },
-  { nodeId: '1710:2813', cluster: 'NON_RFID_DRAFT_COMPLETION_AND_HISTORY', title: 'Modal Hoàn thành phiếu nhập? (Non-RFID chuẩn / thiếu)', implementedBy: 'ConfirmCompleteReceiptModal' },
+  // Non-RFID Draft, Completion & History (9)
+  { nodeId: '1829:1237', cluster: 'NON_RFID_DRAFT_COMPLETION_AND_HISTORY', title: 'Modal Xác nhận Hoàn thành Phiếu Nhập (Chế độ Nháp / Có lệch)', implementedBy: 'CompleteReceiptConfirmDialog' },
+  { nodeId: '1710:2813', cluster: 'NON_RFID_DRAFT_COMPLETION_AND_HISTORY', title: 'Modal Xác nhận Hoàn thành Phiếu Nhập Thường (Non-RFID)', implementedBy: 'CompleteReceiptConfirmDialog' },
   { nodeId: '1710:2825', cluster: 'NON_RFID_DRAFT_COMPLETION_AND_HISTORY', title: 'Toast Đã tạo phiếu nhập hàng thành công (Non-RFID)', implementedBy: 'ReceivingToastBanner' },
-  { nodeId: '1710:2843', cluster: 'NON_RFID_DRAFT_COMPLETION_AND_HISTORY', title: 'Modal Hoàn thành phiếu nhập? (Non-RFID có cảnh báo nhập dư +N)', implementedBy: 'ConfirmCompleteReceiptModal' },
-  { nodeId: '1710:3006', cluster: 'NON_RFID_DRAFT_COMPLETION_AND_HISTORY', title: 'Chi tiết Phiếu nhập Non-RFID Đã hoàn thành (Read-only)', implementedBy: 'SupplierReceivingEditorScreen' },
-  { nodeId: '1710:3060', cluster: 'NON_RFID_DRAFT_COMPLETION_AND_HISTORY', title: 'Chi tiết Phiếu nhập Non-RFID Đã hoàn thành (có nhập dư +N)', implementedBy: 'SupplierReceivingEditorScreen' },
-  { nodeId: '1710:3172', cluster: 'NON_RFID_DRAFT_COMPLETION_AND_HISTORY', title: 'Danh sách Phiếu nhập Non-RFID đã lọc theo trạng thái Hoàn thành', implementedBy: 'SupplierReceivingListScreen' },
-  { nodeId: '1710:3184', cluster: 'NON_RFID_DRAFT_COMPLETION_AND_HISTORY', title: 'Danh sách Phiếu nhập Non-RFID đã lọc theo trạng thái Nháp', implementedBy: 'SupplierReceivingListScreen' },
-  { nodeId: '1710:3300', cluster: 'NON_RFID_DRAFT_COMPLETION_AND_HISTORY', title: 'Danh sách Packing List sau khi cập nhật tiến độ Đang nhập', implementedBy: 'PackingListScreen' },
-  { nodeId: '1710:3313', cluster: 'NON_RFID_DRAFT_COMPLETION_AND_HISTORY', title: 'Danh sách Phiếu nhập đã lọc theo PL từ nút SL Phiếu Nhập', implementedBy: 'SupplierReceivingListScreen' },
+  { nodeId: '1710:2843', cluster: 'NON_RFID_DRAFT_COMPLETION_AND_HISTORY', title: 'Toast / Xác nhận hoàn thành Phiếu Nhập từ luồng Nháp (Draft Resume)', implementedBy: 'ReceivingToastBanner' },
+  { nodeId: '1710:3060', cluster: 'NON_RFID_DRAFT_COMPLETION_AND_HISTORY', title: 'Chi tiết Phiếu Nhập Thường (Non-RFID) Đã hoàn thành (Read-only)', implementedBy: 'SupplierReceivingEditorScreen' },
+  { nodeId: '1710:3172', cluster: 'NON_RFID_DRAFT_COMPLETION_AND_HISTORY', title: 'Modal Xác nhận Lưu Tạm (Nháp) Phiếu Nhập', implementedBy: 'SaveDraftConfirmDialog' },
+  { nodeId: '1710:3184', cluster: 'NON_RFID_DRAFT_COMPLETION_AND_HISTORY', title: 'Danh sách Nhập hàng sau khi Lưu Tạm (hiển thị bản Nháp)', implementedBy: 'SupplierReceivingListScreen' },
+  { nodeId: '1710:3300', cluster: 'NON_RFID_DRAFT_COMPLETION_AND_HISTORY', title: 'Modal Xác nhận Lưu Tạm cập nhật bản Nháp', implementedBy: 'SaveDraftConfirmDialog' },
+  { nodeId: '1710:3313', cluster: 'NON_RFID_DRAFT_COMPLETION_AND_HISTORY', title: 'Danh sách Nhập hàng đã lọc theo Packing List từ nút Xem DS Nhập', implementedBy: 'SupplierReceivingListScreen' },
 ] as const;
+
+/**
+ * Non-Figma FRS-derived UI states explicitly labeled `FRS_DERIVED_UI` (R21-F06).
+ * Kept strictly distinct from the 57 Figma V2 frames above.
+ */
+export const P10_FRS_DERIVED_UI_STATES: ReadonlyArray<{
+  sourceTag: 'FRS_DERIVED_UI';
+  frsRef: string;
+  title: string;
+  implementedBy: string;
+}> = [
+  {
+    sourceTag: 'FRS_DERIVED_UI',
+    frsRef: 'WEB-M1-F7 / WEB-M1-F9 / R21-F01',
+    title: 'Badge & validation nguồn phân bổ hàng hoàn (RETURN_RETAGGING — KTT)',
+    implementedBy: 'PackingListDetailScreen / SupplierReceivingEditorScreen / returnAllocationLedger',
+  },
+  {
+    sourceTag: 'FRS_DERIVED_UI',
+    frsRef: 'CONFLICT-05 / APP-M1-F4',
+    title: 'Tab Cần xử lý (Mất) & thông báo post-Auto-Fix khi Ghi nhận RFID',
+    implementedBy: 'ReceivingRfidScannerScreen / ReceivingEpcDetailScreen / supplierReceivingDraftService',
+  },
+  {
+    sourceTag: 'FRS_DERIVED_UI',
+    frsRef: 'R21-F04',
+    title: 'Cảnh báo EPC phát sinh không hợp lệ khi tái kiểm tra trực tiếp tại thời điểm Ghi nhận',
+    implementedBy: 'ReceivingRfidScannerScreen / supplierReceivingDraftService',
+  },
+  {
+    sourceTag: 'FRS_DERIVED_UI',
+    frsRef: 'WEB-M7-F1 / R21-F05',
+    title: 'Cảnh báo phân quyền vai trò / phạm vi kho (ActorPermissionContext)',
+    implementedBy: 'ActorPermissionContext / supplierReceivingCompletionService',
+  },
+];
 
 /**
  * Legacy V1 frames (`1626:2`) explicitly superseded by V2 (`1710:3429`) and NEVER rendered.
@@ -126,20 +163,20 @@ export const P10_V1_LEGACY_SOURCE_REGISTRY: ReadonlyArray<{
   reconciliationNote: string;
 }> = [
   { v1NodeId: '1626:3', supersededByV2: '1710:262', reconciliationNote: 'V1 Submenu replaced by V2 Foundation Submenu.' },
-  { v1NodeId: '1626:4', supersededByV2: '1710:304', reconciliationNote: 'V1 Packing List replaced by V2 Packing List with strict filters.' },
-  { v1NodeId: '1626:5', supersededByV2: '1710:1904', reconciliationNote: 'V1 PL Detail replaced by V2 PL Detail with SL Phiếu Nhập action.' },
-  { v1NodeId: '1626:6', supersededByV2: '1710:480', reconciliationNote: 'V1 Receiving List replaced by V2 Receiving List.' },
-  { v1NodeId: '1626:7', supersededByV2: '1710:2318', reconciliationNote: 'V1 Type Modal replaced by V2 SelectReceivingTypeModal.' },
+  { v1NodeId: '1626:4', supersededByV2: '1710:400', reconciliationNote: 'V1 Packing List replaced by V2 Packing List with operational counters & filters.' },
+  { v1NodeId: '1626:5', supersededByV2: '1710:1904', reconciliationNote: 'V1 PL Detail replaced by V2 PL Detail with Xem DS Nhập action.' },
+  { v1NodeId: '1626:6', supersededByV2: '1710:304', reconciliationNote: 'V1 Receiving List replaced by V2 Receiving List.' },
+  { v1NodeId: '1626:7', supersededByV2: '1710:536', reconciliationNote: 'V1 Type Modal replaced by V2 ReceivingTypeDialog (1710:536 / 1710:559 / 1710:2318).' },
   { v1NodeId: '1626:8', supersededByV2: '1829:2', reconciliationNote: 'V1 Single-page RFID Receipt replaced by V2 3-tab RFID Editor.' },
   { v1NodeId: '1626:9', supersededByV2: '1710:907', reconciliationNote: 'V1 Scanner had Tìm EPC; removed in V2 per Notice 1626:14.' },
   { v1NodeId: '1626:10', supersededByV2: '1710:1029', reconciliationNote: 'V1 EPC list replaced by V2 EPC Detail with Tìm EPC & Edit mode.' },
-  { v1NodeId: '1626:11', supersededByV2: '1710:1198', reconciliationNote: 'V1 Invalid list replaced by V2 Invalid tab + ConfirmRemoveInvalidEpcModal.' },
+  { v1NodeId: '1626:11', supersededByV2: '1710:1198', reconciliationNote: 'V1 Invalid list replaced by V2 Invalid tab + ConfirmDeleteInvalidEpcDialog.' },
   { v1NodeId: '1626:12', supersededByV2: '1710:1270', reconciliationNote: 'V1 Edit view replaced by V2 Hủy gán + Lưu kết quả/Hủy.' },
-  { v1NodeId: '1626:13', supersededByV2: '1710:1805', reconciliationNote: 'V1 Confirmation modal replaced by V2 ConfirmCompleteReceiptModal.' },
+  { v1NodeId: '1626:13', supersededByV2: '1710:1805', reconciliationNote: 'V1 Confirmation modal replaced by V2 CompleteReceiptConfirmDialog.' },
   { v1NodeId: '1626:14', supersededByV2: '1710:907 / 1710:1029', reconciliationNote: 'Design change notice: remove Tìm EPC from raw scanner, keep on EPC Detail.' },
   { v1NodeId: '1626:32', supersededByV2: '1829:1167', reconciliationNote: 'V1 Non-RFID Receipt replaced by V2 3-tab Non-RFID Editor (1829:1167).' },
   { v1NodeId: '1626:33', supersededByV2: '1710:2491', reconciliationNote: 'V1 Quantity popup replaced by V2 dedicated ReceivingQuantityScreen.' },
-  { v1NodeId: '1626:34', supersededByV2: '1710:3006', reconciliationNote: 'V1 Completed view replaced by V2 Read-only Completed Editor.' },
+  { v1NodeId: '1626:34', supersededByV2: '1710:3060', reconciliationNote: 'V1 Completed view replaced by V2 Read-only Completed Editor (1710:3006 RFID / 1710:3060 Non-RFID).' },
 ];
 
 /**

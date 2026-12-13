@@ -49,20 +49,42 @@ import {
   resolveTargetEpcByCode,
   searchSelectableRadarEpcs,
 } from '../modules/epc-radar/services/radarTargetResolver';
+import { DEFAULT_DEMO_ACTOR } from '../domain/models/permissions';
 import { ensureP3FixturesSeeded } from '../modules/location-transfer/services/locationFixtureProvider';
-import { completeLocationTransfer } from '../modules/location-transfer/services/locationTransferService';
+import { completeLocationTransfer as rawCompleteLocationTransfer } from '../modules/location-transfer/services/locationTransferService';
 import { validateScannedBatchForLocationTransfer } from '../modules/location-transfer/services/locationTransferValidation';
 import {
   mergeP2ValidatedEpcs,
   validateScannedBatchForReceipt,
 } from '../modules/transfer-in/services/receivingValidation';
-import { completeRfidReceipt } from '../modules/transfer-in/services/transferInboundService';
+import { completeRfidReceipt as rawCompleteRfidReceipt } from '../modules/transfer-in/services/transferInboundService';
 import { ensureP1MasterFixturesSeeded } from '../modules/transfer-out/services/transferFixtureProvider';
 import {
-  completeTransferOutbound,
+  completeTransferOutbound as rawCompleteTransferOutbound,
   createWorkingDraftFromSetup,
 } from '../modules/transfer-out/services/transferOutboundService';
 import { classifyEpcForP1 } from '../modules/transfer-out/services/transferScanValidator';
+
+// R21-F05: Legacy test harness passes explicit authorized actor
+const completeLocationTransfer: typeof rawCompleteLocationTransfer = (
+  repo,
+  params
+) =>
+  rawCompleteLocationTransfer(repo, {
+    actor: DEFAULT_DEMO_ACTOR,
+    ...params,
+  });
+const completeRfidReceipt: typeof rawCompleteRfidReceipt = (repo, params) =>
+  rawCompleteRfidReceipt(repo, {
+    actor: DEFAULT_DEMO_ACTOR,
+    ...params,
+  });
+const completeTransferOutbound: typeof rawCompleteTransferOutbound = (
+  repo,
+  draft,
+  actor = DEFAULT_DEMO_ACTOR,
+  options
+) => rawCompleteTransferOutbound(repo, draft, actor, options);
 import { MockDomainRepository } from '../services/repositories/mockRepository';
 import {
   ScannerMode,

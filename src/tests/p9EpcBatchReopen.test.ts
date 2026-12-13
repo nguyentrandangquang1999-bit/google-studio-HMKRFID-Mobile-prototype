@@ -72,8 +72,9 @@ import {
   P8_ROUTE_PATHS,
   registerP8Routes,
 } from '../modules/epc-batch/p8Routes';
+import { DEFAULT_DEMO_ACTOR } from '../domain/models/permissions';
 import {
-  completeEpcBatch,
+  completeEpcBatch as rawCompleteEpcBatch,
   evaluateBatchCompletionEligibility,
 } from '../modules/epc-batch/services/batchCompletionService';
 import {
@@ -82,14 +83,14 @@ import {
 } from '../modules/epc-batch/services/batchCounterCalculator';
 import { ensureP8BatchFixturesSeeded } from '../modules/epc-batch/services/batchFixtureProvider';
 import {
-  recordBatchScanSession,
-  resolveBatchInvalidObservation,
-  startBatchReconciliation,
+  recordBatchScanSession as rawRecordBatchScanSession,
+  resolveBatchInvalidObservation as rawResolveBatchInvalidObservation,
+  startBatchReconciliation as rawStartBatchReconciliation,
 } from '../modules/epc-batch/services/batchReconciliationService';
 import {
   buildBatchReopenSignature,
   evaluateBatchReopenEligibility,
-  reopenCompletedEpcBatch,
+  reopenCompletedEpcBatch as rawReopenCompletedEpcBatch,
 } from '../modules/epc-batch/services/batchReopenService';
 import {
   evaluateBatchScanSession,
@@ -98,6 +99,29 @@ import {
   RawBatchScanInput,
 } from '../modules/epc-batch/services/batchTagEligibilityPolicy';
 import { ensureP3FixturesSeeded } from '../modules/location-transfer/services/locationFixtureProvider';
+
+// R21-F05: Legacy test harness passes explicit authorized actor
+const startBatchReconciliation: typeof rawStartBatchReconciliation = (
+  repo,
+  params
+) =>
+  rawStartBatchReconciliation(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
+const recordBatchScanSession: typeof rawRecordBatchScanSession = (
+  repo,
+  params
+) => rawRecordBatchScanSession(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
+const resolveBatchInvalidObservation: typeof rawResolveBatchInvalidObservation =
+  (repo, params) =>
+    rawResolveBatchInvalidObservation(repo, {
+      actor: DEFAULT_DEMO_ACTOR,
+      ...params,
+    });
+const completeEpcBatch: typeof rawCompleteEpcBatch = (repo, params) =>
+  rawCompleteEpcBatch(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
+const reopenCompletedEpcBatch: typeof rawReopenCompletedEpcBatch = (
+  repo,
+  params
+) => rawReopenCompletedEpcBatch(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
 import { ensureP1MasterFixturesSeeded } from '../modules/transfer-out/services/transferFixtureProvider';
 import {
   MockDomainRepository,

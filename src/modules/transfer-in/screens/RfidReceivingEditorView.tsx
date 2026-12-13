@@ -157,6 +157,10 @@ export const RfidReceivingEditorView: React.FC<
     onNavigate(P2_ROUTE_PATHS.LIST);
   };
 
+  const [reviewedShortageSig, setReviewedShortageSig] = useState<
+    string | undefined
+  >(undefined);
+
   const executeCompletion = (shortageConfirmed: boolean) => {
     if (completingLoading || isMutating) return;
     setConfirmOpen(false);
@@ -164,7 +168,12 @@ export const RfidReceivingEditorView: React.FC<
     setCompletingLoading(true);
     completingTimerRef.current = setTimeout(() => {
       completingTimerRef.current = null;
-      const result = completeRfid({ shortageConfirmed });
+      const result = completeRfid({
+        shortageConfirmed,
+        reviewedShortageSignature: shortageConfirmed
+          ? reviewedShortageSig
+          : undefined,
+      });
       setCompletingLoading(false);
       if (!result.success) {
         setFailureReason(
@@ -176,9 +185,11 @@ export const RfidReceivingEditorView: React.FC<
 
   const handleRequestComplete = () => {
     if (eligibility.requiresShortageConfirmation) {
+      setReviewedShortageSig(eligibility.shortageSignature);
       setShortageConfirmOpen(true);
       return;
     }
+    setReviewedShortageSig(undefined);
     setConfirmOpen(true);
   };
 
@@ -188,7 +199,8 @@ export const RfidReceivingEditorView: React.FC<
   };
 
   const blockingHelper = !canCompleteOrConfirmShortage
-    ? 'Vui lòng xử lý tất cả EPC không hợp lệ trước khi hoàn thành'
+    ? eligibility.errorMessage ??
+      'Vui lòng xử lý tất cả EPC không hợp lệ trước khi hoàn thành'
     : eligibility.requiresShortageConfirmation
       ? `Còn thiếu ${grouped.totalMissingEpcCount} EPC dự kiến — nhấn Hoàn thành để xác nhận nhận thiếu`
       : null;

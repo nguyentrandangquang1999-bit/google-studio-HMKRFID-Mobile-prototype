@@ -21,8 +21,9 @@ import {
   StocktakeLocationProgressStatus,
   StocktakeStatus,
 } from '../domain/models/stocktake';
+import { DEFAULT_DEMO_ACTOR } from '../domain/models/permissions';
 import { ensureP3FixturesSeeded } from '../modules/location-transfer/services/locationFixtureProvider';
-import { completeLocationTransfer } from '../modules/location-transfer/services/locationTransferService';
+import { completeLocationTransfer as rawCompleteLocationTransfer } from '../modules/location-transfer/services/locationTransferService';
 import { validateScannedBatchForLocationTransfer } from '../modules/location-transfer/services/locationTransferValidation';
 import {
   P5_FIGMA_SOURCE_META,
@@ -56,15 +57,49 @@ import {
   validateStocktakeFilterDateRange,
 } from '../modules/stocktake/services/stocktakeSelectors';
 import {
-  completeStocktakeDocument,
-  confirmStocktakeLocation,
-  createStocktakeDocument,
+  completeStocktakeDocument as rawCompleteStocktakeDocument,
+  confirmStocktakeLocation as rawConfirmStocktakeLocation,
+  createStocktakeDocument as rawCreateStocktakeDocument,
 } from '../modules/stocktake/services/stocktakeWorkflowService';
 import { ensureP1MasterFixturesSeeded } from '../modules/transfer-out/services/transferFixtureProvider';
 import {
   MockDomainRepository,
   StorageAdapter,
 } from '../services/repositories/mockRepository';
+
+// R21-F05: Legacy test harness passes explicit authorized actor
+const completeLocationTransfer: typeof rawCompleteLocationTransfer = (
+  repo,
+  params
+) =>
+  rawCompleteLocationTransfer(repo, {
+    actor: DEFAULT_DEMO_ACTOR,
+    ...params,
+  });
+const createStocktakeDocument: typeof rawCreateStocktakeDocument = (
+  repo,
+  params
+) =>
+  rawCreateStocktakeDocument(repo, {
+    actor: DEFAULT_DEMO_ACTOR,
+    ...params,
+  });
+const confirmStocktakeLocation: typeof rawConfirmStocktakeLocation = (
+  repo,
+  params
+) =>
+  rawConfirmStocktakeLocation(repo, {
+    actor: DEFAULT_DEMO_ACTOR,
+    ...params,
+  });
+const completeStocktakeDocument: typeof rawCompleteStocktakeDocument = (
+  repo,
+  params
+) =>
+  rawCompleteStocktakeDocument(repo, {
+    actor: DEFAULT_DEMO_ACTOR,
+    ...params,
+  });
 
 interface TestRecord {
   id: string;

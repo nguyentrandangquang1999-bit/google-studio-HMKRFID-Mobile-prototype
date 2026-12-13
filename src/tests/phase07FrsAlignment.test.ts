@@ -1,15 +1,15 @@
 /**
- * Phase 07 R2.0 — Comprehensive FRS Alignment, Security, Accounting, Auto-Fix,
- * Navigation, Traceability, Rollback, Migration & E2E Test Suite (v2.0.0)
+ * Phase 07 R2.1 — Comprehensive FRS Alignment, Security, Accounting, Auto-Fix,
+ * Navigation, Traceability, Rollback, Migration, E2E & Targeted Closure Suite (v2.0.1)
  *
  * Covers:
- * - FINAL-F01..F06
+ * - FINAL-F01..F06 + R21-F01..F06
  * - Master Data Parent/Child & SKU Lifecycle (ACTIVE / DISCONTINUED / DEACTIVATED)
  * - 4 Explicit Inventory Types + Weighted Average Cost + WH-KTT & RECEIVING-BAY-A/B/KTT
  * - Shared Durable Auto-Fix (`Ghi nhận`) + Audit/Discrepancy/SIMULATED_NOTIFICATION evidence
- * - RBAC + Warehouse Scope Matrix (4 roles x module capabilities x warehouse isolation)
- * - Non-destructive v1.9.0 -> v2.0.0 Migration & Idempotency
- * - 4 End-to-End Cross-Module Lifecycles
+ * - Strict RBAC + Warehouse Scope Matrix (4 roles x module capabilities x warehouse isolation, zero silent fallback)
+ * - Non-destructive v1.9.0 -> v2.0.0/v2.0.1 Migration & Idempotency
+ * - 4 End-to-End Cross-Module Lifecycles + 6 Targeted R2.1 Closure Verification Suites
  */
 
 import assert from 'node:assert/strict';
@@ -61,6 +61,7 @@ import {
   ActorRole,
   AppCapability,
   checkActorPermission,
+  DEFAULT_DEMO_ACTOR,
   DEMO_ACTOR_PROFILES,
 } from '../domain/models/permissions';
 import { StocktakeStatus } from '../domain/models/stocktake';
@@ -92,12 +93,21 @@ import { createDisposalDraftFromScan } from '../modules/epc-disposal/services/di
 import { validateEpcForDisposal } from '../modules/epc-disposal/services/disposalEpcValidator';
 import { completeLocationTransfer } from '../modules/location-transfer/services/locationTransferService';
 import { validateScannedBatchForLocationTransfer } from '../modules/location-transfer/services/locationTransferValidation';
-import { P10_V2_SOURCE_COVERAGE_MATRIX } from '../modules/packing-receiving/docs/p10Traceability';
+import { BatchRealtimeScannerController } from '../modules/epc-batch/services/batchRealtimeScannerController';
+import {
+  P10_FIGMA_SOURCE_META,
+  P10_FRS_DERIVED_UI_STATES,
+  P10_V2_SOURCE_COVERAGE_MATRIX,
+} from '../modules/packing-receiving/docs/p10Traceability';
 import { P10_ROUTE_PATHS } from '../modules/packing-receiving/p10Routes';
 import {
+  computeOperationalPackingListCounts,
   computePackingListSummary,
+  DEFAULT_PACKING_LIST_FILTERS,
+  filterPackingLists,
   validateReceiptAgainstAuthoritativePackingList,
 } from '../modules/packing-receiving/services/packingListReadModel';
+import { buildReturnTransferLineId } from '../modules/packing-receiving/services/returnAllocationLedger';
 import { ensureP10FixturesSeeded } from '../modules/packing-receiving/services/packingReceivingFixtureProvider';
 import { evaluateReceivingDocNavigationGuard } from '../modules/packing-receiving/services/receivingNavigationGuard';
 import {
@@ -126,9 +136,12 @@ import {
 } from '../modules/stocktake/services/stocktakeWorkflowService';
 import { validateScannedBatchForReceipt } from '../modules/transfer-in/services/receivingValidation';
 import {
+  buildRfidShortageSignature,
   completeNonRfidReceipt,
   completeRfidReceipt,
 } from '../modules/transfer-in/services/transferInboundService';
+import { ScanSessionState } from '../services/scanner/scannerContracts';
+import { ScanSimulationService } from '../services/scanner/scanSimulationService';
 import { ensureP1MasterFixturesSeeded } from '../modules/transfer-out/services/transferFixtureProvider';
 import {
   completeTransferOutbound,
@@ -372,7 +385,7 @@ runTest(
     storage.failWrites = true;
     const beforeFingerprint = JSON.stringify(repo.getSnapshot());
 
-    const p1Fail = saveTransferDraft(repo, p1Draft);
+    const p1Fail = saveTransferDraft(repo, p1Draft, DEFAULT_DEMO_ACTOR);
     assert.equal(p1Fail.success, false);
     assert.equal(p1Fail.errorCode, 'PERSISTENCE_FAILED');
     assert.equal(JSON.stringify(repo.getSnapshot()), beforeFingerprint);
@@ -393,6 +406,7 @@ runTest(
       selectedSkuId: null,
       recordedValidEpcs: p3Batch.recordedValidEpcs,
       recordedInvalidEpcs: [],
+      actor: DEFAULT_DEMO_ACTOR,
     });
     assert.equal(p3Fail.success, false);
     assert.equal(p3Fail.errorCode, 'PERSISTENCE_FAILED');
@@ -402,6 +416,7 @@ runTest(
     const p5Fail = createStocktakeDocument(repo, {
       warehouseId: 'WH-A',
       selectedLocationIds: ['LOC-A-R1-S1-B1'],
+      actor: DEFAULT_DEMO_ACTOR,
     });
     assert.equal(p5Fail.success, false);
     assert.equal(p5Fail.errorCode, 'PERSISTENCE_FAILED');
@@ -412,6 +427,7 @@ runTest(
       activeWarehouseId: 'WH-A',
       rawScannedCodes: [activeEpcA.epcCode],
       reasonCode: DisposalReasonCode.DAMAGED,
+      actor: DEFAULT_DEMO_ACTOR,
     });
     assert.equal(p7Fail.success, false);
     assert.equal(p7Fail.errorCode, 'PERSISTENCE_FAILED');
@@ -421,6 +437,7 @@ runTest(
     const p8Fail = startBatchReconciliation(repo, {
       batchId: 'BATCH-002',
       activeWarehouseId: 'WH-A',
+      actor: DEFAULT_DEMO_ACTOR,
     });
     assert.equal(p8Fail.success, false);
     assert.equal(p8Fail.errorCode, 'PERSISTENCE_FAILED');
@@ -450,6 +467,7 @@ runTest(
     const p10DraftFail = saveSupplierReceivingDraft(repo, {
       workingReceipt: pn,
       activeWarehouseId: 'WH-A',
+      actor: DEFAULT_DEMO_ACTOR,
     });
     assert.equal(p10DraftFail.success, false);
     assert.equal(p10DraftFail.errorCode, 'PERSISTENCE_FAILED');
@@ -473,6 +491,7 @@ runTest(
         sessionId: 'SES-F01-LOST',
         rawCount: 1,
         activeWarehouseId: 'WH-A',
+        actor: DEFAULT_DEMO_ACTOR,
       });
       assert.equal(autoFixFail.success, false);
       assert.equal(autoFixFail.errorCode, 'PERSISTENCE_FAILED');
@@ -491,6 +510,7 @@ runTest(
         pn,
         'WH-A'
       ),
+      actor: DEFAULT_DEMO_ACTOR,
     });
     assert.equal(p10Ok.success, true, p10Ok.errorMessage);
     assert.equal(
@@ -630,6 +650,7 @@ runTest(
       activeWarehouseId: 'WH-A',
       reviewedReopenSignature: 'INVALID_SIG',
       reopenRequestId: 'PROBE',
+      actor: DEFAULT_DEMO_ACTOR,
     });
     assert.equal(reopenElig.success, false);
 
@@ -640,6 +661,7 @@ runTest(
       activeWarehouseId: 'WH-A',
       reviewedReopenSignature: validReopenSig,
       reopenRequestId: 'REQ-F03-REOPEN',
+      actor: DEFAULT_DEMO_ACTOR,
     });
     assert.equal(reopened.success, true, reopened.errorMessage);
     assert.equal(
@@ -654,6 +676,7 @@ runTest(
       activeWarehouseId: 'WH-A',
       completionOperationId: 'OP-F03-STALE',
       reviewedCompletionSignature: staleSig,
+      actor: DEFAULT_DEMO_ACTOR,
     });
     assert.equal(staleAttempt.success, false);
 
@@ -873,6 +896,7 @@ runTest(
       sessionId: 'SES-P10-LOST',
       rawCount: 1,
       activeWarehouseId: 'WH-A',
+      actor: DEFAULT_DEMO_ACTOR,
     });
     assert.equal(committed.success, true, committed.errorMessage);
     assert.equal(committed.autoFixedCount, 1);
@@ -1025,7 +1049,11 @@ runTest(
     const { repo } = createPhase07Repo();
 
     // 1. P8 confirm EPC-B01-0001 inside RECONCILING BATCH-001 (CONFLICT-03) -> P10 receiving assigns RECEIVING-BAY-A
-    startBatchReconciliation(repo, { batchId: 'BATCH-001', activeWarehouseId: 'WH-A' });
+    startBatchReconciliation(repo, {
+      batchId: 'BATCH-001',
+      activeWarehouseId: 'WH-A',
+      actor: DEFAULT_DEMO_ACTOR,
+    });
     const b1 = getBatch(repo, 'BATCH-001');
     const b1Eval = evaluateBatchScanSession(
       repo.getSnapshot(),
@@ -1050,6 +1078,7 @@ runTest(
       invalidObservations: [],
       reviewedSessionSignature: b1Eval.sessionSignature,
       expectedReconciliationRevision: getBatchReconciliationRevision(b1),
+      actor: DEFAULT_DEMO_ACTOR,
     });
     assert.equal(b1Rec.success, true, b1Rec.errorMessage);
     assert.equal(getBatch(repo, 'BATCH-001').status, EpcBatchStatus.RECONCILING);
@@ -1085,6 +1114,7 @@ runTest(
         pn,
         'WH-A'
       ),
+      actor: DEFAULT_DEMO_ACTOR,
     });
     assert.equal(p10Res.success, true, p10Res.errorMessage);
     assert.equal(
@@ -1109,6 +1139,7 @@ runTest(
         selectedSkuId: null,
         recordedValidEpcs: p3Batch.recordedValidEpcs,
         recordedInvalidEpcs: [],
+        actor: DEFAULT_DEMO_ACTOR,
       }).success,
       true
     );
@@ -1118,7 +1149,7 @@ runTest(
     p1Draft.recordedEpcs = [
       classifyEpcForP1(repo.getSnapshot(), 'EPC-B01-0001', 'WH-A'),
     ];
-    const p1Done = completeTransferOutbound(repo, p1Draft);
+    const p1Done = completeTransferOutbound(repo, p1Draft, DEFAULT_DEMO_ACTOR);
     assert.equal(p1Done.success, true, p1Done.errorMessage);
     const p2Validated = validateScannedBatchForReceipt(
       repo.getSnapshot(),
@@ -1130,6 +1161,7 @@ runTest(
       activeWarehouseId: 'WH-B',
       recordedValidEpcs: p2Validated,
       recordedInvalidEpcs: [],
+      actor: DEFAULT_DEMO_ACTOR,
     });
     assert.equal(p2Done.success, true, p2Done.errorMessage);
     assert.equal(
@@ -1141,6 +1173,7 @@ runTest(
     const stDoc = createStocktakeDocument(repo, {
       warehouseId: 'WH-B',
       selectedLocationIds: ['RECEIVING-BAY-B'],
+      actor: DEFAULT_DEMO_ACTOR,
     }).document!;
     const stLoc = stDoc.selectedLocations[0];
     const stAnalysis = analyzeLocationObservation(
@@ -1154,10 +1187,12 @@ runTest(
       warehouseId: 'WH-B',
       locationId: 'RECEIVING-BAY-B',
       analysis: stAnalysis,
+      actor: DEFAULT_DEMO_ACTOR,
     });
     const stDone = completeStocktakeDocument(repo, {
       stocktakeId: stDoc.id,
       warehouseId: 'WH-B',
+      actor: DEFAULT_DEMO_ACTOR,
     });
     assert.equal(stDone.success, true);
     assert.equal(stDone.document?.status, StocktakeStatus.SUBMITTED_FOR_APPROVAL);
@@ -1172,10 +1207,12 @@ runTest(
       activeWarehouseId: 'WH-B',
       rawScannedCodes: ['EPC-B01-0001'],
       reasonCode: DisposalReasonCode.DAMAGED,
+      actor: DEFAULT_DEMO_ACTOR,
     }).document!;
     const dispDone = completeDisposalDocument(repo, {
       disposalId: dispDraft.id,
       activeWarehouseId: 'WH-B',
+      actor: DEFAULT_DEMO_ACTOR,
     });
     assert.equal(dispDone.success, true);
     assert.equal(dispDone.document?.status, EpcDisposalStatus.COMPLETED);
@@ -1193,7 +1230,7 @@ runTest(
   () => {
     const { repo } = createPhase07Repo();
 
-    // Seed RETURNED RFID EPC in WH-A + TEMP_BRANCH inventory + RETURN_RETAGGING PL in WH-KTT
+    // Seed RETURNED RFID EPC in WH-A + TEMP_BRANCH inventory
     const returnedCode = 'EPC-RET-E2E-001';
     repo.commitDomainUpdateWithResult((draft) => {
       draft.epcs.push({
@@ -1212,39 +1249,6 @@ runTest(
         inventoryType: InventoryType.TEMP_BRANCH,
         quantity: 1,
       });
-      draft.packingLists.push({
-        id: 'PL-RET-E2E-01',
-        documentCode: 'PL-RET-001',
-        documentType: 'PACKING_LIST',
-        packingListType: 'RETURN_RETAGGING',
-        warehouseId: 'WH-KTT',
-        supplierId: 'SUP-RET',
-        supplierCode: 'HMK-RET',
-        supplierName: 'Dán lại nhãn Hàng hoàn',
-        createdAt: '2026-04-01T08:00:00.000Z',
-        updatedAt: '2026-04-01T08:00:00.000Z',
-        status: PackingListStatus.WAITING_RECEIPT,
-        expectedLines: [
-          {
-            lineId: 'PLRET-L1',
-            skuId: 'SKU-RFID-A',
-            skuCode: 'SKU-RFID-A',
-            productName: 'Gọng nhựa ABC',
-            goodsType: SupplierReceivingType.RFID,
-            expectedQuantity: 1,
-            historicalReceivedQuantity: 0,
-            unitCost: 850000,
-            returnAllocations: [
-              {
-                allocationId: 'RET-ALLOC-E2E-01',
-                sourceTransferDocumentId: 'TRF-RET-SEED-KTT-01',
-                skuId: 'SKU-RFID-A',
-                allocatedQuantity: 1,
-              },
-            ],
-          },
-        ],
-      } as PackingListDocument);
       return draft;
     });
 
@@ -1266,11 +1270,12 @@ runTest(
         selectedSkuId: null,
         recordedValidEpcs: p3Ret.recordedValidEpcs,
         recordedInvalidEpcs: [],
+        actor: DEFAULT_DEMO_ACTOR,
       }).success,
       true
     );
 
-    // 2. P1 Return Transfer WH-A -> WH-KTT (TEMP_BRANCH -1) & P2 Inbound at WH-KTT (TEMP_CENTRAL +1)
+    // 2. P1 Return Transfer WH-A -> WH-KTT (TEMP_BRANCH -1) & P2 Inbound at WH-KTT (TEMP_CENTRAL +1 with exact sourceReferenceId)
     const retDraft = createWorkingDraftFromSetup(
       'WH-A',
       'WH-KTT',
@@ -1290,7 +1295,7 @@ runTest(
         'RETURN_TRANSFER'
       ),
     ];
-    const retOut = completeTransferOutbound(repo, retDraft);
+    const retOut = completeTransferOutbound(repo, retDraft, DEFAULT_DEMO_ACTOR);
     assert.equal(retOut.success, true, retOut.errorMessage);
     assert.equal(
       getInventoryBucketQuantity(
@@ -1319,6 +1324,7 @@ runTest(
       activeWarehouseId: 'WH-KTT',
       recordedValidEpcs: retP2Scan,
       recordedInvalidEpcs: [],
+      actor: DEFAULT_DEMO_ACTOR,
     });
     assert.equal(retIn.success, true, retIn.errorMessage);
     assert.equal(
@@ -1328,6 +1334,49 @@ runTest(
       ),
       kttTempBefore + 1
     );
+
+    // R21-F01: Seed RETURN_RETAGGING PL referencing the ACTUAL completed RFID RETURN_TRANSFER & line created above
+    const actualReturnTransferId = retOut.document!.id;
+    repo.commitDomainUpdateWithResult((draft) => {
+      draft.packingLists.push({
+        id: 'PL-RET-E2E-01',
+        documentCode: 'PL-RET-001',
+        documentType: 'PACKING_LIST',
+        packingListType: 'RETURN_RETAGGING',
+        warehouseId: 'WH-KTT',
+        supplierId: 'SUP-RET',
+        supplierCode: 'HMK-RET',
+        supplierName: 'Dán lại nhãn Hàng hoàn',
+        createdAt: '2026-04-01T08:00:00.000Z',
+        updatedAt: '2026-04-01T08:00:00.000Z',
+        status: PackingListStatus.WAITING_RECEIPT,
+        expectedLines: [
+          {
+            lineId: 'PLRET-L1',
+            skuId: 'SKU-RFID-A',
+            skuCode: 'SKU-RFID-A',
+            productName: 'Gọng nhựa ABC',
+            goodsType: SupplierReceivingType.RFID,
+            expectedQuantity: 1,
+            historicalReceivedQuantity: 0,
+            unitCost: 850000,
+            returnAllocations: [
+              {
+                allocationId: 'RET-ALLOC-E2E-01',
+                sourceTransferDocumentId: actualReturnTransferId,
+                sourceTransferLineId: buildReturnTransferLineId(
+                  actualReturnTransferId,
+                  'SKU-RFID-A'
+                ),
+                skuId: 'SKU-RFID-A',
+                allocatedQuantity: 1,
+              },
+            ],
+          },
+        ],
+      } as PackingListDocument);
+      return draft;
+    });
 
     // 3. P10 RETURN_RETAGGING at WH-KTT: excess (+1 over expected=1) is strictly blocked, exact=1 converts TEMP_CENTRAL -> ACTIVE_RFID
     const kttTag1 = 'EPC-P10K-0001';
@@ -1357,13 +1406,14 @@ runTest(
     const excessElig = evaluateReceivingCompletionEligibility(
       repo.getSnapshot(),
       pnExcess,
-      'WH-KTT'
+      'WH-KTT',
+      DEFAULT_DEMO_ACTOR
     );
     assert.equal(excessElig.allowed, false);
     assert.equal(excessElig.blockCode, 'RETURN_RETAGGING_EXCESS_NOT_ALLOWED');
     assert.equal(excessElig.blockMessage, RETURN_RETAGGING_EXCESS_BLOCK_MESSAGE);
 
-    // Exact 1 succeeds and converts TEMP_CENTRAL -> ACTIVE_RFID
+    // Exact 1 succeeds and converts exact-provenance TEMP_CENTRAL -> ACTIVE_RFID
     const evExact = evaluateReceivingScanCapture({
       dataset: repo.getSnapshot(),
       workingReceipt: pnRet,
@@ -1389,8 +1439,18 @@ runTest(
         pnRet,
         'WH-KTT'
       ),
+      actor: DEFAULT_DEMO_ACTOR,
     });
     assert.equal(kttDone.success, true, kttDone.errorMessage);
+    assert.equal(
+      getInventoryBucketQuantity(repo.getSnapshot().inventoryRecords, {
+        warehouseId: 'WH-KTT',
+        skuId: 'SKU-RFID-A',
+        inventoryType: InventoryType.TEMP_CENTRAL,
+        sourceReferenceId: actualReturnTransferId,
+      }),
+      0
+    );
     assert.equal(
       getInventoryBucketQuantity(repo.getSnapshot().inventoryRecords, {
         warehouseId: 'WH-KTT',
@@ -1440,6 +1500,7 @@ runTest(
         pnNon,
         'WH-A'
       ),
+      actor: DEFAULT_DEMO_ACTOR,
     });
     assert.equal(completed.success, true, completed.errorMessage);
     const snapAfter = repo.getSnapshot();
@@ -1471,12 +1532,13 @@ runTest(
         unitValueSnapshot: skuAfter.weightedAverageCost ?? 0,
       },
     ];
-    const nonOut = completeTransferOutbound(repo, nonDraft);
+    const nonOut = completeTransferOutbound(repo, nonDraft, DEFAULT_DEMO_ACTOR);
     assert.equal(nonOut.success, true, nonOut.errorMessage);
     const nonIn = completeNonRfidReceipt(repo, {
       transferId: nonOut.document!.id,
       activeWarehouseId: 'WH-B',
       actualQuantitiesBySkuId: { 'SKU-001': 2 },
+      actor: DEFAULT_DEMO_ACTOR,
     });
     assert.equal(nonIn.success, true, nonIn.errorMessage);
   }
@@ -1488,7 +1550,11 @@ runTest(
   () => {
     const { repo } = createPhase07Repo();
     // P8 complete BATCH-002 with 2 tags -> P10 map 1 tag -> P9 reopen -> confirm 1 more tag -> P8 re-complete
-    startBatchReconciliation(repo, { batchId: 'BATCH-002', activeWarehouseId: 'WH-A' });
+    startBatchReconciliation(repo, {
+      batchId: 'BATCH-002',
+      activeWarehouseId: 'WH-A',
+      actor: DEFAULT_DEMO_ACTOR,
+    });
     const b2 = getBatch(repo, 'BATCH-002');
     const tags = b2.expectedEpcMemberships.slice(0, 3).map((m) => m.canonicalEpcCode);
 
@@ -1513,6 +1579,7 @@ runTest(
       invalidObservations: [],
       reviewedSessionSignature: eval1.sessionSignature,
       expectedReconciliationRevision: getBatchReconciliationRevision(b2),
+      actor: DEFAULT_DEMO_ACTOR,
     });
     const elig1 = evaluateBatchCompletionEligibility(
       repo.getSnapshot(),
@@ -1525,6 +1592,7 @@ runTest(
       reviewedCompletionSignature: elig1.completionPlanSignature!,
       partialCompletionConfirmed: true,
       completionRequestId: 'CMP-E2E4-1',
+      actor: DEFAULT_DEMO_ACTOR,
     });
 
     // P10 map tags[0]
@@ -1558,6 +1626,7 @@ runTest(
         pn,
         'WH-A'
       ),
+      actor: DEFAULT_DEMO_ACTOR,
     });
     assert.equal(p10Cmp.success, true, p10Cmp.errorMessage);
     const firstRecId = repo
@@ -1574,6 +1643,7 @@ runTest(
         getBatch(repo, 'BATCH-002')
       ),
       reopenRequestId: 'REOPEN-E2E4',
+      actor: DEFAULT_DEMO_ACTOR,
     });
     assert.equal(reopenRes.success, true, reopenRes.errorMessage);
     assert.equal(
@@ -1591,6 +1661,901 @@ runTest(
   }
 );
 
+// ============================================================================
+// 9. PHASE 07 R2.1 TARGETED FRS CLOSURE TESTS (R21-F01 .. R21-F06)
+// ============================================================================
+
+runTest(
+  'PHASE07_R21_F01',
+  'P7R21-T01_RETURN_RETAGGING_SOURCE_INTEGRITY_LEDGER_AND_PROVENANCE',
+  () => {
+    const { repo } = createPhase07Repo();
+
+    // 1. Seeded PL-005 (WH-KTT) has coherent RFID + Non-RFID return allocations referencing actual completed RETURN_TRANSFERs
+    const pl005 = getPackingList(repo, 'PL-005');
+    const pl005RfidWorking = createWorkingReceivingDocument({
+      packingList: pl005,
+      receivingType: SupplierReceivingType.RFID,
+      existingReceipts: [],
+    });
+    const pl005RfidReport = validateReceiptAgainstAuthoritativePackingList(
+      repo.getSnapshot(),
+      pl005RfidWorking,
+      'WH-KTT'
+    );
+    assert.equal(pl005RfidReport.valid, true, pl005RfidReport.firstErrorMessage ?? '');
+
+    const pl005NonRfidWorking = createWorkingReceivingDocument({
+      packingList: pl005,
+      receivingType: SupplierReceivingType.NON_RFID,
+      existingReceipts: [],
+    });
+    const pl005NonRfidReport = validateReceiptAgainstAuthoritativePackingList(
+      repo.getSnapshot(),
+      pl005NonRfidWorking,
+      'WH-KTT'
+    );
+    assert.equal(pl005NonRfidReport.valid, true, pl005NonRfidReport.firstErrorMessage ?? '');
+
+    // 2. Reject invalid source transfer references: non-existent, non-RETURN_TRANSFER, non-completed, wrong SKU/goodsType, duplicate allocationId, cross-PL over-allocation
+    // Seed a regular MANUAL completed transfer to WH-KTT and an IN_TRANSIT RETURN_TRANSFER
+    const manualDraft = createWorkingDraftFromSetup('WH-A', 'WH-KTT', TransferGoodsType.NON_RFID);
+    manualDraft.nonRfidLines = [
+      {
+        skuId: 'SKU-001',
+        skuCode: 'SKU-001',
+        skuName: 'Tròng kính cơ bản',
+        requestedQuantity: 2,
+        inventorySnapshotAtCreation: 10,
+        unitValueSnapshot: 100000,
+      },
+    ];
+    const manualOut = completeTransferOutbound(repo, manualDraft, DEFAULT_DEMO_ACTOR);
+    assert.equal(manualOut.success, true, manualOut.errorMessage);
+    assert.equal(
+      completeNonRfidReceipt(repo, {
+        transferId: manualOut.document!.id,
+        activeWarehouseId: 'WH-KTT',
+        actualQuantitiesBySkuId: { 'SKU-001': 2 },
+        actor: DEFAULT_DEMO_ACTOR,
+      }).success,
+      true
+    );
+
+    const makeProbePl = (
+      id: string,
+      alloc: {
+        allocationId: string;
+        sourceTransferDocumentId: string;
+        sourceTransferLineId?: string;
+        skuId: string;
+        allocatedQuantity: number;
+      },
+      lineGoodsType: SupplierReceivingType = SupplierReceivingType.NON_RFID,
+      lineSkuId = 'SKU-001',
+      expectedQty = 1
+    ): PackingListDocument => ({
+      id,
+      documentCode: id,
+      documentType: 'PACKING_LIST',
+      packingListType: 'RETURN_RETAGGING',
+      warehouseId: 'WH-KTT',
+      supplierId: 'SUP-RET',
+      supplierCode: 'HMK-RET',
+      supplierName: 'Dán lại nhãn Hàng hoàn',
+      createdAt: '2026-04-02T08:00:00.000Z',
+      updatedAt: '2026-04-02T08:00:00.000Z',
+      receivedDate: '2026-04-02',
+      status: PackingListStatus.WAITING_RECEIPT,
+      expectedLines: [
+        {
+          lineId: `${id}-L1`,
+          skuId: lineSkuId,
+          skuCode: lineSkuId,
+          productName: 'Test SKU',
+          goodsType: lineGoodsType,
+          expectedQuantity: expectedQty,
+          historicalReceivedQuantity: 0,
+          unitCost: 150000,
+          returnAllocations: [alloc],
+        },
+      ],
+    });
+
+    const probeCases: Array<{ label: string; pl: PackingListDocument }> = [
+      {
+        label: 'non-existent transfer',
+        pl: makeProbePl('PL-PROBE-404', {
+          allocationId: 'ALLOC-PROBE-404',
+          sourceTransferDocumentId: 'TRF-DOES-NOT-EXIST',
+          skuId: 'SKU-001',
+          allocatedQuantity: 1,
+        }),
+      },
+      {
+        label: 'regular MANUAL transfer instead of RETURN_TRANSFER',
+        pl: makeProbePl('PL-PROBE-MANUAL', {
+          allocationId: 'ALLOC-PROBE-MANUAL',
+          sourceTransferDocumentId: manualOut.document!.id,
+          skuId: 'SKU-001',
+          allocatedQuantity: 1,
+        }),
+      },
+      {
+        label: 'wrong SKU/goodsType against TRF-RET-SEED-KTT-01 (which is Non-RFID SKU-001)',
+        pl: makeProbePl(
+          'PL-PROBE-WRONGSKU',
+          {
+            allocationId: 'ALLOC-PROBE-WRONGSKU',
+            sourceTransferDocumentId: 'TRF-RET-SEED-KTT-01',
+            skuId: 'SKU-RFID-A',
+            allocatedQuantity: 1,
+          },
+          SupplierReceivingType.RFID,
+          'SKU-RFID-A',
+          1
+        ),
+      },
+      {
+        label: 'duplicate allocationId across PLs',
+        pl: makeProbePl('PL-PROBE-DUPALLOC', {
+          allocationId: 'RET-ALLOC-KTT-02',
+          sourceTransferDocumentId: 'TRF-RET-SEED-KTT-01',
+          skuId: 'SKU-001',
+          allocatedQuantity: 1,
+        }),
+      },
+      {
+        label: 'cross-PL double allocation exceeding actual received quantity on TRF-RET-SEED-KTT-01 (3 already allocated by PL-005 + 3 = 6 > 5)',
+        pl: makeProbePl(
+          'PL-PROBE-CROSSPL',
+          {
+            allocationId: 'ALLOC-RET-KTT-EXTRA-99',
+            sourceTransferDocumentId: 'TRF-RET-SEED-KTT-01',
+            sourceTransferLineId: buildReturnTransferLineId('TRF-RET-SEED-KTT-01', 'SKU-001'),
+            skuId: 'SKU-001',
+            allocatedQuantity: 3,
+          },
+          SupplierReceivingType.NON_RFID,
+          'SKU-001',
+          3
+        ),
+      },
+    ];
+
+    for (const probe of probeCases) {
+      const probeSnap: SharedDomainDataset = {
+        ...repo.getSnapshot(),
+        packingLists: [...repo.getSnapshot().packingLists, probe.pl],
+      };
+      const working = createWorkingReceivingDocument({
+        packingList: probe.pl,
+        receivingType: probe.pl.expectedLines[0].goodsType,
+        existingReceipts: [],
+      });
+      const report = validateReceiptAgainstAuthoritativePackingList(
+        probeSnap,
+        working,
+        'WH-KTT'
+      );
+      assert.equal(report.valid, false, `Expected failure for ${probe.label}`);
+      assert.ok(
+        report.violations.some((v) => v.code === 'INVALID_RETURN_ALLOCATION_PROVENANCE'),
+        `Expected INVALID_RETURN_ALLOCATION_PROVENANCE for ${probe.label}`
+      );
+    }
+
+    // 3. Exact provenance TEMP_CENTRAL deduction: add unrelated TEMP_CENTRAL stock for SKU-001 while zeroing exact sourceReferenceId bucket -> MUST reject
+    const { repo: repoIso } = createPhase07Repo();
+    repoIso.commitDomainUpdateWithResult((draft) => {
+      draft.inventoryRecords = draft.inventoryRecords.filter(
+        (r) =>
+          !(
+            r.warehouseId === 'WH-KTT' &&
+            r.skuId === 'SKU-001' &&
+            r.inventoryType === InventoryType.TEMP_CENTRAL &&
+            r.sourceReferenceId === 'TRF-RET-SEED-KTT-01'
+          )
+      );
+      draft.inventoryRecords.push({
+        warehouseId: 'WH-KTT',
+        locationId: 'RECEIVING-BAY-KTT',
+        skuId: 'SKU-001',
+        inventoryType: InventoryType.TEMP_CENTRAL,
+        quantity: 99,
+        sourceReferenceId: 'TRF-UNRELATED-999',
+      });
+      return draft;
+    });
+    const pl005Iso = getPackingList(repoIso, 'PL-005');
+    let pnIso = createWorkingReceivingDocument({
+      packingList: pl005Iso,
+      receivingType: SupplierReceivingType.NON_RFID,
+      existingReceipts: [],
+    });
+    pnIso = setNonRfidLineQuantityInWorkingReceipt(pnIso, 'PL005-L2', 1);
+    const isoCmp = completeSupplierReceivingDocument(repoIso, {
+      workingReceipt: pnIso,
+      activeWarehouseId: 'WH-KTT',
+      completionOperationId: 'OP-ISO-FAIL',
+      reviewedCompletionSignature: buildReceivingCompletionSignature(
+        repoIso.getSnapshot(),
+        pl005Iso,
+        pnIso,
+        'WH-KTT'
+      ),
+      actor: DEFAULT_DEMO_ACTOR,
+    });
+    assert.equal(isoCmp.success, false);
+    assert.equal(isoCmp.errorCode, 'INSUFFICIENT_TEMP_CENTRAL_INVENTORY');
+
+    // 4. Legitimate PL-005 Non-RFID completion consumes exact sourceReferenceId TEMP_CENTRAL and records durable ledger entry
+    const tempBeforePl005 = getInventoryBucketQuantity(
+      repo.getSnapshot().inventoryRecords,
+      {
+        warehouseId: 'WH-KTT',
+        skuId: 'SKU-001',
+        inventoryType: InventoryType.TEMP_CENTRAL,
+        sourceReferenceId: 'TRF-RET-SEED-KTT-01',
+      }
+    );
+    let pnOk = createWorkingReceivingDocument({
+      packingList: pl005,
+      receivingType: SupplierReceivingType.NON_RFID,
+      existingReceipts: [],
+    });
+    pnOk = setNonRfidLineQuantityInWorkingReceipt(pnOk, 'PL005-L2', 2);
+    const okRes = completeSupplierReceivingDocument(repo, {
+      workingReceipt: pnOk,
+      activeWarehouseId: 'WH-KTT',
+      completionOperationId: 'OP-PL005-OK',
+      reviewedCompletionSignature: buildReceivingCompletionSignature(
+        repo.getSnapshot(),
+        pl005,
+        pnOk,
+        'WH-KTT'
+      ),
+      actor: DEFAULT_DEMO_ACTOR,
+    });
+    assert.equal(okRes.success, true, okRes.errorMessage);
+    assert.equal(
+      getInventoryBucketQuantity(repo.getSnapshot().inventoryRecords, {
+        warehouseId: 'WH-KTT',
+        skuId: 'SKU-001',
+        inventoryType: InventoryType.TEMP_CENTRAL,
+        sourceReferenceId: 'TRF-RET-SEED-KTT-01',
+      }),
+      tempBeforePl005 - 2
+    );
+    assert.ok(
+      (repo.getSnapshot().returnAllocationConsumptions ?? []).some(
+        (c) =>
+          c.allocationId === 'RET-ALLOC-KTT-02' &&
+          c.sourceTransferDocumentId === 'TRF-RET-SEED-KTT-01' &&
+          c.consumedQuantity === 2
+      )
+    );
+  }
+);
+
+runTest(
+  'PHASE07_R21_F02',
+  'P7R21-T02_P8_REALTIME_SCANNER_CONTROLLER_RFID_QR_IDEMPOTENCY_CANCEL_AND_ROLLBACK',
+  () => {
+    const { repo, storage } = createPhase07Repo();
+    const scanner = new ScanSimulationService();
+
+    // Start reconciliation on BATCH-002
+    const startRes = startBatchReconciliation(repo, {
+      batchId: 'BATCH-002',
+      activeWarehouseId: 'WH-A',
+      actor: DEFAULT_DEMO_ACTOR,
+    });
+    assert.equal(startRes.success, true, startRes.errorMessage);
+    const b2 = getBatch(repo, 'BATCH-002');
+    const [tag1, tag2, tag3, tag4] = b2.expectedEpcMemberships
+      .slice(0, 4)
+      .map((m) => m.canonicalEpcCode);
+
+    // 1. RFID real-time controller: valid tag transitions immediately & durably BEFORE Ghi nhận
+    const rfidCtrl = new BatchRealtimeScannerController({
+      repository: repo,
+      scannerService: scanner,
+      batchId: 'BATCH-002',
+      activeWarehouseId: 'WH-A',
+      scanMethod: BatchScanMethod.RFID,
+      expectedReconciliationRevision: getBatchReconciliationRevision(b2),
+      actor: DEFAULT_DEMO_ACTOR,
+      autoStart: true,
+    });
+
+    rfidCtrl.injectScan(tag1);
+    // Routine RFID burst repeat is coalesced without error or duplication
+    rfidCtrl.injectScan(tag1);
+    // Uncommitted invalid observation
+    rfidCtrl.injectScan('EPC-UNKNOWN-INVALID-999');
+
+    // Verify tag1 is ALREADY durably RECEIPT_CONFIRMED in reloaded repository BEFORE Ghi nhận!
+    const reloadedBeforeCommit = new MockDomainRepository({ storage });
+    const reloadedBatch = reloadedBeforeCommit
+      .getSnapshot()
+      .epcBatches.find((b) => isEpcBatchDocument(b) && b.id === 'BATCH-002') as EpcBatchDocument;
+    assert.equal(
+      reloadedBatch.expectedEpcMemberships.find((m) => m.canonicalEpcCode === tag1)?.receiptState,
+      BatchTagReceiptState.RECEIPT_CONFIRMED
+    );
+    assert.equal(rfidCtrl.getState().confirmedValidResults.length, 1);
+    assert.equal(rfidCtrl.getState().coalescedDuplicateCount, 1);
+    assert.equal(rfidCtrl.getState().uncommittedInvalidObservations.length, 1);
+
+    // 2. Storage failure mid-scan: scanner pauses immediately, failed tag NOT shown as received, earlier confirmed tag intact, retry recovers
+    storage.failWrites = true;
+    rfidCtrl.injectScan(tag2);
+    const errState = rfidCtrl.getState();
+    assert.equal(errState.scanState, ScanSessionState.PAUSED);
+    assert.ok(errState.pausedDueToError);
+    assert.equal(errState.failedPendingEvents.length, 1);
+    assert.equal(errState.confirmedValidResults.length, 1);
+    assert.equal(
+      getBatch(repo, 'BATCH-002').expectedEpcMemberships.find(
+        (m) => m.canonicalEpcCode === tag2
+      )?.receiptState,
+      BatchTagReceiptState.CREATED
+    );
+
+    // Recover storage & retry failed event
+    storage.failWrites = false;
+    const retryResults = rfidCtrl.retryFailedEvents();
+    assert.equal(retryResults.length, 1);
+    assert.equal(retryResults[0].success, true);
+    assert.equal(rfidCtrl.getState().confirmedValidResults.length, 2);
+    assert.equal(
+      getBatch(repo, 'BATCH-002').expectedEpcMemberships.find(
+        (m) => m.canonicalEpcCode === tag2
+      )?.receiptState,
+      BatchTagReceiptState.RECEIPT_CONFIRMED
+    );
+
+    // 3. Finalize session (Ghi nhận): idempotent — ZERO duplication of recordedValidResults, recordedSessionEvidence, or auditEvents
+    const auditCountBeforeFinalize = (repo.getSnapshot().auditEvents ?? []).filter(
+      (a) => a.epcCode === tag1 || a.epcCode === tag2
+    ).length;
+    const finRes = rfidCtrl.finalizeSession('REQ-R21-FIN-1');
+    assert.equal(finRes.success, true, finRes.errorMessage);
+    const finResReplay = rfidCtrl.finalizeSession('REQ-R21-FIN-1');
+    assert.equal(finResReplay.success, true);
+
+    const afterFinBatch = getBatch(repo, 'BATCH-002');
+    assert.equal(
+      afterFinBatch.recordedValidResults.filter((r) => r.canonicalEpcCode === tag1).length,
+      1
+    );
+    assert.equal(
+      afterFinBatch.recordedValidResults.filter((r) => r.canonicalEpcCode === tag2).length,
+      1
+    );
+    assert.equal(
+      afterFinBatch.recordedSessionEvidence.filter(
+        (s) => s.sessionId === rfidCtrl.getSessionId()
+      ).length,
+      1
+    );
+    const auditCountAfterFinalize = (repo.getSnapshot().auditEvents ?? []).filter(
+      (a) => a.epcCode === tag1 || a.epcCode === tag2
+    ).length;
+    assert.equal(auditCountAfterFinalize, auditCountBeforeFinalize);
+    rfidCtrl.dispose();
+
+    // 4. QR real-time controller + Hủy preserves already-confirmed tags while discarding uncommitted invalid captures
+    const qrCtrl = new BatchRealtimeScannerController({
+      repository: repo,
+      scannerService: scanner,
+      batchId: 'BATCH-002',
+      activeWarehouseId: 'WH-A',
+      scanMethod: BatchScanMethod.QR,
+      expectedReconciliationRevision: getBatchReconciliationRevision(
+        getBatch(repo, 'BATCH-002')
+      ),
+      actor: DEFAULT_DEMO_ACTOR,
+      autoStart: true,
+    });
+    qrCtrl.injectScan(tag3);
+    // Deliberate QR duplicate of tag3 creates uncommitted invalid observation
+    qrCtrl.injectScan(tag3);
+    qrCtrl.injectScan('EPC-QR-INVALID-888');
+    assert.equal(qrCtrl.getState().confirmedValidResults.length, 1);
+    assert.ok(qrCtrl.getState().uncommittedInvalidObservations.length >= 1);
+
+    const cancelSummary = qrCtrl.cancelSession();
+    assert.equal(cancelSummary.preservedConfirmedCount, 1);
+    assert.ok(cancelSummary.discardedUncommittedCount >= 1);
+    // tag3 MUST remain durably RECEIPT_CONFIRMED in repo & tag4 untouched
+    assert.equal(
+      getBatch(repo, 'BATCH-002').expectedEpcMemberships.find(
+        (m) => m.canonicalEpcCode === tag3
+      )?.receiptState,
+      BatchTagReceiptState.RECEIPT_CONFIRMED
+    );
+    assert.equal(
+      getBatch(repo, 'BATCH-002').expectedEpcMemberships.find(
+        (m) => m.canonicalEpcCode === tag4
+      )?.receiptState,
+      BatchTagReceiptState.CREATED
+    );
+    // Uncommitted QR invalid EPC was NOT persisted into batch recordedInvalidResults
+    assert.equal(
+      getBatch(repo, 'BATCH-002').recordedInvalidResults.some(
+        (r) => r.canonicalEpcCode === 'EPC-QR-INVALID-888'
+      ),
+      false
+    );
+    qrCtrl.dispose();
+  }
+);
+
+runTest(
+  'PHASE07_R21_F03',
+  'P7R21-T03_P2_UNSCANNED_EPC_LIVE_STATE_CONFLICTS_AND_SHORTAGE_SIGNATURE',
+  () => {
+    const setupDispatched3Epcs = () => {
+      const { repo } = createPhase07Repo();
+      const activeWhA = repo
+        .getSnapshot()
+        .epcs.filter(
+          (e) =>
+            e.lifecycleState === 'ACTIVE' &&
+            e.warehouseId === 'WH-A' &&
+            e.skuId === 'SKU-RFID-A'
+        )
+        .slice(0, 3);
+      assert.equal(activeWhA.length, 3);
+      const draft = createWorkingDraftFromSetup('WH-A', 'WH-B', TransferGoodsType.RFID);
+      draft.recordedEpcs = activeWhA.map((e) =>
+        classifyEpcForP1(repo.getSnapshot(), e.epcCode, 'WH-A')
+      );
+      const dispatched = completeTransferOutbound(repo, draft, DEFAULT_DEMO_ACTOR);
+      assert.equal(dispatched.success, true, dispatched.errorMessage);
+      return {
+        repo,
+        transfer: dispatched.document!,
+        epcs: activeWhA.map((e) => e.epcCode),
+      };
+    };
+
+    const conflictMutations: Array<{
+      name: string;
+      mutate: (draft: SharedDomainDataset, missingCode: string) => void;
+    }> = [
+      {
+        name: 'SOLD',
+        mutate: (draft, code) => {
+          const rec = draft.epcs.find((e) => e.epcCode === code)!;
+          rec.lifecycleState = 'SOLD';
+          rec.activeTransferId = null;
+        },
+      },
+      {
+        name: 'CANCELLED_OPERATIONAL',
+        mutate: (draft, code) => {
+          const rec = draft.epcs.find((e) => e.epcCode === code)!;
+          rec.lifecycleState = 'CANCELLED_OPERATIONAL';
+          rec.activeTransferId = null;
+        },
+      },
+      {
+        name: 'ACTIVE in unrelated warehouse',
+        mutate: (draft, code) => {
+          const rec = draft.epcs.find((e) => e.epcCode === code)!;
+          rec.lifecycleState = 'ACTIVE';
+          rec.warehouseId = 'WH-KTT';
+          rec.activeTransferId = null;
+        },
+      },
+      {
+        name: 'IN_TRANSIT on another transfer',
+        mutate: (draft, code) => {
+          const rec = draft.epcs.find((e) => e.epcCode === code)!;
+          rec.lifecycleState = 'IN_TRANSIT';
+          rec.activeTransferId = 'TRF-OTHER-999';
+        },
+      },
+      {
+        name: 'missing/deleted from EPC Master',
+        mutate: (draft, code) => {
+          draft.epcs = draft.epcs.filter((e) => e.epcCode !== code);
+        },
+      },
+      {
+        name: 'already LOST',
+        mutate: (draft, code) => {
+          const rec = draft.epcs.find((e) => e.epcCode === code)!;
+          rec.lifecycleState = 'LOST';
+          rec.activeTransferId = null;
+        },
+      },
+    ];
+
+    for (const c of conflictMutations) {
+      const { repo, transfer, epcs } = setupDispatched3Epcs();
+      const [scannedCode, conflictedCode] = epcs;
+      repo.commitDomainUpdateWithResult((draft) => {
+        c.mutate(draft, conflictedCode);
+        return draft;
+      });
+      const beforeFp = JSON.stringify(repo.getSnapshot());
+      const validScanned = validateScannedBatchForReceipt(
+        repo.getSnapshot(),
+        transfer,
+        [scannedCode]
+      );
+      const sig = buildRfidShortageSignature(
+        repo.getSnapshot(),
+        transfer,
+        validScanned
+      );
+      const res = completeRfidReceipt(repo, {
+        transferId: transfer.id,
+        activeWarehouseId: 'WH-B',
+        recordedValidEpcs: validScanned,
+        recordedInvalidEpcs: [],
+        shortageConfirmed: true,
+        reviewedShortageSignature: sig,
+        actor: DEFAULT_DEMO_ACTOR,
+      });
+      assert.equal(res.success, false, `Expected failure for unscanned ${c.name}`);
+      assert.equal(
+        res.errorCode,
+        'UNSCANNED_EPC_STATE_CONFLICT',
+        `Expected UNSCANNED_EPC_STATE_CONFLICT for ${c.name}, got ${res.errorCode}`
+      );
+      assert.ok(
+        res.unscannedConflicts && res.unscannedConflicts.length >= 1,
+        `Expected unscannedConflicts for ${c.name}`
+      );
+      assert.equal(JSON.stringify(repo.getSnapshot()), beforeFp);
+    }
+
+    // Stale reviewedShortageSignature rejected, while fresh valid partial receipt transitions missing EPCs -> LOST
+    const { repo: repoOk, transfer: trfOk, epcs: epcsOk } = setupDispatched3Epcs();
+    const scannedValid = validateScannedBatchForReceipt(repoOk.getSnapshot(), trfOk, [
+      epcsOk[0],
+    ]);
+    const staleRes = completeRfidReceipt(repoOk, {
+      transferId: trfOk.id,
+      activeWarehouseId: 'WH-B',
+      recordedValidEpcs: scannedValid,
+      recordedInvalidEpcs: [],
+      shortageConfirmed: true,
+      reviewedShortageSignature: 'STALE-SIGNATURE-MISMATCH',
+      actor: DEFAULT_DEMO_ACTOR,
+    });
+    assert.equal(staleRes.success, false);
+    assert.equal(staleRes.errorCode, 'STALE_SHORTAGE_CONFIRMATION');
+
+    const freshSig = buildRfidShortageSignature(
+      repoOk.getSnapshot(),
+      trfOk,
+      scannedValid
+    );
+    const okRes = completeRfidReceipt(repoOk, {
+      transferId: trfOk.id,
+      activeWarehouseId: 'WH-B',
+      recordedValidEpcs: scannedValid,
+      recordedInvalidEpcs: [],
+      shortageConfirmed: true,
+      reviewedShortageSignature: freshSig,
+      actor: DEFAULT_DEMO_ACTOR,
+    });
+    assert.equal(okRes.success, true, okRes.errorMessage);
+    assert.equal(
+      repoOk.getSnapshot().epcs.find((e) => e.epcCode === epcsOk[0])?.lifecycleState,
+      'ACTIVE'
+    );
+    assert.equal(
+      repoOk.getSnapshot().epcs.find((e) => e.epcCode === epcsOk[1])?.lifecycleState,
+      'LOST'
+    );
+    assert.equal(
+      repoOk.getSnapshot().epcs.find((e) => e.epcCode === epcsOk[2])?.lifecycleState,
+      'LOST'
+    );
+  }
+);
+
+runTest(
+  'PHASE07_R21_F04',
+  'P7R21-T04_P10_GHI_NHAN_LIVE_REVALIDATION_PARTIAL_ASSOCIATION_AND_AUTOFIX_ACCURACY',
+  () => {
+    const { repo } = createPhase07Repo();
+    const pl003 = getPackingList(repo, 'PL-003');
+    const basePn = createWorkingReceivingDocument({
+      packingList: pl003,
+      receivingType: SupplierReceivingType.RFID,
+      existingReceipts: [],
+    });
+
+    // 1. Empty scan session returns clean emptySession=true with zero mutation
+    const emptyEval = evaluateReceivingScanCapture({
+      dataset: repo.getSnapshot(),
+      workingReceipt: basePn,
+      targetLine: basePn.receiptLines[0],
+      activeWarehouseId: 'WH-A',
+      sessionId: 'SES-EMPTY',
+      rawValues: [],
+    });
+    const emptyRes = commitReceivingScanCaptureWithAutoFix(repo, {
+      workingReceipt: basePn,
+      packingListLineId: 'PL003-L1',
+      evaluation: emptyEval,
+      sessionId: 'SES-EMPTY',
+      rawCount: 0,
+      rawValues: [],
+      activeWarehouseId: 'WH-A',
+      actor: DEFAULT_DEMO_ACTOR,
+    });
+    assert.equal(emptyRes.success, true);
+    assert.equal(emptyRes.emptySession, true);
+    assert.equal(emptyRes.acceptedCount, 0);
+    assert.equal(emptyRes.updatedReceipt, basePn);
+
+    // 2. Capture 2 valid tags, then mutate tag2 to CANCELLED_BY_BATCH BEFORE Ghi nhận -> tag1 associated, tag2 blocked as newly-invalid
+    const eval2 = evaluateReceivingScanCapture({
+      dataset: repo.getSnapshot(),
+      workingReceipt: basePn,
+      targetLine: basePn.receiptLines[0],
+      activeWarehouseId: 'WH-A',
+      sessionId: 'SES-DRIFT',
+      rawValues: ['EPC-P10A-0001', 'EPC-P10A-0002'],
+    });
+    assert.equal(eval2.newAcceptedCandidates.length, 2);
+
+    // Mutate EPC-P10A-0002 in live batch to CANCELLED_BY_BATCH
+    repo.commitDomainUpdateWithResult((draft) => {
+      const batch = draft.epcBatches.find(
+        (b) => isEpcBatchDocument(b) && b.id === 'BATCH-P10-READY-A'
+      ) as EpcBatchDocument;
+      const member = batch.expectedEpcMemberships.find(
+        (m) => m.canonicalEpcCode === 'EPC-P10A-0002'
+      )!;
+      member.receiptState = BatchTagReceiptState.CANCELLED_BY_BATCH;
+      return draft;
+    });
+
+    const driftRes = commitReceivingScanCaptureWithAutoFix(repo, {
+      workingReceipt: basePn,
+      packingListLineId: 'PL003-L1',
+      evaluation: eval2,
+      sessionId: 'SES-DRIFT',
+      rawCount: 2,
+      rawValues: ['EPC-P10A-0001', 'EPC-P10A-0002'],
+      activeWarehouseId: 'WH-A',
+      actor: DEFAULT_DEMO_ACTOR,
+    });
+    assert.equal(driftRes.success, true, driftRes.errorMessage);
+    assert.equal(driftRes.acceptedCount, 1);
+    assert.equal(driftRes.newlyInvalidCount, 1);
+    const updatedLine = driftRes.updatedReceipt.receiptLines[0];
+    assert.equal(updatedLine.pendingAcceptedEpcs.length, 1);
+    assert.equal(updatedLine.pendingAcceptedEpcs[0].canonicalEpcCode, 'EPC-P10A-0001');
+    assert.equal(
+      updatedLine.pendingInvalidObservations.some(
+        (o) => o.canonicalEpcCode === 'EPC-P10A-0002'
+      ),
+      true
+    );
+
+    // 3. Previously LOST EPC mutated to SOLD before Ghi nhận MUST NOT be Auto-Fixed or labeled P10_LOST_AUTO_FIXED_ACTIVE_MESSAGE
+    const soldDriftCode = 'EPC-LOST-TURNED-SOLD-01';
+    repo.commitDomainUpdateWithResult((draft) => {
+      draft.epcs.push({
+        id: 'EPC-ID-LTS-01',
+        epcCode: soldDriftCode,
+        skuId: 'SKU-RFID-A',
+        warehouseId: null,
+        locationId: null,
+        lifecycleState: 'LOST',
+        lastKnownSourceWarehouseId: 'WH-A',
+      });
+      return draft;
+    });
+    const evalLost = evaluateReceivingScanCapture({
+      dataset: repo.getSnapshot(),
+      workingReceipt: basePn,
+      targetLine: basePn.receiptLines[0],
+      activeWarehouseId: 'WH-A',
+      sessionId: 'SES-LOST-SOLD',
+      rawValues: [soldDriftCode],
+    });
+    assert.equal(evalLost.lostAutoFixCandidates.length, 1);
+
+    // Mutate to SOLD BEFORE Ghi nhận
+    repo.commitDomainUpdateWithResult((draft) => {
+      const rec = draft.epcs.find((e) => e.epcCode === soldDriftCode)!;
+      rec.lifecycleState = 'SOLD';
+      rec.warehouseId = 'WH-A';
+      return draft;
+    });
+
+    const soldRes = commitReceivingScanCaptureWithAutoFix(repo, {
+      workingReceipt: basePn,
+      packingListLineId: 'PL003-L1',
+      evaluation: evalLost,
+      sessionId: 'SES-LOST-SOLD',
+      rawCount: 1,
+      rawValues: [soldDriftCode],
+      activeWarehouseId: 'WH-A',
+      actor: DEFAULT_DEMO_ACTOR,
+    });
+    assert.equal(soldRes.success, true, soldRes.errorMessage);
+    assert.equal(soldRes.autoFixedCount, 0);
+    assert.equal(
+      repo.getSnapshot().epcs.find((e) => e.epcCode === soldDriftCode)?.lifecycleState,
+      'SOLD'
+    );
+    const soldObs = soldRes.updatedReceipt.receiptLines[0].pendingInvalidObservations.find(
+      (o) => o.canonicalEpcCode === soldDriftCode
+    );
+    assert.ok(soldObs);
+    assert.notEqual(soldObs.reason, P10_LOST_AUTO_FIXED_ACTIVE_MESSAGE);
+  }
+);
+
+runTest(
+  'PHASE07_R21_F05',
+  'P7R21-T05_STRICT_ACTOR_PERMISSION_INTEGRITY_AND_NO_PRIVILEGE_ESCALATION',
+  () => {
+    const { repo } = createPhase07Repo();
+
+    // 1. Missing / null / empty actor rejected with PERMISSION_DENIED_UNKNOWN_ACTOR (NEVER default SUPER_ADMIN)
+    const missingCheck = checkActorPermission(undefined, AppCapability.STOCKTAKE, 'WH-A');
+    assert.equal(missingCheck.allowed, false);
+    assert.equal(missingCheck.errorCode, 'PERMISSION_DENIED_UNKNOWN_ACTOR');
+
+    const nullCheck = checkActorPermission(null, AppCapability.DISPOSE_EPC, 'WH-A');
+    assert.equal(nullCheck.allowed, false);
+    assert.equal(nullCheck.errorCode, 'PERMISSION_DENIED_UNKNOWN_ACTOR');
+
+    // 2. Unknown / unregistered actorId rejected
+    const unknownCheck = checkActorPermission(
+      { actorId: 'USR-FAKE-999', role: ActorRole.SUPER_ADMIN, allowedWarehouseIds: ['WH-A'] },
+      AppCapability.REOPEN_EPC_BATCH,
+      'WH-A'
+    );
+    assert.equal(unknownCheck.allowed, false);
+    assert.equal(unknownCheck.errorCode, 'PERMISSION_DENIED_UNKNOWN_ACTOR');
+
+    // 3. Partial actor omitting role/allowedWarehouseIds resolves strictly from DEMO_ACTOR_PROFILES (NEVER SUPER_ADMIN)
+    const partialStaffDispose = checkActorPermission(
+      { actorId: 'ACTOR-STAFF-WHA' },
+      AppCapability.DISPOSE_EPC,
+      'WH-A'
+    );
+    assert.equal(partialStaffDispose.allowed, false);
+    assert.equal(partialStaffDispose.errorCode, 'PERMISSION_DENIED_ROLE');
+
+    const partialStaffWhB = checkActorPermission(
+      { actorId: 'ACTOR-STAFF-WHA' },
+      AppCapability.STOCKTAKE,
+      'WH-B'
+    );
+    assert.equal(partialStaffWhB.allowed, false);
+    assert.equal(partialStaffWhB.errorCode, 'PERMISSION_DENIED_WAREHOUSE_SCOPE');
+
+    // 4. Role escalation & warehouse scope escalation blocked
+    const roleEscalation = checkActorPermission(
+      { actorId: 'ACTOR-STAFF-WHA', role: ActorRole.SUPER_ADMIN },
+      AppCapability.DISPOSE_EPC,
+      'WH-A'
+    );
+    assert.equal(roleEscalation.allowed, false);
+    assert.equal(roleEscalation.errorCode, 'PERMISSION_DENIED_ROLE');
+
+    const whEscalation = checkActorPermission(
+      { actorId: 'ACTOR-STAFF-WHA', allowedWarehouseIds: ['WH-A', 'WH-B'] },
+      AppCapability.STOCKTAKE,
+      'WH-A'
+    );
+    assert.equal(whEscalation.allowed, false);
+    assert.equal(whEscalation.errorCode, 'PERMISSION_DENIED_WAREHOUSE_SCOPE');
+
+    // 5. Protected services reject missing actor cleanly with zero fallback
+    const p1Draft = createWorkingDraftFromSetup('WH-A', 'WH-B', TransferGoodsType.NON_RFID);
+    assert.equal(saveTransferDraft(repo, p1Draft).success, false);
+    assert.equal(
+      createStocktakeDocument(repo, {
+        warehouseId: 'WH-A',
+        selectedLocationIds: ['LOC-A-R1-S1-B1'],
+      }).success,
+      false
+    );
+    assert.equal(
+      startBatchReconciliation(repo, {
+        batchId: 'BATCH-002',
+        activeWarehouseId: 'WH-A',
+      }).success,
+      false
+    );
+    assert.equal(
+      reopenCompletedEpcBatch(repo, {
+        batchId: 'BATCH-P10-READY-A',
+        activeWarehouseId: 'WH-A',
+        reviewedReopenSignature: 'ANY',
+        reopenRequestId: 'REQ-NO-ACTOR',
+      }).success,
+      false
+    );
+  }
+);
+
+runTest(
+  'PHASE07_R21_F06',
+  'P7R21-T06_P10_EXACT_57_NODE_SEMANTICS_AND_OPERATIONAL_PL_COUNTERS',
+  () => {
+    const { repo } = createPhase07Repo();
+
+    // 1. Exact 57 Figma V2 node IDs preserved & semantic reconciliation verified
+    assert.equal(P10_V2_SOURCE_COVERAGE_MATRIX.length, 57);
+    assert.equal(P10_FIGMA_SOURCE_META.targetVersion, '2.0.1');
+
+    const byId = new Map(P10_V2_SOURCE_COVERAGE_MATRIX.map((n) => [n.nodeId, n]));
+    assert.ok(byId.get('1710:304')?.implementedBy.includes('SupplierReceivingListScreen'));
+    assert.ok(byId.get('1710:400')?.implementedBy.includes('PackingListScreen'));
+    assert.ok(byId.get('1710:480')?.implementedBy.includes('PackingListSelectionScreen'));
+    assert.ok(byId.get('1710:536')?.implementedBy.includes('ReceivingTypeDialog'));
+    assert.ok(byId.get('1710:559')?.implementedBy.includes('ReceivingTypeDialog'));
+    assert.ok(byId.get('1710:1824')?.implementedBy.includes('PackingListScreen'));
+    assert.ok(byId.get('1710:3006')?.title.includes('RFID'));
+    assert.ok(byId.get('1710:3060')?.title.includes('Non-RFID'));
+
+    assert.ok(P10_FRS_DERIVED_UI_STATES.length >= 4);
+    assert.ok(P10_FRS_DERIVED_UI_STATES.every((s) => s.sourceTag === 'FRS_DERIVED_UI'));
+
+    // 2. Operational PL counters strictly exclude CLOSED, CANCELLED, and DRAFT PLs
+    const basePl = getPackingList(repo, 'PL-001');
+    const augmentedPls: PackingListDocument[] = [
+      ...(repo.getSnapshot().packingLists.filter(isPackingListDocument) as PackingListDocument[]),
+      { ...basePl, id: 'PL-CLOSED-TEST', documentCode: 'PL-CLOSED-TEST', status: PackingListStatus.CLOSED },
+      { ...basePl, id: 'PL-CANCEL-TEST', documentCode: 'PL-CANCEL-TEST', status: PackingListStatus.CANCELLED },
+      { ...basePl, id: 'PL-DRAFT-TEST', documentCode: 'PL-DRAFT-TEST', status: PackingListStatus.DRAFT },
+    ];
+    const counts = computeOperationalPackingListCounts(augmentedPls, 'WH-A');
+    assert.equal(counts.all, counts.waiting + counts.receiving);
+    const totalWhAIncludingNonOp = augmentedPls.filter((p) => p.warehouseId === 'WH-A').length;
+    assert.ok(counts.all < totalWhAIncludingNonOp);
+
+    // 3. Empty PL (expectedLines: []) is NOT eligible for receipt and excluded by eligibleOnly: true
+    const emptyPl: PackingListDocument = {
+      ...basePl,
+      id: 'PL-EMPTY-TEST',
+      documentCode: 'PL-EMPTY-TEST',
+      status: PackingListStatus.WAITING_RECEIPT,
+      expectedLines: [],
+    };
+    const emptySummary = computePackingListSummary(emptyPl, []);
+    assert.equal(emptySummary.isEligibleForReceipt, false);
+
+    const eligibleFiltered = filterPackingLists(
+      [...augmentedPls, emptyPl],
+      'WH-A',
+      DEFAULT_PACKING_LIST_FILTERS,
+      { eligibleOnly: true }
+    );
+    assert.equal(
+      eligibleFiltered.some((p) => p.id === 'PL-EMPTY-TEST'),
+      false
+    );
+    assert.equal(
+      eligibleFiltered.some(
+        (p) =>
+          p.status === PackingListStatus.CLOSED ||
+          p.status === PackingListStatus.CANCELLED ||
+          p.status === PackingListStatus.DRAFT
+      ),
+      false
+    );
+  }
+);
+
 // Explicit honest NOT_RUN record for interactive browser viewport QC
 outcomes.push({
   id: 'P7R2-QC-BROWSER_RESPONSIVE_320_392_440',
@@ -1605,7 +2570,7 @@ const failed = outcomes.filter((o) => o.status === 'FAIL');
 const notRun = outcomes.filter((o) => o.status === 'NOT_RUN').length;
 
 console.log('==========================================================');
-console.log('HMK RFID MOBILE APP — PHASE 07 R2.0 FRS ALIGNMENT SUITE (v2.0.0)');
+console.log('HMK RFID MOBILE APP — PHASE 07 R2.1 FRS ALIGNMENT & CLOSURE SUITE (v2.0.1)');
 console.log('==========================================================');
 for (const o of outcomes) {
   const line = `[${o.status}] [${o.group}] ${o.id}${o.detail ? ` — ${o.detail}` : ''}`;

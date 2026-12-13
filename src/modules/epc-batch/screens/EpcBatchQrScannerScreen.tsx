@@ -1,4 +1,4 @@
-import { AlertCircle, Plus, QrCode, X } from 'lucide-react';
+import { AlertCircle, Plus, QrCode, RotateCcw, X } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
@@ -8,11 +8,10 @@ import {
   EpcBatchStatus,
   getBatchReconciliationRevision,
 } from '../../../domain/models/epcBatch';
-import {
-  ScannerMode,
-  ScanSessionState,
-} from '../../../services/scanner/scannerContracts';
+import { mockDomainRepository } from '../../../services/repositories/mockRepository';
+import { ScanSessionState } from '../../../services/scanner/scannerContracts';
 import { scanSimulationService } from '../../../services/scanner/scanSimulationService';
+import { useActorPermission } from '../../../state/auth/ActorPermissionContext';
 import { EpcBatchRecordDialog } from '../components/EpcBatchDialogs';
 import {
   EpcBatchResultTabs,
@@ -23,25 +22,31 @@ import { P8_ROUTE_PATHS } from '../p8Routes';
 import { calculateBatchScannerProjectedCounters } from '../services/batchCounterCalculator';
 import { buildP8ScanScenarios } from '../services/batchFixtureProvider';
 import {
-  evaluateBatchScanSession,
-  RawBatchScanInput,
-  SessionInvalidTagObservation,
-  SessionValidTagCandidate,
-} from '../services/batchTagEligibilityPolicy';
+  BatchRealtimeScannerController,
+  BatchRealtimeScannerState,
+} from '../services/batchRealtimeScannerController';
 import { useEpcBatch } from '../state/EpcBatchContext';
 
-interface FrozenQrRecordPayload {
-  recordingRequestId: string;
-  validCandidates: SessionValidTagCandidate[];
-  invalidObservations: SessionInvalidTagObservation[];
-  sessionSignature: string;
-}
+const INITIAL_QR_SCANNER_STATE: BatchRealtimeScannerState = {
+  sessionId: '',
+  scanState: ScanSessionState.IDLE,
+  confirmedValidResults: [],
+  uncommittedInvalidObservations: [],
+  failedPendingEvents: [],
+  coalescedDuplicateCount: 0,
+  pausedDueToError: null,
+  finalized: false,
+};
 
 /**
  * P8 QR Code EPC Scanner Screen — Source 1251:350.
- * - Uses shared ScanSimulationService (ScannerMode.QR, moduleId: 'P8').
- * - Reuses the exact same P8 tag eligibility policy and Ghi nhận confirmation boundary as RFID.
- * - Strictly isolated from P3/P5 location QR validators and never auto-records on single scan.
+ *
+ * Phase 07 R2.1 (R21-F02):
+ * - Uses shared `BatchRealtimeScannerController` (`BatchScanMethod.QR`) wired directly to
+ *   `scanSimulationService` and `confirmBatchTagRealtime` so valid QR-scanned tags confirm
+ *   durably immediately while duplicate/invalid scans stay uncommitted until `Ghi nhận`.
+ * - Storage failure pauses scanning without falsely showing the failed tag as received.
+ * - `Ghi nhận` finalizes without duplicating already-confirmed tags; `Hủy` preserves confirmed tags.
  */
 export const EpcBatchQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
   activeWarehouse,
@@ -51,21 +56,26 @@ export const EpcBatchQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
   const {
     dataset,
     activeBatch,
-    recordActiveBatchScan,
+    setDetailInitialTab,
     setHasPendingScanAttempt,
   } = useEpcBatch();
+  const { activeActor } = useActorPermission();
 
-  const [sessionId, setSessionId] = useState<string>('');
-  const [rawInputs, setRawInputs] = useState<RawBatchScanInput[]>([]);
+  const [scannerState, setScannerState] = useState<BatchRealtimeScannerState>(
+    INITIAL_QR_SCANNER_STATE
+  );
   const [activeTab, setActiveTab] = useState<EpcBatchTabKey>('VALID');
   const [manualQrCode, setManualQrCode] = useState('');
   const [recordDialogOpen, setRecordDialogOpen] = useState(false);
-  const [frozenPayload, setFrozenPayload] =
-    useState<FrozenQrRecordPayload | null>(null);
   const [recordError, setRecordError] = useState<string | null>(null);
 
-  const sessionIdRef = useRef<string>('');
-  const recordSeqRef = useRef(0);
+  const controllerRef = useRef<BatchRealtimeScannerController | null>(null);
+  const actorRef = useRef(activeActor);
+
+  useEffect(() => {
+    actorRef.current = activeActor;
+    controllerRef.current?.updateActor(activeActor);
+  }, [activeActor]);
 
   const activeBatchRevision = activeBatch
     ? getBatchReconciliationRevision(activeBatch)
@@ -76,46 +86,32 @@ export const EpcBatchQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
       return;
     }
 
-    const session = scanSimulationService.createSession({
-      moduleId: 'P8',
-      mode: ScannerMode.QR,
-      warehouseId: activeWarehouse.id,
-      documentContextId: `${activeBatch.id}-REV${activeBatchRevision}`,
+    const controller = new BatchRealtimeScannerController({
+      repository: mockDomainRepository,
+      scannerService: scanSimulationService,
+      batchId: activeBatch.id,
+      activeWarehouseId: activeWarehouse.id,
+      scanMethod: BatchScanMethod.QR,
+      expectedReconciliationRevision: activeBatchRevision,
+      actor: actorRef.current,
+      autoStart: true,
+      onStateChange: (next) => {
+        setScannerState(next);
+        if (next.pausedDueToError) {
+          setRecordError(next.pausedDueToError);
+        }
+      },
     });
-    sessionIdRef.current = session.sessionId;
-    setSessionId(session.sessionId);
-    scanSimulationService.start(session.sessionId);
-    setRawInputs([]);
-
-    const unsub = scanSimulationService.subscribe((updated, events) => {
-      if (updated.sessionId !== session.sessionId) return;
-      setRawInputs(
-        events.map((evt) => ({
-          eventId: evt.scanEventId,
-          rawValue: evt.rawValue,
-          capturedAt: evt.capturedAt,
-          explicitLogicalDuplicate: Boolean(
-            evt.metadata?.explicitLogicalDuplicate
-          ),
-        }))
-      );
-    });
+    controllerRef.current = controller;
+    setScannerState(controller.getState());
+    setRecordError(null);
 
     return () => {
-      unsub();
-      setHasPendingScanAttempt(false);
-      const live = scanSimulationService.getSession(session.sessionId);
-      if (
-        live &&
-        live.state !== ScanSessionState.STOPPED &&
-        live.state !== ScanSessionState.CANCELLED
-      ) {
-        try {
-          scanSimulationService.cancel(session.sessionId);
-        } catch {
-          // Safe unmount cleanup
-        }
+      controller.dispose();
+      if (controllerRef.current === controller) {
+        controllerRef.current = null;
       }
+      setHasPendingScanAttempt(false);
     };
   }, [
     activeBatch?.id,
@@ -125,29 +121,29 @@ export const EpcBatchQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
     setHasPendingScanAttempt,
   ]);
 
-  useEffect(() => {
-    setHasPendingScanAttempt(rawInputs.length > 0);
-  }, [rawInputs.length, setHasPendingScanAttempt]);
+  const sessionObservationCount =
+    scannerState.confirmedValidResults.length +
+    scannerState.uncommittedInvalidObservations.length;
 
-  const evaluated = useMemo(() => {
-    if (!activeBatch) return null;
-    return evaluateBatchScanSession(
-      dataset,
-      activeBatch,
-      sessionId || 'P8-QR-INIT',
-      BatchScanMethod.QR,
-      rawInputs
+  useEffect(() => {
+    setHasPendingScanAttempt(
+      scannerState.uncommittedInvalidObservations.length > 0 ||
+        scannerState.failedPendingEvents.length > 0
     );
-  }, [dataset, activeBatch, sessionId, rawInputs]);
+  }, [
+    scannerState.uncommittedInvalidObservations.length,
+    scannerState.failedPendingEvents.length,
+    setHasPendingScanAttempt,
+  ]);
 
   const projected = useMemo(() => {
-    if (!activeBatch || !evaluated) return null;
+    if (!activeBatch) return null;
     return calculateBatchScannerProjectedCounters(
       activeBatch,
-      evaluated.acceptedTagIds,
-      evaluated.invalidObservations.length
+      new Set<string>(),
+      scannerState.uncommittedInvalidObservations.length
     );
-  }, [activeBatch, evaluated]);
+  }, [activeBatch, scannerState.uncommittedInvalidObservations.length]);
 
   const qrQuickScenarios = useMemo(() => {
     if (!activeBatch) return [];
@@ -163,7 +159,11 @@ export const EpcBatchQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
     return all.filter((s) => wantedIds.has(s.id) && s.available);
   }, [dataset, activeBatch]);
 
-  if (!activeBatch || activeBatch.status !== EpcBatchStatus.RECONCILING || !evaluated || !projected) {
+  if (
+    !activeBatch ||
+    activeBatch.status !== EpcBatchStatus.RECONCILING ||
+    !projected
+  ) {
     return (
       <MobileAppShell screenId="P8-QR-SCANNER-FALLBACK">
         <AppHeader
@@ -190,88 +190,70 @@ export const EpcBatchQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
 
   const injectQrCode = (rawValue: string) => {
     const trimmed = rawValue.trim();
-    if (!trimmed || !sessionIdRef.current) return;
+    const controller = controllerRef.current;
+    if (!trimmed || !controller) return;
     setRecordError(null);
+    controller.clearError();
+    controller.injectScan(trimmed, false);
+  };
 
-    const live = scanSimulationService.getSession(sessionIdRef.current);
-    if (!live) return;
-    if (live.state === ScanSessionState.PAUSED) {
-      scanSimulationService.resume(sessionIdRef.current);
-    } else if (live.state === ScanSessionState.IDLE) {
-      scanSimulationService.start(sessionIdRef.current);
+  const handleRetryFailedEvents = () => {
+    const controller = controllerRef.current;
+    if (!controller) return;
+    setRecordError(null);
+    const results = controller.retryFailedEvents();
+    const failed = results.find((r) => !r.success);
+    if (failed) {
+      setRecordError(
+        failed.errorMessage ??
+          'Vẫn không thể lưu xác nhận mã QR. Vui lòng thử lại.'
+      );
     }
-
-    scanSimulationService.injectScanEvent({
-      sessionId: sessionIdRef.current,
-      rawValue: trimmed,
-    });
   };
 
   const handleOpenRecordDialog = () => {
-    if (evaluated.sessionObservationCount === 0) return;
+    if (sessionObservationCount === 0) return;
     setRecordError(null);
-
-    const live = scanSimulationService.getSession(sessionIdRef.current);
-    if (live && live.state === ScanSessionState.SCANNING) {
-      scanSimulationService.pause(sessionIdRef.current);
-    }
-
-    recordSeqRef.current += 1;
-    setFrozenPayload({
-      recordingRequestId: `REQ-${sessionIdRef.current}-${recordSeqRef.current}`,
-      validCandidates: [...evaluated.validCandidates],
-      invalidObservations: [...evaluated.invalidObservations],
-      sessionSignature: evaluated.sessionSignature,
-    });
+    controllerRef.current?.pause();
     setRecordDialogOpen(true);
   };
 
   const handleConfirmRecord = () => {
-    if (!frozenPayload) return;
+    const controller = controllerRef.current;
+    if (!controller) return;
 
-    const res = recordActiveBatchScan({
-      sessionId: sessionIdRef.current,
-      recordingRequestId: frozenPayload.recordingRequestId,
-      scanMethod: BatchScanMethod.QR,
-      validCandidates: frozenPayload.validCandidates,
-      invalidObservations: frozenPayload.invalidObservations,
-      reviewedSessionSignature: frozenPayload.sessionSignature,
-      expectedReconciliationRevision: activeBatchRevision,
-    });
-
+    const res = controller.finalizeSession();
     setRecordDialogOpen(false);
 
     if (!res.success) {
       setRecordError(
         res.errorMessage ??
-          'Không thể lưu kết quả quét QR. Các EPC đã quét vẫn được giữ nguyên.'
+          'Không thể lưu kết quả quét QR. Các EPC hợp lệ đã xác nhận vẫn được bảo toàn.'
       );
       return;
     }
 
-    try {
-      const live = scanSimulationService.getSession(sessionIdRef.current);
-      if (
-        live &&
-        live.state !== ScanSessionState.STOPPED &&
-        live.state !== ScanSessionState.CANCELLED
-      ) {
-        scanSimulationService.stop(sessionIdRef.current);
-      }
-    } catch {
-      // Safe stop
-    }
-
     setHasPendingScanAttempt(false);
+    setDetailInitialTab(
+      (res.recordedValidCount ?? 0) > 0 ? 'VALID' : 'INVALID'
+    );
     onNavigate(P8_ROUTE_PATHS.DETAIL);
   };
+
+  const handleCancelScanner = () => {
+    controllerRef.current?.cancelSession();
+    setHasPendingScanAttempt(false);
+    onBack();
+  };
+
+  const displayError = recordError ?? scannerState.pausedDueToError;
 
   return (
     <MobileAppShell screenId="P8-QR-SCANNER" sourceNodeId="1251:350">
       <AppHeader
         title="Quét QR EPC"
         variant="submenu"
-        onBack={onBack}
+        onBack={handleCancelScanner}
         backAriaLabel="Quay lại Chi tiết Lô EPC"
         sourceReference="1251:350"
       />
@@ -283,16 +265,17 @@ export const EpcBatchQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
             Trạng thái quét
           </span>
           <span className="text-[12px] font-semibold text-[#008236] tabular-nums">
-            {evaluated.sessionObservationCount > 0
-              ? `Đã quét ${evaluated.sessionObservationCount} mã QR`
-              : 'Sẵn sàng quét'}
+            {scannerState.scanState === ScanSessionState.PAUSED
+              ? 'Đã tạm dừng'
+              : sessionObservationCount > 0
+                ? `Đã quét ${sessionObservationCount} mã QR (xác nhận: ${scannerState.confirmedValidResults.length})`
+                : 'Sẵn sàng quét'}
           </span>
         </section>
 
         {/* Section 02 — Camera Viewfinder (Source 1251:350) */}
         <section className="bg-[#E5E7EB] px-[16px] py-[20px] flex flex-col items-center">
           <div className="relative w-full max-w-[304px] aspect-square rounded-[14px] bg-[#1E2939] border-2 border-[#00BA98] flex flex-col items-center justify-center p-[20px] text-center shadow-inner">
-            {/* Viewfinder corner guides */}
             <span
               aria-hidden="true"
               className="absolute top-[12px] left-[12px] w-[22px] h-[22px] border-t-[3px] border-l-[3px] border-[#00BA98] rounded-tl-[4px]"
@@ -310,16 +293,12 @@ export const EpcBatchQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
               className="absolute bottom-[12px] right-[12px] w-[22px] h-[22px] border-b-[3px] border-r-[3px] border-[#00BA98] rounded-br-[4px]"
             />
 
-            <QrCode
-              size={52}
-              className="text-white/80"
-              aria-hidden="true"
-            />
+            <QrCode size={52} className="text-white/80" aria-hidden="true" />
             <p className="mt-[14px] text-[14px] font-medium text-white">
               Hướng camera vào QR code EPC
             </p>
             <p className="mt-[4px] text-[12px] text-white/65">
-              {activeBatch.documentCode} • Quét từng mã QR để đối soát
+              {activeBatch.documentCode} • Xác nhận từng mã QR theo thời gian thực
             </p>
           </div>
         </section>
@@ -380,22 +359,43 @@ export const EpcBatchQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
         </section>
 
         {/* Recording Error Banner */}
-        {recordError && (
+        {displayError && (
           <div className="px-[16px] pt-[12px]">
             <div
               role="alert"
-              className="rounded-[10px] bg-[#FEF2F2] border border-[#FECACA] px-[12px] py-[10px] flex items-start gap-[8px] text-[13px] text-[#C10007]"
+              className="rounded-[10px] bg-[#FEF2F2] border border-[#FECACA] px-[12px] py-[10px] space-y-[8px] text-[13px] text-[#C10007]"
             >
-              <AlertCircle size={16} className="shrink-0 mt-[2px]" aria-hidden="true" />
-              <span className="flex-1">{recordError}</span>
-              <button
-                type="button"
-                onClick={() => setRecordError(null)}
-                aria-label="Đóng lỗi"
-                className="cursor-pointer"
-              >
-                <X size={15} aria-hidden="true" />
-              </button>
+              <div className="flex items-start gap-[8px]">
+                <AlertCircle
+                  size={16}
+                  className="shrink-0 mt-[2px]"
+                  aria-hidden="true"
+                />
+                <span className="flex-1">{displayError}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRecordError(null);
+                    controllerRef.current?.clearError();
+                  }}
+                  aria-label="Đóng lỗi"
+                  className="cursor-pointer"
+                >
+                  <X size={15} aria-hidden="true" />
+                </button>
+              </div>
+              {scannerState.failedPendingEvents.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleRetryFailedEvents}
+                  className="h-[34px] px-[12px] rounded-[8px] bg-[#C10007] text-white text-[12px] font-semibold inline-flex items-center gap-[6px] cursor-pointer"
+                >
+                  <RotateCcw size={13} aria-hidden="true" />
+                  <span>
+                    Thử lưu lại ({scannerState.failedPendingEvents.length} thẻ)
+                  </span>
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -412,8 +412,8 @@ export const EpcBatchQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
             activeTab={activeTab}
             onChangeTab={setActiveTab}
             unscannedCount={projected.pendingUnscannedCount}
-            validCount={evaluated.validCandidates.length}
-            invalidCount={evaluated.invalidObservations.length}
+            validCount={scannerState.confirmedValidResults.length}
+            invalidCount={scannerState.uncommittedInvalidObservations.length}
           />
 
           <div className="bg-[#F9FAFB] px-[16px] py-[14px] space-y-[10px]">
@@ -438,17 +438,17 @@ export const EpcBatchQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
 
             {activeTab === 'VALID' && (
               <>
-                {evaluated.validCandidates.length === 0 ? (
+                {scannerState.confirmedValidResults.length === 0 ? (
                   <div className="bg-white border border-[#E5E7EB] rounded-[12px] py-[24px] px-[16px] text-center text-[13px] text-[#6A7282]">
                     Chưa có EPC hợp lệ từ QR trong phiên này.
                   </div>
                 ) : (
-                  evaluated.validCandidates.map((cand) => (
+                  scannerState.confirmedValidResults.map((rec) => (
                     <EpcBatchTagCard
-                      key={cand.candidateId}
+                      key={rec.recordId}
                       variant="VALID_SCANNING"
-                      epcCode={cand.canonicalEpcCode}
-                      previousReceiptState={cand.previousReceiptState}
+                      epcCode={rec.canonicalEpcCode}
+                      previousReceiptState={rec.previousReceiptState}
                     />
                   ))
                 )}
@@ -457,12 +457,12 @@ export const EpcBatchQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
 
             {activeTab === 'INVALID' && (
               <>
-                {evaluated.invalidObservations.length === 0 ? (
+                {scannerState.uncommittedInvalidObservations.length === 0 ? (
                   <div className="bg-white border border-[#E5E7EB] rounded-[12px] py-[24px] px-[16px] text-center text-[13px] text-[#6A7282]">
                     Không có mã QR lỗi trong phiên này.
                   </div>
                 ) : (
-                  evaluated.invalidObservations.map((obs) => (
+                  scannerState.uncommittedInvalidObservations.map((obs) => (
                     <EpcBatchTagCard
                       key={obs.observationId}
                       variant="INVALID_SCANNING"
@@ -481,35 +481,34 @@ export const EpcBatchQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
       <footer className="sticky bottom-0 z-20 bg-white border-t border-[#E5E7EB] px-[16px] py-[12px] space-y-[8px]">
         <button
           type="button"
-          disabled={evaluated.sessionObservationCount === 0}
+          disabled={sessionObservationCount === 0}
           onClick={handleOpenRecordDialog}
           className={`w-full h-[48px] rounded-[10px] text-[15px] font-semibold transition-colors tabular-nums ${
-            evaluated.sessionObservationCount > 0
+            sessionObservationCount > 0
               ? 'bg-[#030213] hover:bg-[#1E2939] text-white cursor-pointer'
               : 'bg-[#E5E7EB] text-[#99A1AF] cursor-not-allowed'
           }`}
         >
-          Ghi nhận ({evaluated.sessionObservationCount} EPC)
+          Ghi nhận ({sessionObservationCount} EPC)
         </button>
 
         <button
           type="button"
-          onClick={onBack}
+          onClick={handleCancelScanner}
           className="w-full h-[46px] rounded-[10px] bg-white border border-[#D1D5DC] hover:bg-[#F9FAFB] text-[#364153] text-[14px] font-semibold transition-colors cursor-pointer"
         >
-          Hủy
+          {scannerState.confirmedValidResults.length > 0
+            ? 'Đóng (giữ nguyên EPC đã xác nhận)'
+            : 'Hủy'}
         </button>
       </footer>
 
       {/* Shared Recording Confirmation Dialog (Source 1251:882) */}
       <EpcBatchRecordDialog
-        open={recordDialogOpen && frozenPayload !== null}
-        totalCount={
-          (frozenPayload?.validCandidates.length ?? 0) +
-          (frozenPayload?.invalidObservations.length ?? 0)
-        }
-        validCount={frozenPayload?.validCandidates.length ?? 0}
-        invalidCount={frozenPayload?.invalidObservations.length ?? 0}
+        open={recordDialogOpen}
+        totalCount={sessionObservationCount}
+        validCount={scannerState.confirmedValidResults.length}
+        invalidCount={scannerState.uncommittedInvalidObservations.length}
         onConfirm={handleConfirmRecord}
         onCancel={() => setRecordDialogOpen(false)}
       />

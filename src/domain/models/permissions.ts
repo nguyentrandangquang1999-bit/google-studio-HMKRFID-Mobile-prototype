@@ -164,7 +164,10 @@ export interface PermissionCheckInputActor {
 
 export interface PermissionCheckResult {
   allowed: boolean;
-  errorCode?: 'PERMISSION_DENIED_ROLE' | 'PERMISSION_DENIED_WAREHOUSE_SCOPE';
+  errorCode?:
+    | 'PERMISSION_DENIED_UNKNOWN_ACTOR'
+    | 'PERMISSION_DENIED_ROLE'
+    | 'PERMISSION_DENIED_WAREHOUSE_SCOPE';
   message?: string;
   resolvedActorId: string;
   resolvedActorName: string;
@@ -172,80 +175,139 @@ export interface PermissionCheckResult {
 }
 
 /**
- * Evaluates capability and warehouse scope authorization at service boundaries.
+ * Resolves an authoritative registered demo actor profile by actorId.
+ * Returns null for unknown/unregistered actor IDs.
+ */
+export function resolveRegisteredDemoActor(
+  actorId: string | null | undefined
+): ActorProfile | null {
+  const normalized = (actorId ?? '').trim();
+  if (!normalized) return null;
+  return (
+    DEMO_ACTOR_PROFILES.find((profile) => profile.actorId === normalized) ??
+    null
+  );
+}
+
+/**
+ * Evaluates capability and warehouse scope authorization at service boundaries (R21-F05).
  *
- * Backward-compatibility rule:
- * - Legacy unit tests from v1.0–v1.9 that omit `actor` or pass `{ id, name }` without `role`
- *   default to `SUPER_ADMIN` scope so existing 312 regression tests remain valid without boilerplate.
- * - Whenever an `actor` provides `role` or `allowedWarehouseIds` (including all UI interactions via
- *   `ActorPermissionContext` and Phase 07 permission tests), strict RBAC + warehouse scope is enforced.
+ * Strict authorization invariants:
+ * 1. Missing, null, undefined, or empty-ID actors are ALWAYS rejected (`PERMISSION_DENIED_UNKNOWN_ACTOR`)
+ *    — NEVER defaulted to `SUPER_ADMIN`.
+ * 2. Unknown / unregistered actor IDs (not present in `DEMO_ACTOR_PROFILES`) are ALWAYS rejected
+ *    (`PERMISSION_DENIED_UNKNOWN_ACTOR`).
+ * 3. Known actor IDs resolve authoritative `role` and `allowedWarehouseIds` strictly from
+ *    `DEMO_ACTOR_PROFILES` — even if `role` or `allowedWarehouseIds` is omitted by the caller.
+ * 4. Privilege escalation attempts (passing a different/higher `role` or extra warehouse outside
+ *    the registered profile's `allowedWarehouseIds`) are explicitly rejected.
  */
 export function checkActorPermission(
   actor: PermissionCheckInputActor | null | undefined,
   capability: AppCapability,
   targetWarehouseId?: string | null
 ): PermissionCheckResult {
-  const resolvedActorId =
-    actor?.actorId ?? actor?.id ?? DEFAULT_DEMO_ACTOR.actorId;
-  const resolvedActorName =
-    actor?.actorName ?? actor?.name ?? DEFAULT_DEMO_ACTOR.actorName;
+  const rawActorId = (actor?.actorId ?? actor?.id ?? '').trim();
+  const rawActorName = (actor?.actorName ?? actor?.name ?? '').trim();
 
-  if (!actor || (!actor.role && !actor.allowedWarehouseIds)) {
-    return {
-      allowed: true,
-      resolvedActorId,
-      resolvedActorName,
-      resolvedRole: ActorRole.SUPER_ADMIN,
-    };
-  }
-
-  const rawRole = actor.role ?? ActorRole.SUPER_ADMIN;
-  const knownRoles = Object.values(ActorRole) as string[];
-  if (!knownRoles.includes(rawRole)) {
+  if (!actor || !rawActorId) {
     return {
       allowed: false,
-      errorCode: 'PERMISSION_DENIED_ROLE',
-      message: `Vai trò người dùng "${rawRole}" không hợp lệ để thực hiện "${getCapabilityLabel(capability)}".`,
-      resolvedActorId,
-      resolvedActorName,
+      errorCode: 'PERMISSION_DENIED_UNKNOWN_ACTOR',
+      message: `Thiếu thông tin tài khoản hợp lệ để thực hiện "${getCapabilityLabel(capability)}".`,
+      resolvedActorId: '',
+      resolvedActorName: rawActorName || 'Unknown Actor',
       resolvedRole: ActorRole.WAREHOUSE_STAFF,
     };
   }
 
-  const resolvedRole = rawRole as ActorRole;
+  const registered = resolveRegisteredDemoActor(rawActorId);
+  if (!registered) {
+    return {
+      allowed: false,
+      errorCode: 'PERMISSION_DENIED_UNKNOWN_ACTOR',
+      message: `Tài khoản "${rawActorId}" không nằm trong danh sách phân quyền hợp lệ để thực hiện "${getCapabilityLabel(capability)}".`,
+      resolvedActorId: rawActorId,
+      resolvedActorName: rawActorName || rawActorId,
+      resolvedRole: ActorRole.WAREHOUSE_STAFF,
+    };
+  }
+
+  // Block role escalation or invalid role tampering against registered demo actor profile
+  if (actor.role !== undefined && actor.role !== registered.role) {
+    return {
+      allowed: false,
+      errorCode: 'PERMISSION_DENIED_ROLE',
+      message: `Vai trò yêu cầu ("${String(actor.role)}") không khớp với vai trò đã cấp ("${getActorRoleLabel(registered.role)}") của tài khoản "${registered.actorName}".`,
+      resolvedActorId: registered.actorId,
+      resolvedActorName: registered.actorName,
+      resolvedRole: registered.role,
+    };
+  }
+
+  // Block warehouse scope escalation against registered demo actor profile
+  let effectiveAllowedWarehouses: readonly string[] =
+    registered.allowedWarehouseIds;
+  if (actor.allowedWarehouseIds !== undefined) {
+    if (!Array.isArray(actor.allowedWarehouseIds)) {
+      return {
+        allowed: false,
+        errorCode: 'PERMISSION_DENIED_WAREHOUSE_SCOPE',
+        message: `Phạm vi kho không hợp lệ cho tài khoản "${registered.actorName}".`,
+        resolvedActorId: registered.actorId,
+        resolvedActorName: registered.actorName,
+        resolvedRole: registered.role,
+      };
+    }
+    const unauthorizedWh = actor.allowedWarehouseIds.find(
+      (whId) => !registered.allowedWarehouseIds.includes(whId)
+    );
+    if (unauthorizedWh) {
+      return {
+        allowed: false,
+        errorCode: 'PERMISSION_DENIED_WAREHOUSE_SCOPE',
+        message: `Tài khoản "${registered.actorName}" không được phép mở rộng phạm vi sang kho "${unauthorizedWh}".`,
+        resolvedActorId: registered.actorId,
+        resolvedActorName: registered.actorName,
+        resolvedRole: registered.role,
+      };
+    }
+    effectiveAllowedWarehouses = actor.allowedWarehouseIds;
+  }
+
+  const resolvedRole = registered.role;
   const capabilities = ROLE_CAPABILITIES[resolvedRole] ?? [];
   if (!capabilities.includes(capability)) {
     return {
       allowed: false,
       errorCode: 'PERMISSION_DENIED_ROLE',
-      message: `Tài khoản "${resolvedActorName}" (${getActorRoleLabel(
+      message: `Tài khoản "${registered.actorName}" (${getActorRoleLabel(
         resolvedRole
       )}) không có quyền "${getCapabilityLabel(capability)}".`,
-      resolvedActorId,
-      resolvedActorName,
+      resolvedActorId: registered.actorId,
+      resolvedActorName: registered.actorName,
       resolvedRole,
     };
   }
 
   if (
     targetWarehouseId &&
-    Array.isArray(actor.allowedWarehouseIds) &&
-    !actor.allowedWarehouseIds.includes(targetWarehouseId)
+    !effectiveAllowedWarehouses.includes(targetWarehouseId)
   ) {
     return {
       allowed: false,
       errorCode: 'PERMISSION_DENIED_WAREHOUSE_SCOPE',
-      message: `Tài khoản "${resolvedActorName}" không được phân quyền thao tác tại kho "${targetWarehouseId}".`,
-      resolvedActorId,
-      resolvedActorName,
+      message: `Tài khoản "${registered.actorName}" không được phân quyền thao tác tại kho "${targetWarehouseId}".`,
+      resolvedActorId: registered.actorId,
+      resolvedActorName: registered.actorName,
       resolvedRole,
     };
   }
 
   return {
     allowed: true,
-    resolvedActorId,
-    resolvedActorName,
+    resolvedActorId: registered.actorId,
+    resolvedActorName: registered.actorName,
     resolvedRole,
   };
 }

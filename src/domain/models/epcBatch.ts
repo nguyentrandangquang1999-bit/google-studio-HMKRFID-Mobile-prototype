@@ -106,6 +106,10 @@ export interface RecordedBatchSessionEvidence {
   invalidObservationIds: string[];
   /** Cycle revision in which this session was recorded (additive P9 contract; legacy records default to 1) */
   reconciliationRevision?: number;
+  /** Real-time scanEventIds already durably processed for strict event replay idempotency (R21-F02) */
+  processedScanEventIds?: string[];
+  /** Final Ghi nhận request ID once a real-time scanning session is finalized (R21-F02) */
+  finalizedRecordingRequestId?: string | null;
 }
 
 export interface PreservedNonCancelledTagSnapshot {

@@ -1176,7 +1176,7 @@ export function evaluateCompletionEligibility(
 export function saveTransferDraft(
   repository: MockDomainRepository,
   workingDraft: TransferWorkingDraft,
-  actor: PermissionCheckInputActor = DEFAULT_P1_ACTOR
+  actor?: PermissionCheckInputActor | null
 ): TransferMutationResult {
   const perm = checkActorPermission(
     actor,
@@ -1388,7 +1388,7 @@ export function saveTransferDraft(
 export function completeTransferOutbound(
   repository: MockDomainRepository,
   workingDraft: TransferWorkingDraft,
-  actor: PermissionCheckInputActor = DEFAULT_P1_ACTOR,
+  actor?: PermissionCheckInputActor | null,
   options?: { hasPendingScanAttempt?: boolean }
 ): TransferMutationResult {
   const perm = checkActorPermission(

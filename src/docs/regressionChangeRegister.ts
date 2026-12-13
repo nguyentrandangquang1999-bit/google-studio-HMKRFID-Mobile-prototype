@@ -118,4 +118,20 @@ export const REGRESSION_CHANGE_REGISTER: readonly RegressionChangeEntry[] = [
     updatedAssertion: 'P7 rejects foreign-warehouse ACTIVE/LOST EPCs with INVALID_FOREIGN_WAREHOUSE (no cross-warehouse disposal)',
     rationale: 'FRS M4-F3 restricts P7 disposal to current warehouse ACTIVE or origin-eligible LOST EPCs.',
   },
+  {
+    changeId: 'REG-CHG-14',
+    suiteFile: 'src/tests/p1TransferOut.test.ts .. p10PackingReceiving.test.ts, phase07FrsAlignment.test.ts',
+    conflictId: 'R21-F05',
+    previousAssertion: 'Protected service tests omitted actor or passed unregistered legacy DEFAULT_P2_ACTOR, relying on implicit SUPER_ADMIN fallback',
+    updatedAssertion: 'All protected service calls explicitly pass registered DEFAULT_DEMO_ACTOR (ACTOR-SUPER-ADMIN); missing/unregistered/escalated actors are strictly rejected by checkActorPermission',
+    rationale: 'Phase 07 R2.1 (R21-F05) eliminates silent SUPER_ADMIN fallback and enforces strict registered actor resolution across all business mutations.',
+  },
+  {
+    changeId: 'REG-CHG-15',
+    suiteFile: 'src/tests/phase07FrsAlignment.test.ts (P7R2-T10)',
+    conflictId: 'R21-F01',
+    previousAssertion: 'P7R2-T10 seeded PL-RET-E2E-01 with hardcoded TRF-RET-SEED-KTT-01 (a Non-RFID seed transfer) instead of the RFID RETURN_TRANSFER created inside the test',
+    updatedAssertion: 'P7R2-T10 creates and receives the RFID RETURN_TRANSFER first, then links PL-RET-E2E-01 returnAllocations to that actual completed transfer and line ID',
+    rationale: 'Phase 07 R2.1 (R21-F01) validates exact RETURN_TRANSFER document/line provenance, SKU, goodsType, and exact sourceReferenceId TEMP_CENTRAL balance.',
+  },
 ] as const;

@@ -46,19 +46,20 @@ import {
 } from '../domain/models/packingReceiving';
 import { StocktakeStatus } from '../domain/models/stocktake';
 import { TransferGoodsType } from '../domain/models/transfer';
+import { DEFAULT_DEMO_ACTOR } from '../domain/models/permissions';
 import {
-  completeEpcBatch,
+  completeEpcBatch as rawCompleteEpcBatch,
   evaluateBatchCompletionEligibility,
 } from '../modules/epc-batch/services/batchCompletionService';
 import { ensureP8BatchFixturesSeeded } from '../modules/epc-batch/services/batchFixtureProvider';
 import {
-  recordBatchScanSession,
-  startBatchReconciliation,
+  recordBatchScanSession as rawRecordBatchScanSession,
+  startBatchReconciliation as rawStartBatchReconciliation,
 } from '../modules/epc-batch/services/batchReconciliationService';
 import {
   buildBatchReopenSignature,
   evaluateBatchReopenEligibility,
-  reopenCompletedEpcBatch,
+  reopenCompletedEpcBatch as rawReopenCompletedEpcBatch,
 } from '../modules/epc-batch/services/batchReopenService';
 import {
   evaluateBatchMembershipIntegrity,
@@ -66,8 +67,8 @@ import {
   evaluateSingleBatchTag,
   RawBatchScanInput,
 } from '../modules/epc-batch/services/batchTagEligibilityPolicy';
-import { completeDisposalDocument } from '../modules/epc-disposal/services/disposalCompletionService';
-import { createDisposalDraftFromScan } from '../modules/epc-disposal/services/disposalDraftService';
+import { completeDisposalDocument as rawCompleteDisposalDocument } from '../modules/epc-disposal/services/disposalCompletionService';
+import { createDisposalDraftFromScan as rawCreateDisposalDraftFromScan } from '../modules/epc-disposal/services/disposalDraftService';
 import { revalidateDraftDisposalDocument } from '../modules/epc-disposal/services/disposalEpcValidator';
 import { resolveContextualTargetEpcByCode } from '../modules/epc-radar/services/radarTargetResolver';
 import {
@@ -75,7 +76,7 @@ import {
   PACKING_RECEIVING_SUBMENU_ITEMS,
 } from '../modules/foundation/menuRegistry';
 import { ensureP3FixturesSeeded } from '../modules/location-transfer/services/locationFixtureProvider';
-import { completeLocationTransfer } from '../modules/location-transfer/services/locationTransferService';
+import { completeLocationTransfer as rawCompleteLocationTransfer } from '../modules/location-transfer/services/locationTransferService';
 import { validateScannedBatchForLocationTransfer } from '../modules/location-transfer/services/locationTransferValidation';
 import {
   P10_CROSS_MODULE_INTEGRATION_MATRIX,
@@ -118,8 +119,8 @@ import {
 } from '../modules/packing-receiving/services/receivingTagEligibilityPolicy';
 import {
   buildReceivingCompletionSignature,
-  completeSupplierReceivingDocument,
-  evaluateReceivingCompletionEligibility,
+  completeSupplierReceivingDocument as rawCompleteSupplierReceivingDocument,
+  evaluateReceivingCompletionEligibility as rawEvaluateReceivingCompletionEligibility,
   RFID_EXCESS_BLOCK_MESSAGE,
 } from '../modules/packing-receiving/services/supplierReceivingCompletionService';
 import {
@@ -127,24 +128,24 @@ import {
   createWorkingReceivingDocument,
   resolveInvalidObservationInWorkingReceipt,
   revalidateDraftAgainstLiveDataset,
-  saveSupplierReceivingDraft,
+  saveSupplierReceivingDraft as rawSaveSupplierReceivingDraft,
   setNonRfidLineQuantityInWorkingReceipt,
   unassignAcceptedEpcFromWorkingReceipt,
 } from '../modules/packing-receiving/services/supplierReceivingDraftService';
 import { analyzeLocationObservation } from '../modules/stocktake/services/stocktakeDiscrepancyAnalyzer';
 import {
-  completeStocktakeDocument,
-  confirmStocktakeLocation,
-  createStocktakeDocument,
+  completeStocktakeDocument as rawCompleteStocktakeDocument,
+  confirmStocktakeLocation as rawConfirmStocktakeLocation,
+  createStocktakeDocument as rawCreateStocktakeDocument,
 } from '../modules/stocktake/services/stocktakeWorkflowService';
 import {
   mergeP2ValidatedEpcs,
   validateScannedBatchForReceipt,
 } from '../modules/transfer-in/services/receivingValidation';
-import { completeRfidReceipt } from '../modules/transfer-in/services/transferInboundService';
+import { completeRfidReceipt as rawCompleteRfidReceipt } from '../modules/transfer-in/services/transferInboundService';
 import { ensureP1MasterFixturesSeeded } from '../modules/transfer-out/services/transferFixtureProvider';
 import {
-  completeTransferOutbound,
+  completeTransferOutbound as rawCompleteTransferOutbound,
   createWorkingDraftFromSetup,
 } from '../modules/transfer-out/services/transferOutboundService';
 import { classifyEpcForP1 } from '../modules/transfer-out/services/transferScanValidator';
@@ -152,6 +153,78 @@ import {
   MockDomainRepository,
   StorageAdapter,
 } from '../services/repositories/mockRepository';
+
+// R21-F05: Legacy test harness passes explicit authorized actor
+const startBatchReconciliation: typeof rawStartBatchReconciliation = (
+  repo,
+  params
+) =>
+  rawStartBatchReconciliation(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
+const recordBatchScanSession: typeof rawRecordBatchScanSession = (
+  repo,
+  params
+) => rawRecordBatchScanSession(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
+const completeEpcBatch: typeof rawCompleteEpcBatch = (repo, params) =>
+  rawCompleteEpcBatch(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
+const reopenCompletedEpcBatch: typeof rawReopenCompletedEpcBatch = (
+  repo,
+  params
+) => rawReopenCompletedEpcBatch(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
+const createDisposalDraftFromScan: typeof rawCreateDisposalDraftFromScan = (
+  repo,
+  params
+) =>
+  rawCreateDisposalDraftFromScan(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
+const completeDisposalDocument: typeof rawCompleteDisposalDocument = (
+  repo,
+  params
+) => rawCompleteDisposalDocument(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
+const completeLocationTransfer: typeof rawCompleteLocationTransfer = (
+  repo,
+  params
+) =>
+  rawCompleteLocationTransfer(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
+const saveSupplierReceivingDraft: typeof rawSaveSupplierReceivingDraft = (
+  repo,
+  params
+) =>
+  rawSaveSupplierReceivingDraft(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
+const evaluateReceivingCompletionEligibility: typeof rawEvaluateReceivingCompletionEligibility =
+  (dataset, workingReceipt, activeWarehouseId, actor = DEFAULT_DEMO_ACTOR) =>
+    rawEvaluateReceivingCompletionEligibility(
+      dataset,
+      workingReceipt,
+      activeWarehouseId,
+      actor
+    );
+const completeSupplierReceivingDocument: typeof rawCompleteSupplierReceivingDocument =
+  (repo, params) =>
+    rawCompleteSupplierReceivingDocument(repo, {
+      actor: DEFAULT_DEMO_ACTOR,
+      ...params,
+    });
+const createStocktakeDocument: typeof rawCreateStocktakeDocument = (
+  repo,
+  params
+) => rawCreateStocktakeDocument(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
+const confirmStocktakeLocation: typeof rawConfirmStocktakeLocation = (
+  repo,
+  params
+) =>
+  rawConfirmStocktakeLocation(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
+const completeStocktakeDocument: typeof rawCompleteStocktakeDocument = (
+  repo,
+  params
+) =>
+  rawCompleteStocktakeDocument(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
+const completeRfidReceipt: typeof rawCompleteRfidReceipt = (repo, params) =>
+  rawCompleteRfidReceipt(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
+const completeTransferOutbound: typeof rawCompleteTransferOutbound = (
+  repo,
+  draft,
+  actor = DEFAULT_DEMO_ACTOR,
+  options
+) => rawCompleteTransferOutbound(repo, draft, actor, options);
 
 interface TestRecord {
   id: string;

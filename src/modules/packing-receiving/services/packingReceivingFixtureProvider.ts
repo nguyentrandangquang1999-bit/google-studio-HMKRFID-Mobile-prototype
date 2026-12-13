@@ -34,10 +34,13 @@ import {
 import { ParentProduct } from '../../../domain/models/parentProduct';
 import {
   isTransferDocument,
+  P2EpcValidationOutcome,
   TransferDocument,
   TransferGoodsType,
+  TransferReceivingProgressStatus,
   TransferStatus,
 } from '../../../domain/models/transfer';
+import { ScanValidationOutcome } from '../../../services/scanner/scannerContracts';
 import {
   InventoryRecord,
   SharedDomainDataset,
@@ -168,13 +171,13 @@ export const PHASE07_DEMO_CHILD_AND_STATUS_SKUS: SKU[] = [
 ];
 
 export const PHASE07_KTT_DEMO_INVENTORY: InventoryRecord[] = [
-  // WH-KTT TEMP_CENTRAL pool backing PL-005 RETURN_RETAGGING
+  // WH-KTT TEMP_CENTRAL pool backing PL-005 RETURN_RETAGGING (exact provenance per source transfer)
   {
     warehouseId: 'WH-KTT',
     skuId: 'SKU-RFID-A',
     inventoryType: InventoryType.TEMP_CENTRAL,
     quantity: 4,
-    sourceReferenceId: 'TRF-RET-SEED-KTT-01',
+    sourceReferenceId: 'TRF-RET-SEED-KTT-RFID-01',
   },
   {
     warehouseId: 'WH-KTT',
@@ -188,7 +191,7 @@ export const PHASE07_KTT_DEMO_INVENTORY: InventoryRecord[] = [
     skuId: 'SKU-CHA-A-RFID',
     inventoryType: InventoryType.TEMP_CENTRAL,
     quantity: 3,
-    sourceReferenceId: 'TRF-RET-SEED-KTT-01',
+    sourceReferenceId: 'TRF-RET-SEED-KTT-RFID-01',
   },
   // Active Non-RFID stock for DISCONTINUED SKU in WH-A so P1 operational transfer can be verified
   {
@@ -389,7 +392,8 @@ export function buildInitialP10PackingLists(): PackingListDocument[] {
           returnAllocations: [
             {
               allocationId: 'RET-ALLOC-KTT-01',
-              sourceTransferDocumentId: 'TRF-RET-SEED-KTT-01',
+              sourceTransferDocumentId: 'TRF-RET-SEED-KTT-RFID-01',
+              sourceTransferLineId: 'TRF-RET-SEED-KTT-RFID-01::SKU-RFID-A',
               skuId: 'SKU-RFID-A',
               allocatedQuantity: 2,
             },
@@ -408,6 +412,7 @@ export function buildInitialP10PackingLists(): PackingListDocument[] {
             {
               allocationId: 'RET-ALLOC-KTT-02',
               sourceTransferDocumentId: 'TRF-RET-SEED-KTT-01',
+              sourceTransferLineId: 'TRF-RET-SEED-KTT-01::SKU-001',
               skuId: 'SKU-001',
               allocatedQuantity: 3,
             },
@@ -534,7 +539,7 @@ function buildSeededCentralReturnTransfer(): TransferDocument {
       },
     ],
     totalValue: 5 * 15500000,
-    dispatchReference: 'Chuyển hàng hoàn chi nhánh về Kho Trung Tâm (TEMP_CENTRAL)',
+    dispatchReference: 'Chuyển hàng hoàn Non-RFID chi nhánh về Kho Trung Tâm (TEMP_CENTRAL)',
     handoff: {
       transferId: 'TRF-RET-SEED-KTT-01',
       documentCode: 'PC-RET-0001',
@@ -556,7 +561,133 @@ function buildSeededCentralReturnTransfer(): TransferDocument {
       ],
       pendingReceipt: false,
     },
-    receipt: null,
+    receipt: {
+      receiptId: 'RCP-TRF-RET-SEED-KTT-01',
+      receiptCode: 'PN-RET-0001',
+      transferId: 'TRF-RET-SEED-KTT-01',
+      sourceWarehouseId: 'WH-A',
+      destinationWarehouseId: 'WH-KTT',
+      goodsType: TransferGoodsType.NON_RFID,
+      progressStatus: TransferReceivingProgressStatus.COMPLETED,
+      recordedValidEpcs: [],
+      recordedInvalidEpcs: [],
+      nonRfidActualLines: [
+        {
+          skuId: 'SKU-001',
+          skuCode: 'SKU-001',
+          skuName: 'Laptop Dell Inspiron 15',
+          expectedQuantity: 5,
+          actualQuantity: 5,
+        },
+      ],
+      discrepancies: [],
+      updatedAt: ts,
+      completedAt: ts,
+      receivedById: P10_DEFAULT_ACTOR.id,
+      receivedByName: P10_DEFAULT_ACTOR.name,
+    },
+  };
+}
+
+function buildSeededCentralReturnTransferRfid(): TransferDocument {
+  const ts = '2026-04-29T16:00:00.000Z';
+  const rfidAItems = [1, 2, 3, 4].map((idx) => ({
+    epcId: `EPC-RET-SEED-A-0${idx}`,
+    epcCode: `EPC-RET-SEED-A-0${idx}`,
+    skuId: 'SKU-RFID-A',
+    skuCode: 'SKU-RFID-A',
+    skuName: 'Gọng nhựa ABC',
+  }));
+  const chaARfidItems = [1, 2, 3].map((idx) => ({
+    epcId: `EPC-RET-SEED-CHA-0${idx}`,
+    epcCode: `EPC-RET-SEED-CHA-0${idx}`,
+    skuId: 'SKU-CHA-A-RFID',
+    skuCode: 'SKU-CHA-A-RFID',
+    skuName: 'Gọng Kính HMK Classic Titanium (Bản RFID)',
+  }));
+  const allItems = [...rfidAItems, ...chaARfidItems];
+
+  return {
+    id: 'TRF-RET-SEED-KTT-RFID-01',
+    documentCode: 'PC-RET-0002',
+    documentType: 'TRANSFER',
+    operationId: 'OP-SEED-RET-KTT-RFID-01',
+    transferOrigin: 'RETURN_TRANSFER',
+    returnTransferEpcs: allItems.map((i) => ({
+      epcId: i.epcId,
+      epcCode: i.epcCode,
+      skuId: i.skuId,
+    })),
+    warehouseId: 'WH-A',
+    sourceWarehouseId: 'WH-A',
+    destinationWarehouseId: 'WH-KTT',
+    goodsType: TransferGoodsType.RFID,
+    status: TransferStatus.COMPLETED,
+    createdById: P10_DEFAULT_ACTOR.id,
+    createdByName: P10_DEFAULT_ACTOR.name,
+    createdAt: ts,
+    updatedAt: ts,
+    outboundCompletedAt: ts,
+    receivedById: P10_DEFAULT_ACTOR.id,
+    receivedByName: P10_DEFAULT_ACTOR.name,
+    receivedAt: ts,
+    rfidLines: [],
+    nonRfidLines: [],
+    totalValue: 4 * 850000 + 3 * 1250000,
+    dispatchReference: 'Chuyển hàng hoàn RFID chi nhánh về Kho Trung Tâm (TEMP_CENTRAL)',
+    handoff: {
+      transferId: 'TRF-RET-SEED-KTT-RFID-01',
+      documentCode: 'PC-RET-0002',
+      sourceWarehouseId: 'WH-A',
+      destinationWarehouseId: 'WH-KTT',
+      goodsType: TransferGoodsType.RFID,
+      outboundCompletedAt: ts,
+      status: TransferStatus.COMPLETED,
+      dispatchedEpcs: allItems.map((i) => ({
+        epcId: i.epcId,
+        epcCode: i.epcCode,
+        skuId: i.skuId,
+        skuCode: i.skuCode,
+        skuName: i.skuName,
+        correctionApplied: 'NONE' as TransferDocument['handoff'] extends null
+          ? never
+          : NonNullable<TransferDocument['handoff']>['dispatchedEpcs'][number]['correctionApplied'],
+        originalObservedWarehouseId: 'WH-A',
+      })),
+      dispatchedNonRfidLines: [],
+      pendingReceipt: false,
+    },
+    receipt: {
+      receiptId: 'RCP-TRF-RET-SEED-KTT-RFID-01',
+      receiptCode: 'PN-RET-0002',
+      transferId: 'TRF-RET-SEED-KTT-RFID-01',
+      sourceWarehouseId: 'WH-A',
+      destinationWarehouseId: 'WH-KTT',
+      goodsType: TransferGoodsType.RFID,
+      progressStatus: TransferReceivingProgressStatus.COMPLETED,
+      recordedValidEpcs: allItems.map((i) => ({
+        epcId: i.epcId,
+        epcCode: i.epcCode,
+        skuId: i.skuId,
+        skuCode: i.skuCode,
+        skuName: i.skuName,
+        validationOutcome: P2EpcValidationOutcome.VALID_EXPECTED_EPC,
+        sharedOutcome: ScanValidationOutcome.VALID,
+        validationReason: 'Hàng hoàn RFID đã nhận về Kho Trung Tâm (TEMP_CENTRAL).',
+        observedWarehouseId: 'WH-KTT',
+        observedLifecycle: 'RETURNED',
+        observedActiveTransferId: null,
+        p2Classification: 'EXPECTED_IN_TRANSFER',
+        recordedAt: ts,
+      })),
+      recordedInvalidEpcs: [],
+      nonRfidActualLines: [],
+      discrepancies: [],
+      updatedAt: ts,
+      completedAt: ts,
+      receivedById: P10_DEFAULT_ACTOR.id,
+      receivedByName: P10_DEFAULT_ACTOR.name,
+    },
   };
 }
 
@@ -665,6 +796,7 @@ function buildReadyCompletedBatch(params: {
 type P10SeededDataset = SharedDomainDataset & {
   p10FixturesSeeded?: boolean;
   phase07DemoFixturesSeeded?: boolean;
+  phase07R21ReturnProvenanceAligned?: boolean;
 };
 
 /**
@@ -685,7 +817,11 @@ export function ensureP10FixturesSeeded(
   ensureP8BatchFixturesSeeded(repository);
 
   const current = repository.getSnapshot() as P10SeededDataset;
-  if (current.p10FixturesSeeded && current.phase07DemoFixturesSeeded) {
+  if (
+    current.p10FixturesSeeded &&
+    current.phase07DemoFixturesSeeded &&
+    current.phase07R21ReturnProvenanceAligned
+  ) {
     return false;
   }
 
@@ -717,22 +853,49 @@ export function ensureP10FixturesSeeded(
       const existingInvKeys = new Set(
         typed.inventoryRecords.map(
           (r) =>
-            `${r.warehouseId}::${r.locationId ?? ''}::${r.skuId}::${r.inventoryType ?? ''}`
+            `${r.warehouseId}::${r.locationId ?? ''}::${r.skuId}::${r.inventoryType ?? ''}::${r.sourceReferenceId ?? ''}`
         )
       );
       for (const inv of PHASE07_KTT_DEMO_INVENTORY) {
-        const key = `${inv.warehouseId}::${inv.locationId ?? ''}::${inv.skuId}::${inv.inventoryType ?? ''}`;
-        if (!existingInvKeys.has(key)) {
+        const key = `${inv.warehouseId}::${inv.locationId ?? ''}::${inv.skuId}::${inv.inventoryType ?? ''}::${inv.sourceReferenceId ?? ''}`;
+        // If a v2.0.0 seeded WH-KTT TEMP_CENTRAL bucket for RFID SKU still points to the Non-RFID seed transfer,
+        // update its provenance pointer in place without losing quantity or resetting storage.
+        const legacySeedIdx = typed.inventoryRecords.findIndex(
+          (r) =>
+            r.warehouseId === inv.warehouseId &&
+            r.skuId === inv.skuId &&
+            r.inventoryType === InventoryType.TEMP_CENTRAL &&
+            r.sourceReferenceId === 'TRF-RET-SEED-KTT-01' &&
+            inv.sourceReferenceId === 'TRF-RET-SEED-KTT-RFID-01'
+        );
+        if (legacySeedIdx >= 0) {
+          typed.inventoryRecords[legacySeedIdx] = {
+            ...typed.inventoryRecords[legacySeedIdx],
+            sourceReferenceId: inv.sourceReferenceId,
+          };
+        } else if (!existingInvKeys.has(key)) {
           typed.inventoryRecords.push({ ...inv });
         }
       }
 
       const seedReturnTransfer = buildSeededCentralReturnTransfer();
-      const hasReturnTransfer = typed.transferDocuments.some(
-        (d) => isTransferDocument(d) && d.id === seedReturnTransfer.id
-      );
-      if (!hasReturnTransfer) {
-        typed.transferDocuments.push(seedReturnTransfer);
+      const seedReturnTransferRfid = buildSeededCentralReturnTransferRfid();
+      for (const seedTrf of [seedReturnTransfer, seedReturnTransferRfid]) {
+        const existingIdx = typed.transferDocuments.findIndex(
+          (d) => isTransferDocument(d) && d.id === seedTrf.id
+        );
+        if (existingIdx < 0) {
+          typed.transferDocuments.push(seedTrf);
+        } else {
+          const existingTrf = typed.transferDocuments[existingIdx] as TransferDocument;
+          if (!existingTrf.receipt && seedTrf.receipt) {
+            const updatedTrf: TransferDocument = {
+              ...existingTrf,
+              receipt: seedTrf.receipt,
+            };
+            typed.transferDocuments[existingIdx] = updatedTrf;
+          }
+        }
       }
 
       const existingPlIds = new Set(
@@ -742,6 +905,54 @@ export function ensureP10FixturesSeeded(
         if (!existingPlIds.has(pl.id)) {
           typed.packingLists.push(pl);
         }
+      }
+
+      // Non-destructively reconcile v2.0.0 seeded PL-005 demo line pointers if still pointing to TRF-RET-SEED-KTT-01 for SKU-RFID-A
+      const pl005Idx = typed.packingLists.findIndex(
+        (p) => isPackingListDocument(p) && p.id === 'PL-005'
+      );
+      if (pl005Idx >= 0) {
+        const pl005 = typed.packingLists[pl005Idx] as PackingListDocument;
+        pl005.expectedLines = pl005.expectedLines.map((line) => {
+          if (
+            line.lineId === 'PL005-L1' &&
+            line.skuId === 'SKU-RFID-A' &&
+            line.returnAllocations
+          ) {
+            return {
+              ...line,
+              returnAllocations: line.returnAllocations.map((alloc) =>
+                alloc.allocationId === 'RET-ALLOC-KTT-01' &&
+                alloc.sourceTransferDocumentId === 'TRF-RET-SEED-KTT-01'
+                  ? {
+                      ...alloc,
+                      sourceTransferDocumentId: 'TRF-RET-SEED-KTT-RFID-01',
+                      sourceTransferLineId: 'TRF-RET-SEED-KTT-RFID-01::SKU-RFID-A',
+                    }
+                  : alloc
+              ),
+            };
+          }
+          if (
+            line.lineId === 'PL005-L2' &&
+            line.skuId === 'SKU-001' &&
+            line.returnAllocations
+          ) {
+            return {
+              ...line,
+              returnAllocations: line.returnAllocations.map((alloc) =>
+                alloc.allocationId === 'RET-ALLOC-KTT-02' &&
+                !alloc.sourceTransferLineId
+                  ? {
+                      ...alloc,
+                      sourceTransferLineId: 'TRF-RET-SEED-KTT-01::SKU-001',
+                    }
+                  : alloc
+              ),
+            };
+          }
+          return line;
+        });
       }
 
       if (includeBatches) {
@@ -780,6 +991,7 @@ export function ensureP10FixturesSeeded(
 
       typed.p10FixturesSeeded = true;
       typed.phase07DemoFixturesSeeded = true;
+      typed.phase07R21ReturnProvenanceAligned = true;
       return typed;
     },
     { requireDurablePersistence: true }

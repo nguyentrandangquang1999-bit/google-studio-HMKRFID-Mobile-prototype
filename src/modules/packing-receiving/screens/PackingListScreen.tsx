@@ -21,10 +21,12 @@ import { PackingListStatusBadge } from '../components/PackingReceivingBadges';
 import { PackingListFilterSheet } from '../components/PackingReceivingDialogs';
 import { P10_ROUTE_PATHS } from '../p10Routes';
 import {
+  computeOperationalPackingListCounts,
   computePackingListSummary,
   DEFAULT_PACKING_LIST_FILTERS,
   filterPackingLists,
   formatIsoDateShort,
+  getOperationalPackingListsForWarehouse,
   PackingListFilters,
 } from '../services/packingListReadModel';
 import { usePackingReceiving } from '../state/PackingReceivingContext';
@@ -42,28 +44,25 @@ export const PackingListScreen: React.FC<ModuleRouteRendererProps> = ({
   );
   const [filterOpen, setFilterOpen] = useState(false);
 
-  const warehousePls = useMemo(
-    () => packingLists.filter((pl) => pl.warehouseId === activeWarehouse.id),
+  const operationalWarehousePls = useMemo(
+    () =>
+      getOperationalPackingListsForWarehouse(packingLists, activeWarehouse.id),
     [packingLists, activeWarehouse.id]
   );
 
   const suppliers = useMemo(() => {
     const map = new Map<string, string>();
-    for (const pl of warehousePls) {
+    for (const pl of operationalWarehousePls) {
       map.set(pl.supplierId, pl.supplierName);
     }
     return [...map.entries()].map(([id, name]) => ({ id, name }));
-  }, [warehousePls]);
+  }, [operationalWarehousePls]);
 
-  const counts = useMemo(() => {
-    const waiting = warehousePls.filter(
-      (p) => p.status === PackingListStatus.WAITING_RECEIPT
-    ).length;
-    const receiving = warehousePls.filter(
-      (p) => p.status === PackingListStatus.RECEIVING
-    ).length;
-    return { all: warehousePls.length, waiting, receiving };
-  }, [warehousePls]);
+  const counts = useMemo(
+    () =>
+      computeOperationalPackingListCounts(packingLists, activeWarehouse.id),
+    [packingLists, activeWarehouse.id]
+  );
 
   const visiblePackingLists = useMemo(
     () => filterPackingLists(packingLists, activeWarehouse.id, filters),
@@ -179,13 +178,13 @@ export const PackingListScreen: React.FC<ModuleRouteRendererProps> = ({
                 <PackageOpen size={22} />
               </div>
               <p className="text-[14px] font-semibold text-[#101828]">
-                {warehousePls.length === 0
+                {operationalWarehousePls.length === 0
                   ? 'Chưa có Phiếu đóng gói nào'
                   : 'Không tìm thấy Phiếu đóng gói phù hợp'}
               </p>
               <p className="text-[12px] text-[#6A7282]">
-                {warehousePls.length === 0
-                  ? `Kho ${activeWarehouse.name} hiện chưa có Packing List từ hệ thống Web.`
+                {operationalWarehousePls.length === 0
+                  ? `Kho ${activeWarehouse.name} hiện chưa có Packing List khả dụng (Chờ Nhập / Đang Nhập) từ hệ thống Web.`
                   : 'Thử thay đổi từ khóa tìm kiếm hoặc đặt lại bộ lọc.'}
               </p>
               {(filters.searchQuery ||

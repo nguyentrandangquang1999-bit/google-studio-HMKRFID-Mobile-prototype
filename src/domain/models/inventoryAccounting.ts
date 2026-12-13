@@ -106,6 +106,8 @@ export function getInventoryBucketQuantity(
     inventoryType: InventoryType;
     /** If provided (string or null), filters exact locationId; if undefined, sums across all locations in warehouse */
     locationId?: string | null;
+    /** If provided (string or null), filters exact sourceReferenceId provenance; if undefined, sums across all sources */
+    sourceReferenceId?: string | null;
   },
   skuMap?: ReadonlyMap<string, Pick<SKU, 'trackingMode'>>
 ): number {
@@ -141,6 +143,19 @@ export function getInventoryBucketQuantity(
       const normalizedRecordLoc = r.locationId ?? null;
       const normalizedTargetLoc = params.locationId ?? null;
       if (normalizedRecordLoc !== normalizedTargetLoc) {
+        continue;
+      }
+    }
+    if (params.sourceReferenceId !== undefined) {
+      const normalizedRecordRef =
+        r.sourceReferenceId && r.sourceReferenceId.trim().length > 0
+          ? r.sourceReferenceId.trim()
+          : null;
+      const normalizedTargetRef =
+        params.sourceReferenceId && params.sourceReferenceId.trim().length > 0
+          ? params.sourceReferenceId.trim()
+          : null;
+      if (normalizedRecordRef !== normalizedTargetRef) {
         continue;
       }
     }
@@ -222,17 +237,34 @@ export function creditInventoryBucketStrict(
     params.locationId && params.locationId.trim().length > 0
       ? params.locationId
       : undefined;
+  const normalizedTargetRef =
+    params.sourceReferenceId && params.sourceReferenceId.trim().length > 0
+      ? params.sourceReferenceId.trim()
+      : null;
+  const isProvenancePartitionedBucket =
+    params.inventoryType === InventoryType.TEMP_CENTRAL ||
+    params.inventoryType === InventoryType.TEMP_BRANCH;
 
   const next = records.map((r) => ({ ...r }));
   const matchIdx = next.findIndex((r) => {
     const recordLoc =
       r.locationId && r.locationId.trim().length > 0 ? r.locationId : undefined;
-    return (
-      r.warehouseId === params.warehouseId &&
-      r.skuId === params.skuId &&
-      recordLoc === normalizedTargetLoc &&
-      resolveEffectiveInventoryType(r, skuMap) === params.inventoryType
-    );
+    if (
+      r.warehouseId !== params.warehouseId ||
+      r.skuId !== params.skuId ||
+      recordLoc !== normalizedTargetLoc ||
+      resolveEffectiveInventoryType(r, skuMap) !== params.inventoryType
+    ) {
+      return false;
+    }
+    if (isProvenancePartitionedBucket) {
+      const recordRef =
+        r.sourceReferenceId && r.sourceReferenceId.trim().length > 0
+          ? r.sourceReferenceId.trim()
+          : null;
+      return recordRef === normalizedTargetRef;
+    }
+    return true;
   });
 
   if (matchIdx >= 0) {
@@ -240,9 +272,13 @@ export function creditInventoryBucketStrict(
       ...next[matchIdx],
       inventoryType: params.inventoryType,
       quantity: next[matchIdx].quantity + params.delta,
-      ...(params.sourceReferenceId !== undefined
-        ? { sourceReferenceId: params.sourceReferenceId }
-        : {}),
+      ...(isProvenancePartitionedBucket
+        ? normalizedTargetRef
+          ? { sourceReferenceId: normalizedTargetRef }
+          : {}
+        : params.sourceReferenceId !== undefined
+          ? { sourceReferenceId: params.sourceReferenceId }
+          : {}),
     };
   } else {
     const created: InventoryRecord = {
@@ -251,8 +287,8 @@ export function creditInventoryBucketStrict(
       skuId: params.skuId,
       quantity: params.delta,
       inventoryType: params.inventoryType,
-      ...(params.sourceReferenceId
-        ? { sourceReferenceId: params.sourceReferenceId }
+      ...(normalizedTargetRef
+        ? { sourceReferenceId: normalizedTargetRef }
         : {}),
     };
     next.push(created);
@@ -287,6 +323,11 @@ export function deductInventoryBucketStrict(
     delta: number;
     locationId?: string | null;
     /**
+     * When provided, strictly restricts deduction to buckets matching this exact
+     * sourceReferenceId provenance (never falling back to unrelated sources).
+     */
+    sourceReferenceId?: string | null;
+    /**
      * When true, if an exact located bucket is unavailable, allows deducting from
      * an unlocated warehouse-level bucket of the SAME inventoryType (or split across
      * same-type warehouse buckets when locationId is omitted).
@@ -316,8 +357,22 @@ export function deductInventoryBucketStrict(
     params.locationId && params.locationId.trim().length > 0
       ? params.locationId
       : undefined;
+  const filterBySourceRef = params.sourceReferenceId !== undefined;
+  const normalizedTargetRef =
+    params.sourceReferenceId && params.sourceReferenceId.trim().length > 0
+      ? params.sourceReferenceId.trim()
+      : null;
 
-  // 1. Exact (warehouseId, skuId, locationId, inventoryType) bucket
+  const matchesSourceRef = (r: InventoryRecord): boolean => {
+    if (!filterBySourceRef) return true;
+    const recordRef =
+      r.sourceReferenceId && r.sourceReferenceId.trim().length > 0
+        ? r.sourceReferenceId.trim()
+        : null;
+    return recordRef === normalizedTargetRef;
+  };
+
+  // 1. Exact (warehouseId, skuId, locationId, inventoryType[, sourceReferenceId]) bucket
   const exactIdx = next.findIndex((r) => {
     const recordLoc =
       r.locationId && r.locationId.trim().length > 0 ? r.locationId : undefined;
@@ -326,6 +381,7 @@ export function deductInventoryBucketStrict(
       r.skuId === params.skuId &&
       recordLoc === normalizedTargetLoc &&
       resolveEffectiveInventoryType(r, skuMap) === params.inventoryType &&
+      matchesSourceRef(r) &&
       r.quantity >= params.delta
     );
   });
@@ -343,7 +399,7 @@ export function deductInventoryBucketStrict(
     };
   }
 
-  // 2. Fallback within the SAME warehouse & SAME inventoryType when allowed
+  // 2. Fallback within the SAME warehouse & SAME inventoryType (and SAME sourceReferenceId if constrained)
   if (params.allowWarehouseLevelFallback) {
     // Prefer unlocated bucket first
     const unlocatedIdx = next.findIndex((r) => {
@@ -354,6 +410,7 @@ export function deductInventoryBucketStrict(
         r.skuId === params.skuId &&
         recordLoc === undefined &&
         resolveEffectiveInventoryType(r, skuMap) === params.inventoryType &&
+        matchesSourceRef(r) &&
         r.quantity >= params.delta
       );
     });
@@ -371,7 +428,7 @@ export function deductInventoryBucketStrict(
       };
     }
 
-    // Otherwise check total available across same-warehouse buckets of the SAME inventoryType
+    // Otherwise check total available across same-warehouse buckets of the SAME inventoryType (+ sourceReferenceId)
     let totalSameType = 0;
     const candidateIndices: number[] = [];
     next.forEach((r, idx) => {
@@ -379,6 +436,7 @@ export function deductInventoryBucketStrict(
         r.warehouseId === params.warehouseId &&
         r.skuId === params.skuId &&
         resolveEffectiveInventoryType(r, skuMap) === params.inventoryType &&
+        matchesSourceRef(r) &&
         r.quantity > 0
       ) {
         totalSameType += r.quantity;
@@ -409,10 +467,13 @@ export function deductInventoryBucketStrict(
       };
     }
 
+    const refHint = filterBySourceRef
+      ? ` (nguồn "${normalizedTargetRef ?? 'NONE'}")`
+      : '';
     return {
       ok: false,
       errorCode: 'INSUFFICIENT_INVENTORY_BUCKET',
-      message: `Tồn kho ${getInventoryTypeLabel(params.inventoryType)} của SKU "${params.skuId}" tại kho "${params.warehouseId}" không đủ (cần ${params.delta}, hiện có ${totalSameType}).`,
+      message: `Tồn kho ${getInventoryTypeLabel(params.inventoryType)}${refHint} của SKU "${params.skuId}" tại kho "${params.warehouseId}" không đủ (cần ${params.delta}, hiện có ${totalSameType}).`,
       available: totalSameType,
     };
   }
@@ -424,14 +485,18 @@ export function deductInventoryBucketStrict(
       skuId: params.skuId,
       inventoryType: params.inventoryType,
       locationId: normalizedTargetLoc ?? null,
+      ...(filterBySourceRef ? { sourceReferenceId: normalizedTargetRef } : {}),
     },
     skuMap
   );
 
+  const refHint = filterBySourceRef
+    ? ` (nguồn "${normalizedTargetRef ?? 'NONE'}")`
+    : '';
   return {
     ok: false,
     errorCode: 'INSUFFICIENT_INVENTORY_BUCKET',
-    message: `Tồn kho ${getInventoryTypeLabel(params.inventoryType)} tại vị trí "${normalizedTargetLoc ?? 'UNLOCATED'}" của SKU "${params.skuId}" không đủ (cần ${params.delta}, hiện có ${exactAvailable}).`,
+    message: `Tồn kho ${getInventoryTypeLabel(params.inventoryType)}${refHint} tại vị trí "${normalizedTargetLoc ?? 'UNLOCATED'}" của SKU "${params.skuId}" không đủ (cần ${params.delta}, hiện có ${exactAvailable}).`,
     available: exactAvailable,
   };
 }

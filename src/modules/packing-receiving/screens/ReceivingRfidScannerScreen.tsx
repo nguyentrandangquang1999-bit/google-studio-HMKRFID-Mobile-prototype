@@ -39,6 +39,8 @@ export const ReceivingRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
     activeReceiptLineId,
     commitScanToActiveLine,
     setHasPendingScanAttempt,
+    setEpcDetailUiState,
+    showToast,
   } = usePackingReceiving();
 
   const targetLine = useMemo(
@@ -253,7 +255,11 @@ export const ReceivingRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
 
   const handleRecordCapture = () => {
     setRecordError(null);
-    if (rawCaptured.length === 0) return;
+    if (rawCaptured.length === 0) {
+      setHasPendingScanAttempt(false);
+      onNavigate(P10_ROUTE_PATHS.RECEIPT_DETAIL);
+      return;
+    }
 
     const sid = sessionIdRef.current ?? `P10-SES-${Date.now().toString(36)}`;
     const evaluation = evaluateReceivingScanCapture({
@@ -278,6 +284,7 @@ export const ReceivingRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
       evaluation,
       sessionId: sid,
       rawCount: rawCaptured.length,
+      rawValues: uniqueCapturedList,
     });
 
     if (!commitRes.success) {
@@ -296,6 +303,35 @@ export const ReceivingRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
       ) {
         scanSimulationService.stop(sessionIdRef.current);
       }
+    }
+
+    if (commitRes.emptySession) {
+      onNavigate(P10_ROUTE_PATHS.RECEIPT_DETAIL);
+      return;
+    }
+
+    if (commitRes.newlyInvalidCount > 0) {
+      const parts: string[] = [];
+      if (commitRes.acceptedCount > 0) {
+        parts.push(`Đã ghi nhận ${commitRes.acceptedCount} EPC hợp lệ`);
+      }
+      if (commitRes.autoFixedCount > 0) {
+        parts.push(`tự động xử lý ${commitRes.autoFixedCount} EPC mất`);
+      }
+      parts.push(
+        `${commitRes.newlyInvalidCount} EPC phát sinh không hợp lệ tại thời điểm Ghi nhận`
+      );
+      showToast(`${parts.join('; ')}.`, 'info');
+      setEpcDetailUiState((prev) => ({
+        ...prev,
+        lineId: targetLine.packingListLineId,
+        activeTab: commitRes.acceptedCount === 0 ? 'INVALID' : 'VALID',
+      }));
+    } else if (commitRes.autoFixedCount > 0) {
+      showToast(
+        `Đã tự động xử lý ${commitRes.autoFixedCount} EPC Mất và ghi nhận ${commitRes.acceptedCount} EPC hợp lệ.`,
+        'info'
+      );
     }
 
     onNavigate(P10_ROUTE_PATHS.EPC_DETAIL);

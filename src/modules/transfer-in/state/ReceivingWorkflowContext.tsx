@@ -122,7 +122,10 @@ export interface ReceivingWorkflowContextValue {
   closeEpcDetail: () => void;
 
   saveProgress: () => ReceivingMutationResult;
-  completeRfid: (options?: { shortageConfirmed?: boolean }) => ReceivingMutationResult;
+  completeRfid: (options?: {
+    shortageConfirmed?: boolean;
+    reviewedShortageSignature?: string;
+  }) => ReceivingMutationResult;
   completeNonRfid: () => ReceivingMutationResult;
 }
 
@@ -594,7 +597,10 @@ export const ReceivingWorkflowProvider: React.FC<{
   }, [workingReceipt, activeWarehouseId, isMutating, activeActor]);
 
   const completeRfid = useCallback(
-    (options?: { shortageConfirmed?: boolean }): ReceivingMutationResult => {
+    (options?: {
+      shortageConfirmed?: boolean;
+      reviewedShortageSignature?: string;
+    }): ReceivingMutationResult => {
       if (!workingReceipt || !activeWarehouseId) {
         return {
           success: false,
@@ -630,6 +636,7 @@ export const ReceivingWorkflowProvider: React.FC<{
           recordedInvalidEpcs: workingReceipt.recordedInvalidEpcs,
           hasPendingScanAttempt: hasPendingScanAttemptRef.current,
           shortageConfirmed: options?.shortageConfirmed,
+          reviewedShortageSignature: options?.reviewedShortageSignature,
           operationId: workingReceipt.operationId,
           actor: activeActor,
           injectControlledFailure: controlledFailure,

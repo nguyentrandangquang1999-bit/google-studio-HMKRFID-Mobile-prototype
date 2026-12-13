@@ -11,7 +11,6 @@ import {
 } from '../../../domain/models/inventoryAccounting';
 import {
   AppCapability,
-  DEFAULT_DEMO_ACTOR,
   DemoActorProfile,
   ensureActorHasCapability,
 } from '../../../domain/models/permissions';
@@ -53,28 +52,19 @@ export type StocktakeActorInput =
   | (Partial<Pick<DemoActorProfile, 'id' | 'displayName' | 'actorId' | 'actorName' | 'role' | 'allowedWarehouseIds'>>)
   | null;
 
-function resolveStocktakeActor(
-  actor?: StocktakeActorInput
-): {
+function buildVerifiedStocktakeActor(perm: {
+  resolvedActorId: string;
+  resolvedActorName: string;
+  resolvedRole: DemoActorProfile['role'];
+}): {
   id: string;
   displayName: string;
-  role?: DemoActorProfile['role'];
-  allowedWarehouseIds?: readonly string[];
+  role: DemoActorProfile['role'];
 } {
-  const fallback = DEFAULT_DEMO_ACTOR;
-  if (!actor) {
-    return {
-      id: fallback.actorId,
-      displayName: fallback.actorName,
-      role: fallback.role,
-      allowedWarehouseIds: fallback.allowedWarehouseIds,
-    };
-  }
   return {
-    id: actor.actorId ?? actor.id ?? fallback.actorId,
-    displayName: actor.actorName ?? actor.displayName ?? fallback.actorName,
-    role: actor.role,
-    allowedWarehouseIds: actor.allowedWarehouseIds,
+    id: perm.resolvedActorId,
+    displayName: perm.resolvedActorName,
+    role: perm.resolvedRole,
   };
 }
 
@@ -124,9 +114,8 @@ export function createStocktakeDocument(
     actor?: StocktakeActorInput;
   }
 ): StocktakeMutationResult {
-  const actor = resolveStocktakeActor(params.actor);
   const perm = ensureActorHasCapability(
-    actor,
+    params.actor,
     AppCapability.STOCKTAKE,
     params.warehouseId
   );
@@ -137,6 +126,7 @@ export function createStocktakeDocument(
       errorMessage: perm.message,
     };
   }
+  const actor = buildVerifiedStocktakeActor(perm);
 
   const preSnapshot = repository.getSnapshot();
 
@@ -283,9 +273,8 @@ export function recordAndAnalyzeStocktakeLocation(
     actor?: StocktakeActorInput;
   }
 ): RecordStocktakeLocationResult {
-  const actor = resolveStocktakeActor(params.actor);
   const perm = ensureActorHasCapability(
-    actor,
+    params.actor,
     AppCapability.STOCKTAKE,
     params.warehouseId
   );
@@ -296,6 +285,7 @@ export function recordAndAnalyzeStocktakeLocation(
       errorMessage: perm.message,
     };
   }
+  const actor = buildVerifiedStocktakeActor(perm);
 
   if (params.injectFailureReason) {
     return {
@@ -604,9 +594,8 @@ export function confirmStocktakeLocation(
     actor?: StocktakeActorInput;
   }
 ): StocktakeMutationResult {
-  const actor = resolveStocktakeActor(params.actor);
   const perm = ensureActorHasCapability(
-    actor,
+    params.actor,
     AppCapability.STOCKTAKE,
     params.warehouseId
   );
@@ -617,6 +606,7 @@ export function confirmStocktakeLocation(
       errorMessage: perm.message,
     };
   }
+  const actor = buildVerifiedStocktakeActor(perm);
 
   if (params.injectFailureReason) {
     return {
@@ -780,9 +770,8 @@ export function completeStocktakeDocument(
     actor?: StocktakeActorInput;
   }
 ): StocktakeMutationResult {
-  const actor = resolveStocktakeActor(params.actor);
   const perm = ensureActorHasCapability(
-    actor,
+    params.actor,
     AppCapability.STOCKTAKE,
     params.warehouseId
   );
@@ -793,6 +782,7 @@ export function completeStocktakeDocument(
       errorMessage: perm.message,
     };
   }
+  const actor = buildVerifiedStocktakeActor(perm);
 
   if (params.injectFailureReason) {
     return {

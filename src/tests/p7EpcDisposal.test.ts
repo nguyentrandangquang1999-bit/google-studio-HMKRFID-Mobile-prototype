@@ -59,14 +59,15 @@ import {
   P7_ROUTE_PATHS,
   registerP7Routes,
 } from '../modules/epc-disposal/p7Routes';
+import { DEFAULT_DEMO_ACTOR } from '../domain/models/permissions';
 import {
-  completeDisposalDocument,
+  completeDisposalDocument as rawCompleteDisposalDocument,
   evaluateDisposalCompletionEligibility,
 } from '../modules/epc-disposal/services/disposalCompletionService';
 import {
-  createDisposalDraftFromScan,
-  removeEpcFromDisposalDraft,
-  updateDisposalDraftReason,
+  createDisposalDraftFromScan as rawCreateDisposalDraftFromScan,
+  removeEpcFromDisposalDraft as rawRemoveEpcFromDisposalDraft,
+  updateDisposalDraftReason as rawUpdateDisposalDraftReason,
 } from '../modules/epc-disposal/services/disposalDraftService';
 import {
   revalidateDraftDisposalDocument,
@@ -86,16 +87,16 @@ import {
 import { evaluateRadarEligibility } from '../modules/epc-radar/services/radarEligibilityPolicy';
 import { DISCREPANCY_SUBMENU_ITEMS } from '../modules/foundation/menuRegistry';
 import { ensureP3FixturesSeeded } from '../modules/location-transfer/services/locationFixtureProvider';
-import { completeLocationTransfer } from '../modules/location-transfer/services/locationTransferService';
+import { completeLocationTransfer as rawCompleteLocationTransfer } from '../modules/location-transfer/services/locationTransferService';
 import { validateScannedBatchForLocationTransfer } from '../modules/location-transfer/services/locationTransferValidation';
 import {
   analyzeLocationObservation,
   revalidateLocationAnalysisAgainstCurrentDomain,
 } from '../modules/stocktake/services/stocktakeDiscrepancyAnalyzer';
 import {
-  completeStocktakeDocument,
-  confirmStocktakeLocation,
-  createStocktakeDocument,
+  completeStocktakeDocument as rawCompleteStocktakeDocument,
+  confirmStocktakeLocation as rawConfirmStocktakeLocation,
+  createStocktakeDocument as rawCreateStocktakeDocument,
 } from '../modules/stocktake/services/stocktakeWorkflowService';
 import { validateScannedEpcForReceipt } from '../modules/transfer-in/services/receivingValidation';
 import { ensureP1MasterFixturesSeeded } from '../modules/transfer-out/services/transferFixtureProvider';
@@ -104,6 +105,46 @@ import {
   MockDomainRepository,
   StorageAdapter,
 } from '../services/repositories/mockRepository';
+
+// R21-F05: Legacy test harness passes explicit authorized actor
+const completeDisposalDocument: typeof rawCompleteDisposalDocument = (
+  repo,
+  params
+) => rawCompleteDisposalDocument(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
+const createDisposalDraftFromScan: typeof rawCreateDisposalDraftFromScan = (
+  repo,
+  params
+) =>
+  rawCreateDisposalDraftFromScan(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
+const removeEpcFromDisposalDraft: typeof rawRemoveEpcFromDisposalDraft = (
+  repo,
+  params
+) =>
+  rawRemoveEpcFromDisposalDraft(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
+const updateDisposalDraftReason: typeof rawUpdateDisposalDraftReason = (
+  repo,
+  params
+) =>
+  rawUpdateDisposalDraftReason(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
+const completeLocationTransfer: typeof rawCompleteLocationTransfer = (
+  repo,
+  params
+) =>
+  rawCompleteLocationTransfer(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
+const createStocktakeDocument: typeof rawCreateStocktakeDocument = (
+  repo,
+  params
+) => rawCreateStocktakeDocument(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
+const confirmStocktakeLocation: typeof rawConfirmStocktakeLocation = (
+  repo,
+  params
+) =>
+  rawConfirmStocktakeLocation(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
+const completeStocktakeDocument: typeof rawCompleteStocktakeDocument = (
+  repo,
+  params
+) =>
+  rawCompleteStocktakeDocument(repo, { actor: DEFAULT_DEMO_ACTOR, ...params });
 
 interface TestRecord {
   id: string;

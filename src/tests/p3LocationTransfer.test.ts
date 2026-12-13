@@ -44,8 +44,9 @@ import {
   validateQrCodeForDestination,
 } from '../modules/location-transfer/services/locationHierarchyService';
 import { evaluateLocationNavigationGuard } from '../modules/location-transfer/services/locationNavigationGuard';
+import { DEFAULT_DEMO_ACTOR } from '../domain/models/permissions';
 import {
-  completeLocationTransfer,
+  completeLocationTransfer as rawCompleteLocationTransfer,
   evaluateLocationTransferEligibilityAgainstDataset,
 } from '../modules/location-transfer/services/locationTransferService';
 import {
@@ -59,14 +60,35 @@ import {
   mergeP2ValidatedEpcs,
   validateScannedBatchForReceipt,
 } from '../modules/transfer-in/services/receivingValidation';
-import { completeRfidReceipt } from '../modules/transfer-in/services/transferInboundService';
+import { completeRfidReceipt as rawCompleteRfidReceipt } from '../modules/transfer-in/services/transferInboundService';
 import { ensureP1MasterFixturesSeeded } from '../modules/transfer-out/services/transferFixtureProvider';
 import {
-  completeTransferOutbound,
+  completeTransferOutbound as rawCompleteTransferOutbound,
   createWorkingDraftFromSetup,
 } from '../modules/transfer-out/services/transferOutboundService';
 import { classifyEpcForP1 } from '../modules/transfer-out/services/transferScanValidator';
 import { MockDomainRepository } from '../services/repositories/mockRepository';
+
+// R21-F05: Legacy test harness passes explicit authorized actor
+const completeLocationTransfer: typeof rawCompleteLocationTransfer = (
+  repo,
+  params
+) =>
+  rawCompleteLocationTransfer(repo, {
+    actor: DEFAULT_DEMO_ACTOR,
+    ...params,
+  });
+const completeRfidReceipt: typeof rawCompleteRfidReceipt = (repo, params) =>
+  rawCompleteRfidReceipt(repo, {
+    actor: DEFAULT_DEMO_ACTOR,
+    ...params,
+  });
+const completeTransferOutbound: typeof rawCompleteTransferOutbound = (
+  repo,
+  draft,
+  actor = DEFAULT_DEMO_ACTOR,
+  options
+) => rawCompleteTransferOutbound(repo, draft, actor, options);
 
 interface TestRecord {
   id: string;
