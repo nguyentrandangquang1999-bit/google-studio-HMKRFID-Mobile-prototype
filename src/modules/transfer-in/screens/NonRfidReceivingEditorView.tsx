@@ -1,8 +1,42 @@
-import { AlertCircle, AlertTriangle, Info } from 'lucide-react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  CheckCircle2,
+  Info,
+  Save,
+  XCircle,
+} from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import {
+  CompactSaveIndicator,
+  DraftRecoveryDialog,
+} from '../../../components/shared/DraftRecoveryControls';
+import {
+  DraftCancellationConfirmationDialog,
+  EpcSearchEmptyState,
+} from '../../../components/shared/EpcListStandardControls';
+import {
+  SkuListSearchFilterBar,
+  SkuSortFilterSheet,
+  useScopedSkuPresentation,
+} from '../../../components/shared/EpcSortFilterControls';
+import {
+  GlobalFloatingActionItem,
+  GlobalFloatingActionMenu,
+} from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
-import { TransferDocument } from '../../../domain/models/transfer';
+import {
+  TransferDocument,
+  TransferReceivingProgressStatus,
+} from '../../../domain/models/transfer';
+import {
+  buildPresentationScopeKey,
+  processSkuListPresentation,
+  SKU_SORT_LABELS,
+  SkuFilterTag,
+  SkuSortKey,
+} from '../../../services/utils/epcSortFilterUtils';
 import { formatCountTwoDigits } from '../../transfer-out/services/transferSelectors';
 import { ReceivingDetailMetadata } from '../components/ReceivingDetailMetadata';
 import {
@@ -10,8 +44,12 @@ import {
   ReceivingFailureDialog,
   ReceivingLoadingDialog,
 } from '../components/ReceivingDialogs';
-import { computeNonRfidComparisons } from '../services/receivingSelectors';
+import {
+  computeNonRfidComparisons,
+  getReceiptCodeForTransfer,
+} from '../services/receivingSelectors';
 import { validateNonRfidActualQuantityInput } from '../services/receivingValidation';
+import { buildP2CancellationReviewSignature } from '../services/transferInboundService';
 import { useReceivingWorkflow } from '../state/ReceivingWorkflowContext';
 
 export interface NonRfidReceivingEditorViewProps {
@@ -20,11 +58,11 @@ export interface NonRfidReceivingEditorViewProps {
 }
 
 /**
- * P2 Non-RFID Receiving Editor (Sections XXVII–XXX — Nodes 2458:1051, 2458:1134, 2458:1224).
+ * P2 Non-RFID Receiving Editor (Nodes 2458:1051, 2458:1134, 2458:1224 + Phase 07 R2.6 R26-F04).
  * - Expected quantity is strictly read-only.
- * - Actual quantity allows match, shortage (no inline warning), and excess (amber non-blocking warning).
- * - Invalid quantities (non-numeric, <= 0, decimal, empty) display inline red error and block completion.
- * - Single full-width blue "Hoàn thành Nhận" footer button (no Lưu tạm button).
+ * - Actual quantity supports match, explicit 0 / shortage, excess (amber non-blocking warning),
+ *   and unset empty '' during Lưu tạm (blocks Hoàn thành Nhận until entered).
+ * - GlobalFloatingActionMenu includes: Hoàn thành Nhận, Lưu tạm, and Hủy phiếu (persisted draft only).
  */
 export const NonRfidReceivingEditorView: React.FC<
   NonRfidReceivingEditorViewProps
@@ -38,11 +76,22 @@ export const NonRfidReceivingEditorView: React.FC<
     setInjectNextCompletionFailure,
     controlledFailureReason,
     setControlledFailureReason,
+    saveNonRfidProgress,
+    cancelReceivingDraft,
     completeNonRfid,
+    showToast,
     toastMessage,
+    saveIndicatorState,
+    pendingRecovery,
+    restorePendingRecovery,
+    discardPendingRecovery,
+    dismissRecoveryDialog,
+    retrySaveRecovery,
   } = useReceivingWorkflow();
 
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [cancelDraftOpen, setCancelDraftOpen] = useState(false);
+  const [cancelReviewSignature, setCancelReviewSignature] = useState<string | null>(null);
   const [completingLoading, setCompletingLoading] = useState(false);
   const [failureReason, setFailureReason] = useState<string | null>(null);
   const completingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -65,12 +114,21 @@ export const NonRfidReceivingEditorView: React.FC<
   const dispatchedLines = transfer.handoff?.dispatchedNonRfidLines ?? [];
   const rawInputs = workingReceipt?.nonRfidQuantityInputs ?? {};
 
+  const hasPersistedReceivingDraft = Boolean(
+    transfer.receipt &&
+      (transfer.receipt.progressStatus ===
+        TransferReceivingProgressStatus.SAVED ||
+        transfer.receipt.progressStatus ===
+          TransferReceivingProgressStatus.IN_PROGRESS)
+  );
+
   const lineStates = useMemo(() => {
     return dispatchedLines.map((line) => {
       const rawValue =
         line.skuId in rawInputs
           ? rawInputs[line.skuId]
           : String(line.dispatchedQuantity);
+      const isEmptyUnset = rawValue.trim() === '';
       const validation = validateNonRfidActualQuantityInput(rawValue);
       const excessCount =
         validation.valid &&
@@ -78,20 +136,89 @@ export const NonRfidReceivingEditorView: React.FC<
         validation.parsedValue > line.dispatchedQuantity
           ? validation.parsedValue - line.dispatchedQuantity
           : 0;
+      const shortageCount =
+        validation.valid &&
+        validation.parsedValue !== null &&
+        validation.parsedValue < line.dispatchedQuantity
+          ? line.dispatchedQuantity - validation.parsedValue
+          : 0;
 
       return {
         line,
         rawValue,
+        isEmptyUnset,
         validation,
         excessCount,
+        shortageCount,
       };
     });
   }, [dispatchedLines, rawInputs]);
 
-  const hasInvalidQuantity = lineStates.some((s) => !s.validation.valid);
+  const skuScopeKey = buildPresentationScopeKey({
+    moduleId: 'P2_NON_RFID_EDITOR_SKU',
+    warehouseId: transfer.destinationWarehouseId,
+    documentId: transfer.id,
+    tabId: 'ALL_LINES',
+  });
+  const skuPresentation = useScopedSkuPresentation(skuScopeKey);
+  const [skuFilterSheetOpen, setSkuFilterSheetOpen] = useState(false);
+
+  const presentedLineStates = useMemo(
+    () =>
+      processSkuListPresentation({
+        items: lineStates,
+        descriptor: {
+          getId: (s) => s.line.skuId,
+          getSkuCode: (s) => s.line.skuCode,
+          getProductName: (s) => s.line.skuName,
+          getExpectedCount: (s) => s.line.dispatchedQuantity,
+          getActualCount: (s) => s.validation.parsedValue ?? 0,
+          getExcessCount: (s) => s.excessCount,
+          getMissingCount: (s) => s.shortageCount,
+          getUnscannedCount: (s) => (s.isEmptyUnset ? 1 : 0),
+          getInvalidCount: (s) => (!s.validation.valid ? 1 : 0),
+        },
+        searchQuery: skuPresentation.searchQuery,
+        sortKey: skuPresentation.sortKey,
+        filters: skuPresentation.filters,
+      }),
+    [
+      lineStates,
+      skuPresentation.searchQuery,
+      skuPresentation.sortKey,
+      skuPresentation.filters,
+    ]
+  );
+
+  const skuSortOptions: Array<{ key: SkuSortKey; label: string }> = [
+    { key: 'DEFAULT', label: SKU_SORT_LABELS.DEFAULT },
+    { key: 'SKU_ASC', label: SKU_SORT_LABELS.SKU_ASC },
+    { key: 'SKU_DESC', label: SKU_SORT_LABELS.SKU_DESC },
+    { key: 'NAME_ASC', label: SKU_SORT_LABELS.NAME_ASC },
+    { key: 'EXPECTED_DESC', label: SKU_SORT_LABELS.EXPECTED_DESC },
+    { key: 'ACTUAL_DESC', label: SKU_SORT_LABELS.ACTUAL_DESC },
+    { key: 'DISCREPANCY_DESC', label: SKU_SORT_LABELS.DISCREPANCY_DESC },
+  ];
+  const skuFilterTags: SkuFilterTag[] = [
+    'HAS_UNSCANNED',
+    'SHORTAGE',
+    'EXCESS',
+    'MATCHED',
+  ];
+
+  const hasMalformedNonEmptyQuantity = lineStates.some(
+    (s) => !s.isEmptyUnset && !s.validation.valid
+  );
+  const hasInvalidQuantityForCompletion = lineStates.some(
+    (s) => !s.validation.valid
+  );
   const hasExcessWarning = lineStates.some((s) => s.excessCount > 0);
   const canComplete =
-    dispatchedLines.length > 0 && !hasInvalidQuantity && !isMutating;
+    dispatchedLines.length > 0 &&
+    !hasInvalidQuantityForCompletion &&
+    !isMutating;
+  const canSaveDraft =
+    dispatchedLines.length > 0 && !hasMalformedNonEmptyQuantity && !isMutating;
 
   const parsedMap = useMemo(() => {
     const map: Record<string, number> = {};
@@ -107,11 +234,67 @@ export const NonRfidReceivingEditorView: React.FC<
     [dispatchedLines, parsedMap]
   );
 
-  const sourceNodeId = hasInvalidQuantity
+  const sourceNodeId = hasInvalidQuantityForCompletion
     ? '2458:1224'
     : hasExcessWarning
       ? '2458:1134'
       : '2458:1051';
+
+  const handleSaveDraft = () => {
+    if (!canSaveDraft || completingLoading || isMutating) return;
+    const result = saveNonRfidProgress();
+    if (!result.success) {
+      setFailureReason(
+        result.errorMessage ?? 'Không thể lưu tạm phiếu nhận Không-RFID.'
+      );
+      return;
+    }
+    showToast(`Đã lưu tạm phiếu nhận ${getReceiptCodeForTransfer(transfer)}.`);
+  };
+
+  const handleOpenCancelDraft = () => {
+    if (!workingReceipt) return;
+    const nonRfidActualLines = dispatchedLines.map((line) => {
+      const raw = (workingReceipt.nonRfidQuantityInputs[line.skuId] ?? '').trim();
+      const parsed = raw === '' ? null : Number.parseInt(raw, 10);
+      const isValidNum = parsed !== null && Number.isFinite(parsed) && parsed >= 0;
+      return {
+        skuId: line.skuId,
+        skuCode: line.skuCode,
+        skuName: line.skuName,
+        expectedQuantity: line.dispatchedQuantity,
+        actualQuantity: isValidNum ? parsed : 0,
+        explicitlyEntered: isValidNum,
+        actualQuantityValue: isValidNum ? parsed : null,
+      };
+    });
+    const sig = buildP2CancellationReviewSignature({
+      transferId: transfer.id,
+      receiptId: transfer.receipt?.receiptId,
+      baseUpdatedAt: workingReceipt.baseUpdatedAt,
+      recordedValidEpcs: [],
+      recordedUnexpectedEligibleEpcs: [],
+      recordedInvalidEpcs: [],
+      nonRfidActualLines,
+    });
+    setCancelReviewSignature(sig);
+    setCancelDraftOpen(true);
+  };
+
+  const handleConfirmCancelDraft = () => {
+    setCancelDraftOpen(false);
+    const result = cancelReceivingDraft({
+      reviewedPayloadSignature: cancelReviewSignature ?? undefined,
+      expectedBaseUpdatedAt: workingReceipt?.baseUpdatedAt,
+    });
+    if (!result.success) {
+      setFailureReason(
+        result.message ?? 'Không thể hủy phiếu nhận tạm Không-RFID.'
+      );
+      return;
+    }
+    showToast(`Đã hủy phiếu nhận tạm ${getReceiptCodeForTransfer(transfer)}.`);
+  };
 
   const handleConfirmComplete = () => {
     if (!canComplete || completingLoading || isMutating) return;
@@ -128,6 +311,43 @@ export const NonRfidReceivingEditorView: React.FC<
       }
     }, 350);
   };
+
+  const fabActions: GlobalFloatingActionItem[] = [
+    {
+      id: 'p2-nonrfid-complete',
+      label: 'Hoàn thành Nhận',
+      icon: <CheckCircle2 className="w-[18px] h-[18px]" />,
+      onClick: () => setConfirmOpen(true),
+      variant: 'primary',
+      disabled: !canComplete || completingLoading,
+      disabledReason: !canComplete
+        ? 'Vui lòng nhập số lượng thực nhận hợp lệ cho tất cả SKU'
+        : undefined,
+    },
+    {
+      id: 'p2-nonrfid-save-draft',
+      label: 'Lưu tạm',
+      icon: <Save className="w-[18px] h-[18px]" />,
+      onClick: handleSaveDraft,
+      variant: 'secondary',
+      disabled: !canSaveDraft || completingLoading,
+      disabledReason: !canSaveDraft
+        ? 'Vui lòng sửa các dòng nhập sai định dạng trước khi lưu tạm'
+        : undefined,
+    },
+    ...(hasPersistedReceivingDraft
+      ? [
+          {
+            id: 'p2-nonrfid-cancel-draft',
+            label: 'Hủy phiếu',
+            icon: <XCircle className="w-[18px] h-[18px]" />,
+            onClick: handleOpenCancelDraft,
+            variant: 'danger' as const,
+            disabled: completingLoading || isMutating,
+          } satisfies GlobalFloatingActionItem,
+        ]
+      : []),
+  ];
 
   return (
     <MobileAppShell
@@ -154,11 +374,20 @@ export const NonRfidReceivingEditorView: React.FC<
         />
 
         <div className="px-[16px] pt-[14px] space-y-[14px]">
+          {/* Góp ý #8 Compact Save Indicator */}
+          <CompactSaveIndicator
+            status={saveIndicatorState.status}
+            lastBusinessSavedAt={saveIndicatorState.lastBusinessSavedAt}
+            recoverySavedAt={saveIndicatorState.recoverySavedAt}
+            errorMessage={saveIndicatorState.errorMessage}
+            onRetryRecoverySave={retrySaveRecovery}
+          />
+
           {/* Blue Info Banner */}
           <div className="rounded-[10px] bg-[#EFF6FF] border border-[#BEDBFF] px-[14px] py-[12px] flex items-center gap-[10px]">
             <Info size={18} className="text-[#155DFC] shrink-0" />
             <p className="text-[13px] font-medium text-[#193CB8]">
-              Nhập số lượng thực nhận cho từng SKU
+              Nhập số lượng thực nhận cho từng SKU (có thể Lưu tạm giữa chừng)
             </p>
           </div>
 
@@ -166,103 +395,149 @@ export const NonRfidReceivingEditorView: React.FC<
             Danh sách SKUs ({dispatchedLines.length})
           </h2>
 
+          {dispatchedLines.length > 0 && (
+            <SkuListSearchFilterBar
+              value={skuPresentation.searchQuery}
+              onChange={skuPresentation.setSearchQuery}
+              totalCount={presentedLineStates.totalCount}
+              visibleCount={presentedLineStates.visibleCount}
+              activeSortFilterCount={skuPresentation.activeSortFilterCount}
+              activeSortKey={skuPresentation.sortKey}
+              onOpenSortFilter={() => setSkuFilterSheetOpen(true)}
+              onResetSortFilter={skuPresentation.resetSortAndFilters}
+            />
+          )}
+
           {/* SKU Quantity Cards */}
           <div className="space-y-[12px]">
-            {lineStates.map(({ line, rawValue, validation, excessCount }) => {
-              const isInvalid = !validation.valid;
-              const isExcess = !isInvalid && excessCount > 0;
+            {presentedLineStates.visibleItems.length === 0 && dispatchedLines.length > 0 ? (
+              <EpcSearchEmptyState
+                onClearSearch={() => {
+                  skuPresentation.clearSearch();
+                  skuPresentation.resetSortAndFilters();
+                }}
+              />
+            ) : (
+              presentedLineStates.visibleItems.map(
+              ({
+                line,
+                rawValue,
+                isEmptyUnset,
+                validation,
+                excessCount,
+                shortageCount,
+              }) => {
+                const isInvalid = !validation.valid;
+                const isExcess = !isInvalid && excessCount > 0;
+                const isExplicitZeroOrShortage =
+                  !isInvalid && shortageCount > 0;
 
-              const cardBorderClass = isInvalid
-                ? 'border-[#FFC9C9]'
-                : isExcess
-                  ? 'border-[#F0B100]'
-                  : 'border-[#E5E7EB]';
+                const cardBorderClass = isInvalid
+                  ? 'border-[#FFC9C9]'
+                  : isExcess
+                    ? 'border-[#F0B100]'
+                    : 'border-[#E5E7EB]';
 
-              const inputStyleClass = isInvalid
-                ? 'bg-[#FEF2F2] border-[#E7000B] text-[#C10007]'
-                : isExcess
-                  ? 'bg-[#FEFCE8] border-[#F0B100] text-[#894B00]'
-                  : 'bg-white border-[#D1D5DC] text-[#101828] focus:border-[#155DFC]';
+                const inputStyleClass = isInvalid
+                  ? 'bg-[#FEF2F2] border-[#E7000B] text-[#C10007]'
+                  : isExcess
+                    ? 'bg-[#FEFCE8] border-[#F0B100] text-[#894B00]'
+                    : 'bg-white border-[#D1D5DC] text-[#101828] focus:border-[#155DFC]';
 
-              return (
-                <div
-                  key={line.skuId}
-                  data-non-rfid-sku-card={line.skuId}
-                  className={`bg-white border rounded-[10px] p-[16px] ${cardBorderClass}`}
-                >
-                  <p className="text-[18px] font-semibold leading-[24px] text-[#101828] break-words">
-                    {line.skuCode}
-                  </p>
-                  <p className="mt-[2px] text-[14px] text-[#6A7282] break-words">
-                    {line.skuName}
-                  </p>
+                return (
+                  <div
+                    key={line.skuId}
+                    data-non-rfid-sku-card={line.skuId}
+                    className={`bg-white border rounded-[10px] p-[16px] ${cardBorderClass}`}
+                  >
+                    <p className="text-[18px] font-semibold leading-[24px] text-[#101828] break-words">
+                      {line.skuCode}
+                    </p>
+                    <p className="mt-[2px] text-[14px] text-[#6A7282] break-words">
+                      {line.skuName}
+                    </p>
 
-                  {/* Two-column Quantity Row */}
-                  <div className="mt-[14px] grid grid-cols-2 gap-[12px]">
-                    <div>
-                      <label className="block text-[12px] font-medium text-[#6A7282] mb-[6px]">
-                        SL Dự kiến
-                      </label>
-                      <input
-                        type="text"
-                        readOnly
-                        tabIndex={-1}
-                        value={line.dispatchedQuantity}
-                        aria-label={`SL Dự kiến ${line.skuCode}`}
-                        className="w-full h-[44px] px-[12px] rounded-[8px] border border-[#E5E7EB] bg-[#F3F4F6] text-[15px] font-semibold text-[#4A5565] tabular-nums cursor-default"
-                      />
+                    {/* Two-column Quantity Row */}
+                    <div className="mt-[14px] grid grid-cols-2 gap-[12px]">
+                      <div>
+                        <label className="block text-[12px] font-medium text-[#6A7282] mb-[6px]">
+                          SL Dự kiến
+                        </label>
+                        <input
+                          type="text"
+                          readOnly
+                          tabIndex={-1}
+                          value={line.dispatchedQuantity}
+                          aria-label={`SL Dự kiến ${line.skuCode}`}
+                          className="w-full h-[44px] px-[12px] rounded-[8px] border border-[#E5E7EB] bg-[#F3F4F6] text-[15px] font-semibold text-[#4A5565] tabular-nums cursor-default"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor={`actual-qty-${line.skuId}`}
+                          className="block text-[12px] font-medium text-[#364153] mb-[6px]"
+                        >
+                          SL Thực nhận
+                        </label>
+                        <input
+                          id={`actual-qty-${line.skuId}`}
+                          type="text"
+                          inputMode="numeric"
+                          placeholder="Chưa nhập"
+                          value={rawValue}
+                          onChange={(e) =>
+                            setNonRfidQuantityInput(line.skuId, e.target.value)
+                          }
+                          aria-invalid={isInvalid}
+                          className={`w-full h-[44px] px-[12px] rounded-[8px] border text-[15px] font-semibold tabular-nums focus:outline-none ${inputStyleClass}`}
+                        />
+                      </div>
                     </div>
 
-                    <div>
-                      <label
-                        htmlFor={`actual-qty-${line.skuId}`}
-                        className="block text-[12px] font-medium text-[#364153] mb-[6px]"
-                      >
-                        SL Thực nhận
-                      </label>
-                      <input
-                        id={`actual-qty-${line.skuId}`}
-                        type="text"
-                        inputMode="numeric"
-                        value={rawValue}
-                        onChange={(e) =>
-                          setNonRfidQuantityInput(line.skuId, e.target.value)
-                        }
-                        aria-invalid={isInvalid}
-                        className={`w-full h-[44px] px-[12px] rounded-[8px] border text-[15px] font-semibold tabular-nums focus:outline-none ${inputStyleClass}`}
-                      />
-                    </div>
+                    {/* Explicit 0 / Shortage info */}
+                    {isExplicitZeroOrShortage && (
+                      <p className="mt-[8px] text-[12px] text-[#4A5565]">
+                        Chênh lệch thiếu: -{shortageCount} sản phẩm
+                        {validation.parsedValue === 0
+                          ? ' (đã xác nhận thực nhận = 0)'
+                          : ''}
+                      </p>
+                    )}
+
+                    {/* Over-receipt Amber Non-Blocking Warning (Node 2458:1134) */}
+                    {isExcess && (
+                      <div className="mt-[12px] rounded-[8px] bg-[#FEFCE8] border border-[#FFF085] px-[12px] py-[10px] flex items-start gap-[8px]">
+                        <AlertTriangle
+                          size={16}
+                          className="text-[#F0B100] shrink-0 mt-[2px]"
+                        />
+                        <p className="text-[12px] font-medium leading-[17px] text-[#894B00]">
+                          Lưu ý: Nhận thừa ({formatCountTwoDigits(excessCount)}).
+                          Chênh lệch sẽ được ghi nhận
+                        </p>
+                      </div>
+                    )}
+
+                    {/* Invalid Quantity Red Inline Error (Node 2458:1224) */}
+                    {isInvalid && (
+                      <div className="mt-[12px] rounded-[8px] bg-[#FEF2F2] border border-[#FFC9C9] px-[12px] py-[10px] flex items-start gap-[8px]">
+                        <AlertCircle
+                          size={16}
+                          className="text-[#E7000B] shrink-0 mt-[2px]"
+                        />
+                        <p className="text-[12px] font-medium leading-[17px] text-[#C10007]">
+                          {isEmptyUnset
+                            ? 'Chưa nhập số lượng thực nhận (có thể Lưu tạm, nhưng phải nhập trước khi Hoàn thành Nhận).'
+                            : validation.errorMessage}
+                        </p>
+                      </div>
+                    )}
                   </div>
-
-                  {/* Over-receipt Amber Non-Blocking Warning (Node 2458:1134) */}
-                  {isExcess && (
-                    <div className="mt-[12px] rounded-[8px] bg-[#FEFCE8] border border-[#FFF085] px-[12px] py-[10px] flex items-start gap-[8px]">
-                      <AlertTriangle
-                        size={16}
-                        className="text-[#F0B100] shrink-0 mt-[2px]"
-                      />
-                      <p className="text-[12px] font-medium leading-[17px] text-[#894B00]">
-                        Lưu ý: Nhận thừa ({formatCountTwoDigits(excessCount)}).
-                        Chênh lệch sẽ được ghi nhận
-                      </p>
-                    </div>
-                  )}
-
-                  {/* Invalid Quantity Red Inline Error (Node 2458:1224) */}
-                  {isInvalid && (
-                    <div className="mt-[12px] rounded-[8px] bg-[#FEF2F2] border border-[#FFC9C9] px-[12px] py-[10px] flex items-start gap-[8px]">
-                      <AlertCircle
-                        size={16}
-                        className="text-[#E7000B] shrink-0 mt-[2px]"
-                      />
-                      <p className="text-[12px] font-medium leading-[17px] text-[#C10007]">
-                        {validation.errorMessage}
-                      </p>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
+                );
+              }
+              )
+            )}
           </div>
 
           {/* Quiet collapsible BA Demo Control for DEMO 10 (Controlled Failure / Retry) */}
@@ -294,25 +569,53 @@ export const NonRfidReceivingEditorView: React.FC<
             </div>
           </details>
         </div>
+        <div className="h-[72px]" aria-hidden="true" />
       </main>
 
-      {/* Sticky Footer: Single full-width blue Hoàn thành Nhận button */}
-      <div className="sticky bottom-0 z-20 bg-white border-t border-[#E5E7EB] px-[16px] pt-[12px] pb-[max(16px,env(safe-area-inset-bottom))]">
-        <button
-          type="button"
-          onClick={() => setConfirmOpen(true)}
-          disabled={!canComplete || completingLoading}
-          className={
-            canComplete && !completingLoading
-              ? 'w-full h-[48px] rounded-[10px] bg-[#155DFC] text-white text-[15px] font-semibold hover:bg-[#1447E6] active:bg-[#193CB8] transition-colors cursor-pointer'
-              : 'w-full h-[48px] rounded-[10px] bg-[#D1D5DC] text-[#6A7282] text-[15px] font-semibold cursor-not-allowed'
-          }
-        >
-          Hoàn thành Nhận
-        </button>
-      </div>
+      {/* R2.4 & R2.6 Global Floating Action Menu */}
+      <GlobalFloatingActionMenu
+        actions={fabActions}
+        hidden={
+          confirmOpen ||
+          cancelDraftOpen ||
+          completingLoading ||
+          failureReason !== null ||
+          skuFilterSheetOpen ||
+          Boolean(pendingRecovery)
+        }
+        ariaLabel="Thao tác nhận hàng Không-RFID"
+      />
+
+      <DraftRecoveryDialog
+        open={Boolean(pendingRecovery)}
+        checkpoint={pendingRecovery?.checkpoint ?? null}
+        compatibility={pendingRecovery?.compatibility ?? null}
+        onRestore={restorePendingRecovery}
+        onConfirmDiscard={discardPendingRecovery}
+        onCloseKeepRecovery={dismissRecoveryDialog}
+      />
+
+      <SkuSortFilterSheet
+        open={skuFilterSheetOpen}
+        onClose={() => setSkuFilterSheetOpen(false)}
+        sortOptions={skuSortOptions}
+        availableFilterTags={skuFilterTags}
+        appliedSortKey={skuPresentation.sortKey}
+        appliedFilters={skuPresentation.filters}
+        onApply={skuPresentation.applySortAndFilters}
+      />
 
       {/* Dialogs */}
+      <DraftCancellationConfirmationDialog
+        open={cancelDraftOpen}
+        documentCode={getReceiptCodeForTransfer(transfer)}
+        documentLabel="phiếu nhận hàng Không-RFID tạm"
+        impactDescription="Chỉ hủy phiên nhận hàng tạm hiện tại và lưu vào lịch sử Đã hủy. Phiếu chuyển kho đi vẫn giữ nguyên trạng thái Đang đi để tạo lượt nhận mới và không cộng tồn kho đích."
+        onCancel={() => setCancelDraftOpen(false)}
+        onConfirm={handleConfirmCancelDraft}
+        isSubmitting={isMutating}
+      />
+
       <NonRfidReceiptConfirmDialog
         open={confirmOpen}
         comparisons={comparisonSummary.lines}

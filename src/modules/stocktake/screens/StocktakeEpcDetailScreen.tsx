@@ -3,43 +3,209 @@ import {
   ArrowLeft,
   CheckCircle2,
   Info,
-  Search,
   Trash2,
+  X,
 } from 'lucide-react';
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
-import { MobileAppShell } from '../../../components/shared/MobileAppShell';
 import {
-  ExpectedSnapshotEpc,
-  ObservedStocktakeEpc,
-  StocktakeEpcValidationOutcome,
+  EpcBulkDeleteConfirmationDialog,
+  EpcBulkSelectionBar,
+  EpcCopyButton,
+  EpcInlineFeedbackToast,
+  EpcListSearchBar,
+  EpcSearchEmptyState,
+  EpcSelectionCheckbox,
+  EpcSequenceBadge,
+  EpcValidBulkRemoveConfirmationDialog,
+  useEpcFeedbackToast,
+} from '../../../components/shared/EpcListStandardControls';
+import {
+  EpcSortFilterSheet,
+  formatActiveEpcSortLabel,
+  useScopedEpcPresentation,
+} from '../../../components/shared/EpcSortFilterControls';
+import {
+  GlobalFloatingActionItem,
+  GlobalFloatingActionMenu,
+} from '../../../components/shared/GlobalFloatingActionMenu';
+import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import { computeCanonicalSelectionSignature } from '../../../domain/models/documentCancellation';
+import {
+  isStocktakeReadOnly,
+  StocktakeCorrectionIntent,
   StocktakeSkuAnalysisGroup,
+  StocktakeStatus,
 } from '../../../domain/models/stocktake';
+import {
+  computeSelectAllState,
+  countSelectedVisibleIds,
+  findSiblingTabEpcMatch,
+  toggleSelectAllVisibleIds,
+  toggleSingleEpcSelection,
+} from '../../../services/utils/epcListUtils';
+import {
+  buildPresentationScopeKey,
+  EpcSortableDescriptor,
+  getAvailableEpcFilterGroups,
+  getAvailableEpcSortOptions,
+  processEpcListPresentation,
+} from '../../../services/utils/epcSortFilterUtils';
 import { P5_ROUTE_PATHS } from '../p5Routes';
 import { revalidateLocationAnalysisAgainstCurrentDomain } from '../services/stocktakeDiscrepancyAnalyzer';
 import { reconcileDocumentAcrossLocations } from '../services/stocktakeReconciliationService';
-import { formatTwoDigits } from '../services/stocktakeSelectors';
+import {
+  buildLiveLocationInventoryPreview,
+  buildLocationResultReadModel,
+  buildSkuEpcComparisonViewModel,
+  StocktakeComparisonEpcRow,
+  StocktakeComparisonTabKey,
+  StocktakeComparisonTabTone,
+} from '../services/stocktakeSkuReadModel';
 import { useStocktake } from '../state/StocktakeContext';
 
-function getExcessOutcomeReason(epc: ObservedStocktakeEpc): string {
-  if (epc.currentStateInconsistent && epc.currentStateWarning) {
-    return epc.currentStateWarning;
-  }
-  switch (epc.outcome) {
-    case StocktakeEpcValidationOutcome.VALID_EXCESS_WRONG_WAREHOUSE:
-      return 'Từ kho khác — Auto-fix dự kiến: tạo PĐC ngầm (chưa điều chỉnh tồn kho)';
-    case StocktakeEpcValidationOutcome.VALID_EXCESS_WRONG_LOCATION:
-      return 'Sai vị trí trong cùng kho — dự kiến cập nhật vị trí (chưa điều chỉnh tồn kho)';
-    case StocktakeEpcValidationOutcome.VALID_EXCESS_UNASSIGNED_LOCATION:
-      return 'Chưa gán vị trí trong kho — dự kiến gán vị trí (chưa điều chỉnh tồn kho)';
-    case StocktakeEpcValidationOutcome.VALID_FOUND_LOST_CANDIDATE:
-      return 'Đang ở trạng thái Mất — dự kiến đề xuất khôi phục (chưa kích hoạt lại)';
+function getComparisonStatusBadgeClasses(
+  tone: StocktakeComparisonEpcRow['statusBadgeTone']
+): string {
+  switch (tone) {
+    case 'SUCCESS':
+      return 'bg-[#DCFCE7] text-[#008236]';
+    case 'WARNING':
+      return 'bg-[#FEF3C7] text-[#BB4D00]';
+    case 'EXCESS':
+      return 'bg-[#FFEDD5] text-[#CA3500]';
+    case 'INFO':
+      return 'bg-[#EFF6FF] text-[#1447E6]';
     default:
-      return epc.reason ?? 'EPC dư ngoài danh sách dự kiến của vị trí';
+      return 'bg-[#F3F4F6] text-[#4A5565]';
   }
 }
 
+function getComparisonRowBorderClasses(
+  tabKey: StocktakeComparisonTabKey,
+  isStaleOrConflict: boolean
+): string {
+  if (isStaleOrConflict) return 'border-[#FEE685]';
+  switch (tabKey) {
+    case 'EXPECTED':
+      return 'border-[#E5E5E5]';
+    case 'ACTUAL':
+      return 'border-[#B9F8CF]';
+    case 'MISSING':
+      return 'border-[#FEE685]';
+    case 'EXCESS':
+      return 'border-[#FFD6A8]';
+  }
+}
+
+function getTabCounterClasses(
+  tone: StocktakeComparisonTabTone,
+  isActive: boolean
+): string {
+  switch (tone) {
+    case 'SUCCESS':
+      return 'bg-[#DCFCE7] text-[#008236]';
+    case 'WARNING':
+      return 'bg-[#FEF3C7] text-[#BB4D00]';
+    case 'EXCESS':
+      return 'bg-[#FFEDD5] text-[#CA3500]';
+    case 'NEUTRAL':
+    default:
+      return isActive
+        ? 'bg-[#DBEAFE] text-[#155DFC]'
+        : 'bg-[#F3F4F6] text-[#525252]';
+  }
+}
+
+function getSummaryCardStyle(
+  group: StocktakeSkuAnalysisGroup,
+  isCreatePreview: boolean,
+  isLocationScanned: boolean
+): {
+  title: string;
+  sourceNodeId: string;
+  borderClass: string;
+  badgeClass: string;
+  badgeLabel: string;
+} {
+  if (isCreatePreview) {
+    return {
+      title: 'Danh sách EPC dự kiến',
+      sourceNodeId: '2459:1321',
+      borderClass: 'border-[#BEDBFF]',
+      badgeClass: 'bg-[#EFF6FF] text-[#1447E6]',
+      badgeLabel: 'Dự kiến',
+    };
+  }
+  if (!isLocationScanned) {
+    return {
+      title: 'Danh sách EPC chưa quét',
+      sourceNodeId: '2459:1321',
+      borderClass: 'border-[#E5E5E5]',
+      badgeClass: 'bg-[#F5F5F5] text-[#525252]',
+      badgeLabel: 'Chưa quét',
+    };
+  }
+  switch (group.discrepancyKind) {
+    case 'MATCHED':
+      return {
+        title: 'Danh sách EPC khớp đủ',
+        sourceNodeId: '2459:854',
+        borderClass: 'border-[#B9F8CF]',
+        badgeClass: 'bg-[#DCFCE7] text-[#008236]',
+        badgeLabel: 'Đủ',
+      };
+    case 'SHORTAGE':
+      return {
+        title: 'Danh sách EPC thiếu',
+        sourceNodeId: '2459:945',
+        borderClass: 'border-[#FEE685]',
+        badgeClass: 'bg-[#FFFBEB] text-[#BB4D00]',
+        badgeLabel: 'Thiếu',
+      };
+    case 'EXCESS':
+      return {
+        title: 'Danh sách EPC dư',
+        sourceNodeId: '2459:1102',
+        borderClass: 'border-[#FFD6A8]',
+        badgeClass: 'bg-[#FFF7ED] text-[#CA3500]',
+        badgeLabel: 'Dư',
+      };
+    case 'MIXED_DISCREPANCY':
+      return {
+        title: 'Chi tiết EPC chênh lệch',
+        sourceNodeId: '2459:945',
+        borderClass: 'border-[#FFD6A8]',
+        badgeClass: 'bg-[#FFF7ED] text-[#CA3500]',
+        badgeLabel: 'Dư & Thiếu',
+      };
+    case 'UNSCANNED':
+    default:
+      return {
+        title: 'Danh sách EPC chưa quét',
+        sourceNodeId: '2459:1321',
+        borderClass: 'border-[#FEE685]',
+        badgeClass: 'bg-[#F5F5F5] text-[#525252]',
+        badgeLabel: 'Chưa quét',
+      };
+  }
+}
+
+/**
+ * P5 Stocktake EPC Detail Screen — Unified Expected / Actual / Missing / Excess Comparison + Invalid Resolution.
+ *
+ * Phase 07 R2.2 (HUMAN_BA_GLOBAL_EPC_LIST_OVERRIDE_V1.0):
+ * - Unified Search Bar, Sequence Number (#01, preserving original index during search), and Copy EPC icon
+ *   on EVERY individual EPC list across editable & read-only views.
+ * - 3-state Search-Scoped Checkbox + Bulk Delete Confirmation Dialog on editable Invalid Resolution mode ONLY.
+ *
+ * Phase 07 R2.3 (HUMAN_BA_P5_STOCKTAKE_UX_OVERRIDE_V1.0 / Góp ý #1):
+ * - Always renders "Dự kiến" tab to the left of "Thực tế" across Cases A–F (Đủ, Thiếu, Dư, Dư Expected=0,
+ *   Chưa quét unscanned vs scanned-0, Mixed Discrepancy).
+ * - Supports caller origins: RESULTS, SUMMARY, DETAIL, and CREATE_PREVIEW with exact return navigation.
+ */
 export const StocktakeEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
+  activeWarehouse,
   onNavigate,
 }) => {
   const {
@@ -49,63 +215,187 @@ export const StocktakeEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
     epcDetailTarget,
     closeEpcDetail,
     removeWorkingInvalidEpcs,
+    removeWorkingValidEpcs,
+    removeConfirmedLocationValidEpcs,
     showToast,
   } = useStocktake();
 
-  // Resolve current SKU group from either workingAnalysis (RESULTS) or document summary (SUMMARY)
-  const resolvedGroup = useMemo<StocktakeSkuAnalysisGroup | null>(() => {
-    if (!epcDetailTarget) return null;
-
-    if (epcDetailTarget.origin === 'RESULTS') {
-      if (!workingAnalysis) return null;
-      const locationEntry = activeDocument?.selectedLocations.find(
-        (l) => l.locationId === epcDetailTarget.locationId
-      );
-      const effectiveAnalysis =
-        activeDocument && locationEntry
-          ? revalidateLocationAnalysisAgainstCurrentDomain(
-              dataset,
-              activeDocument,
-              locationEntry,
-              workingAnalysis
-            )
-          : workingAnalysis;
-      return (
-        effectiveAnalysis.skuGroups.find(
-          (g) => g.skuKey === epcDetailTarget.skuKey
-        ) ?? null
-      );
+  // Resolve current SKU group, scanned state, finalized state, and relevant correction intents
+  const resolvedContext = useMemo<{
+    group: StocktakeSkuAnalysisGroup | null;
+    isLocationScanned: boolean;
+    isFinalized: boolean;
+    isCreatePreview: boolean;
+    correctionIntents: StocktakeCorrectionIntent[];
+  }>(() => {
+    if (!epcDetailTarget) {
+      return {
+        group: null,
+        isLocationScanned: false,
+        isFinalized: false,
+        isCreatePreview: false,
+        correctionIntents: [],
+      };
     }
 
-    if (!activeDocument) return null;
+    if (epcDetailTarget.origin === 'CREATE_PREVIEW') {
+      const preview = buildLiveLocationInventoryPreview(
+        dataset,
+        activeWarehouse.id,
+        epcDetailTarget.locationId
+      );
+      const group =
+        preview?.skuGroups.find((g) => g.skuKey === epcDetailTarget.skuKey) ??
+        null;
+      return {
+        group,
+        isLocationScanned: false,
+        isFinalized: false,
+        isCreatePreview: true,
+        correctionIntents: [],
+      };
+    }
+
+    if (!activeDocument) {
+      return {
+        group: null,
+        isLocationScanned: false,
+        isFinalized: false,
+        isCreatePreview: false,
+        correctionIntents: [],
+      };
+    }
+
+    const isFinalized = isStocktakeReadOnly(activeDocument.status);
+
+    if (epcDetailTarget.origin === 'RESULTS') {
+      if (!workingAnalysis) {
+        return {
+          group: null,
+          isLocationScanned: true,
+          isFinalized,
+          isCreatePreview: false,
+          correctionIntents: [],
+        };
+      }
+      const locationEntry = activeDocument.selectedLocations.find(
+        (l) => l.locationId === epcDetailTarget.locationId
+      );
+      const effectiveAnalysis = locationEntry
+        ? revalidateLocationAnalysisAgainstCurrentDomain(
+            dataset,
+            activeDocument,
+            locationEntry,
+            workingAnalysis
+          )
+        : workingAnalysis;
+      const group =
+        effectiveAnalysis.skuGroups.find(
+          (g) => g.skuKey === epcDetailTarget.skuKey
+        ) ?? null;
+      return {
+        group,
+        isLocationScanned: true,
+        isFinalized: false,
+        isCreatePreview: false,
+        correctionIntents: effectiveAnalysis.correctionIntents,
+      };
+    }
+
+    if (epcDetailTarget.origin === 'DETAIL') {
+      const locationEntry = activeDocument.selectedLocations.find(
+        (l) => l.locationId === epcDetailTarget.locationId
+      );
+      if (!locationEntry) {
+        return {
+          group: null,
+          isLocationScanned: false,
+          isFinalized,
+          isCreatePreview: false,
+          correctionIntents: [],
+        };
+      }
+      const locReadModel = buildLocationResultReadModel(
+        dataset,
+        activeDocument,
+        locationEntry,
+        workingAnalysis
+      );
+      const group =
+        locReadModel.skuGroups.find((g) => g.skuKey === epcDetailTarget.skuKey) ??
+        null;
+      return {
+        group,
+        isLocationScanned:
+          epcDetailTarget.isLocationScanned ?? locReadModel.isScanned,
+        isFinalized: locReadModel.isFinalized,
+        isCreatePreview: false,
+        correctionIntents: locReadModel.correctionIntents,
+      };
+    }
+
+    // origin === 'SUMMARY'
     const summary =
       activeDocument.finalSummary ??
       reconcileDocumentAcrossLocations(dataset, activeDocument);
     const locBreakdown = summary.locationBreakdowns.find(
       (b) => b.locationId === epcDetailTarget.locationId
     );
-    if (!locBreakdown) return null;
+    if (!locBreakdown) {
+      return {
+        group: null,
+        isLocationScanned: true,
+        isFinalized,
+        isCreatePreview: false,
+        correctionIntents: summary.reconciledCorrectionIntents,
+      };
+    }
 
-    return (
+    const group =
       locBreakdown.matchedGroups.find(
         (g) => g.skuKey === epcDetailTarget.skuKey
       ) ??
       locBreakdown.discrepancyGroups.find(
         (g) => g.skuKey === epcDetailTarget.skuKey
       ) ??
-      null
-    );
-  }, [dataset, activeDocument, epcDetailTarget, workingAnalysis]);
+      null;
+
+    return {
+      group,
+      isLocationScanned: true,
+      isFinalized,
+      isCreatePreview: false,
+      correctionIntents: summary.reconciledCorrectionIntents,
+    };
+  }, [
+    dataset,
+    activeWarehouse.id,
+    activeDocument,
+    epcDetailTarget,
+    workingAnalysis,
+  ]);
+
+  const resolvedGroup = resolvedContext.group;
 
   // Remember initial invalid mode + SKU header so clearing all invalid EPCs cleanly renders 2459:1451 resolved screen
   const initialModeRef = useRef<{
+    targetKey: string;
     openedAsInvalid: boolean;
     skuCode: string;
     productName: string;
   } | null>(null);
 
-  if (!initialModeRef.current && resolvedGroup) {
+  const currentTargetKey = epcDetailTarget
+    ? `${epcDetailTarget.origin}:${epcDetailTarget.stocktakeId}:${epcDetailTarget.locationId}:${epcDetailTarget.skuKey}`
+    : '';
+
+  if (
+    epcDetailTarget &&
+    resolvedGroup &&
+    initialModeRef.current?.targetKey !== currentTargetKey
+  ) {
     initialModeRef.current = {
+      targetKey: currentTargetKey,
       openedAsInvalid: resolvedGroup.discrepancyKind === 'INVALID',
       skuCode: resolvedGroup.skuCode,
       productName: resolvedGroup.productName,
@@ -114,25 +404,111 @@ export const StocktakeEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
 
   const isInvalidResolutionView = Boolean(
     epcDetailTarget?.origin === 'RESULTS' &&
+      activeDocument?.status === StocktakeStatus.DRAFT &&
+      initialModeRef.current?.targetKey === currentTargetKey &&
       initialModeRef.current?.openedAsInvalid
   );
 
-  const [selectedInvalidCodes, setSelectedInvalidCodes] = useState<string[]>(
-    []
+  // Build unified Expected / Actual / Missing / Excess comparison view model
+  const comparisonModel = useMemo(() => {
+    if (!resolvedGroup || isInvalidResolutionView) return null;
+    const requestedInitialTab: StocktakeComparisonTabKey | undefined =
+      epcDetailTarget?.initialTab ??
+      (epcDetailTarget?.initialShortageTab === 'MISSING'
+        ? 'MISSING'
+        : epcDetailTarget?.initialShortageTab === 'ACTUAL'
+          ? 'ACTUAL'
+          : undefined);
+
+    return buildSkuEpcComparisonViewModel(resolvedGroup, {
+      isLocationScanned: resolvedContext.isLocationScanned,
+      isFinalized: resolvedContext.isFinalized,
+      isCreatePreview: resolvedContext.isCreatePreview,
+      dataset,
+      correctionIntents: resolvedContext.correctionIntents,
+      initialTab: requestedInitialTab,
+    });
+  }, [
+    resolvedGroup,
+    isInvalidResolutionView,
+    epcDetailTarget?.initialTab,
+    epcDetailTarget?.initialShortageTab,
+    resolvedContext.isLocationScanned,
+    resolvedContext.isFinalized,
+    resolvedContext.isCreatePreview,
+    resolvedContext.correctionIntents,
+    dataset,
+  ]);
+
+  const [selectedInvalidIds, setSelectedInvalidIds] = useState<Set<string>>(
+    () => new Set()
   );
-  const [matchedSearchQuery, setMatchedSearchQuery] = useState('');
-  const [shortageTab, setShortageTab] = useState<'ACTUAL' | 'MISSING'>(
-    epcDetailTarget?.initialShortageTab ?? 'ACTUAL'
+  const [selectedValidIds, setSelectedValidIds] = useState<Set<string>>(
+    () => new Set()
   );
-  const [mixedTab, setMixedTab] = useState<'ACTUAL' | 'MISSING' | 'EXCESS'>(
-    'ACTUAL'
-  );
+  const [bulkDeleteConfirmOpen, setBulkDeleteConfirmOpen] = useState(false);
+  const [bulkValidRemoveConfirmOpen, setBulkValidRemoveConfirmOpen] =
+    useState(false);
+  const [qrModalOpen, setQrModalOpen] = useState(false);
+  const [sortFilterSheetOpen, setSortFilterSheetOpen] = useState(false);
+  const [activeComparisonTab, setActiveComparisonTab] =
+    useState<StocktakeComparisonTabKey>('EXPECTED');
+  const { feedback, showFeedback } = useEpcFeedbackToast();
+
+  const scopeKey = buildPresentationScopeKey({
+    moduleId: 'P5',
+    warehouseId: activeWarehouse.id,
+    documentId: epcDetailTarget?.stocktakeId ?? null,
+    subScopeId: `${epcDetailTarget?.origin ?? 'NONE'}:${epcDetailTarget?.locationId ?? 'NONE'}:${epcDetailTarget?.skuKey ?? 'NONE'}`,
+    tabId: isInvalidResolutionView ? 'INVALID' : activeComparisonTab,
+  });
+  const {
+    searchQuery,
+    searchMode,
+    sortKey,
+    filters,
+    activeSortFilterCount,
+    setManualSearchQuery,
+    applyQrSearchResult,
+    clearSearch,
+    applySortAndFilters,
+    resetSortAndFilters,
+    qrOpenToken,
+    requestOpenQrScanner,
+  } = useScopedEpcPresentation(scopeKey, () => {
+    setSelectedInvalidIds(new Set());
+    setSelectedValidIds(new Set());
+  });
+
+  // Sync active comparison tab when opening a new SKU / target
+  useEffect(() => {
+    if (comparisonModel) {
+      setActiveComparisonTab(comparisonModel.defaultTab);
+    }
+  }, [currentTargetKey, comparisonModel?.defaultTab]);
+
+  // Clear checkbox selections on search, sort/filter, tab, or SKU switch (R2.2, R2.5 & R2.6 AC-20)
+  useEffect(() => {
+    setSelectedInvalidIds(new Set());
+    setSelectedValidIds(new Set());
+  }, [
+    searchQuery,
+    sortKey,
+    filters,
+    activeComparisonTab,
+    epcDetailTarget?.skuKey,
+    epcDetailTarget?.locationId,
+  ]);
 
   const handleClose = () => {
     const returnPath =
       epcDetailTarget?.origin === 'SUMMARY'
         ? P5_ROUTE_PATHS.SUMMARY
-        : P5_ROUTE_PATHS.RESULTS;
+        : epcDetailTarget?.origin === 'DETAIL'
+          ? P5_ROUTE_PATHS.DETAIL
+          : epcDetailTarget?.origin === 'CREATE_PREVIEW'
+            ? P5_ROUTE_PATHS.CREATE
+            : P5_ROUTE_PATHS.RESULTS;
     closeEpcDetail();
     onNavigate(returnPath);
   };
@@ -172,7 +548,7 @@ export const StocktakeEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
   }
 
   // =========================================================================
-  // MODE 1: INVALID EPC RESOLUTION (2459:1409 & 2459:1451)
+  // MODE 1: INVALID EPC RESOLUTION (2459:1409 & 2459:1451) — Editable DRAFT only
   // =========================================================================
   if (isInvalidResolutionView) {
     const invalidEpcs = resolvedGroup?.invalidObservedEpcs ?? [];
@@ -184,38 +560,73 @@ export const StocktakeEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
     const productName =
       resolvedGroup?.productName ?? initialModeRef.current?.productName ?? '';
 
-    const activeSelected = selectedInvalidCodes.filter((code) =>
-      invalidEpcs.some((e) => e.epcCode === code)
+    const invalidDescriptor: EpcSortableDescriptor<(typeof invalidEpcs)[number]> = {
+      getId: (e) => e.epcCode,
+      getEpcCode: (e) => e.epcCode,
+      getInvalidReason: (e) => e.reason ?? 'EPC không hợp lệ',
+    };
+    const invalidPresentation = processEpcListPresentation({
+      items: invalidEpcs,
+      descriptor: invalidDescriptor,
+      searchQuery,
+      searchMode,
+      sortKey,
+      filters,
+    });
+    const filteredInvalid = invalidPresentation.visibleRows;
+    const invalidSortOptions = getAvailableEpcSortOptions(
+      invalidEpcs,
+      invalidDescriptor
     );
-    const allSelected =
-      invalidCount > 0 && activeSelected.length === invalidCount;
+    const invalidFilterGroups = getAvailableEpcFilterGroups(
+      invalidEpcs,
+      invalidDescriptor
+    );
+    const invalidQrCandidates = invalidEpcs.map((e) => e.epcCode);
+    const visibleInvalidCodes = filteredInvalid.map((row) => row.item.epcCode);
+    const selectAllState = computeSelectAllState(
+      visibleInvalidCodes,
+      selectedInvalidIds
+    );
+    const selectedVisibleCount = countSelectedVisibleIds(
+      visibleInvalidCodes,
+      selectedInvalidIds
+    );
+    const hasSearch = searchQuery.trim().length > 0;
+    const hasFilterOrSearch = hasSearch || activeSortFilterCount > 0;
 
-    const toggleOne = (code: string) => {
-      setSelectedInvalidCodes((prev) =>
-        prev.includes(code) ? prev.filter((c) => c !== code) : [...prev, code]
-      );
+    const handleToggleOne = (code: string) => {
+      setSelectedInvalidIds((prev) => toggleSingleEpcSelection(code, prev));
     };
 
-    const toggleAll = () => {
-      if (allSelected) {
-        setSelectedInvalidCodes([]);
-      } else {
-        setSelectedInvalidCodes(invalidEpcs.map((e) => e.epcCode));
-      }
+    const handleToggleAll = () => {
+      setSelectedInvalidIds((prev) =>
+        toggleSelectAllVisibleIds(visibleInvalidCodes, prev)
+      );
     };
 
     const handleDeleteSingle = (code: string) => {
       removeWorkingInvalidEpcs([code]);
-      setSelectedInvalidCodes((prev) => prev.filter((c) => c !== code));
-      showToast(`Đã xóa EPC không hợp lệ ${code} khỏi kết quả quét.`);
+      setSelectedInvalidIds((prev) => {
+        const next = new Set(prev);
+        next.delete(code);
+        return next;
+      });
+      showFeedback('success', 'Đã xóa 1 EPC lỗi.');
     };
 
-    const handleDeleteSelected = () => {
-      if (activeSelected.length === 0) return;
-      const count = activeSelected.length;
-      removeWorkingInvalidEpcs(activeSelected);
-      setSelectedInvalidCodes([]);
-      showToast(`Đã xóa ${count} EPC không hợp lệ khỏi kết quả quét.`);
+    const handleConfirmBulkDelete = () => {
+      const toDelete = visibleInvalidCodes.filter((code) =>
+        selectedInvalidIds.has(code)
+      );
+      if (toDelete.length === 0) {
+        setBulkDeleteConfirmOpen(false);
+        return;
+      }
+      removeWorkingInvalidEpcs(toDelete);
+      setSelectedInvalidIds(new Set());
+      setBulkDeleteConfirmOpen(false);
+      showFeedback('success', `Đã xóa ${toDelete.length} EPC lỗi.`);
     };
 
     return (
@@ -224,930 +635,732 @@ export const StocktakeEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
         sourceNodeId={invalidCount === 0 ? '2459:1451' : '2459:1409'}
       >
         <div className="min-h-screen bg-[#F5F5F5] flex flex-col">
-        {/* Header */}
+          {/* Header */}
+          <header className="sticky top-0 z-10 bg-white border-b border-[#E5E5E5] px-[16px] py-[10px] flex items-center gap-[12px]">
+            <button
+              type="button"
+              onClick={handleClose}
+              aria-label="Quay lại kết quả quét"
+              className="w-[36px] h-[36px] -ml-[6px] rounded-[10px] flex items-center justify-center text-[#171717] hover:bg-[#F5F5F5] cursor-pointer shrink-0"
+            >
+              <ArrowLeft size={20} />
+            </button>
+            <div className="min-w-0">
+              <h1 className="text-[17px] font-semibold leading-[22px] text-[#171717] truncate">
+                Danh sách EPC lỗi
+              </h1>
+              <p className="text-[12px] text-[#737373] truncate">{skuCode}</p>
+            </div>
+          </header>
+
+          <div className="flex-1 px-[16px] pt-[16px] pb-[96px] space-y-[14px]">
+            <EpcInlineFeedbackToast feedback={feedback} />
+
+            {/* Summary Card */}
+            <div className="rounded-[16px] border border-[#FFC9C9] bg-white p-[16px]">
+              <div className="flex items-start justify-between gap-[10px]">
+                <div className="min-w-0">
+                  <p className="text-[15px] font-semibold text-[#171717] truncate">
+                    {skuCode}
+                  </p>
+                  {productName && (
+                    <p className="text-[12px] text-[#525252] truncate mt-[2px]">
+                      {productName}
+                    </p>
+                  )}
+                </div>
+                <span
+                  className={`shrink-0 inline-flex items-center px-[10px] py-[4px] rounded-[8px] text-[12px] font-semibold tabular-nums ${
+                    invalidCount > 0
+                      ? 'bg-[#E7000B] text-white'
+                      : 'bg-[#DCFCE7] text-[#008236]'
+                  }`}
+                >
+                  {invalidCount} EPC lỗi
+                </span>
+              </div>
+
+              {(expectedCount > 0 || validCount > 0) && (
+                <div className="mt-[10px] pt-[10px] border-t border-[#F5F5F5] flex items-center gap-[16px] text-[13px] text-[#525252]">
+                  <span>
+                    Dự kiến:{' '}
+                    <strong className="text-[#171717] tabular-nums">
+                      {expectedCount}
+                    </strong>
+                  </span>
+                  <span>
+                    Hợp lệ được giữ lại:{' '}
+                    <strong className="text-[#008236] tabular-nums">
+                      {validCount}
+                    </strong>
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {/* Conditional Blocking Warning Banner */}
+            {invalidCount > 0 && (
+              <div className="rounded-[12px] border border-[#FFC9C9] bg-[#FEF2F2] px-[14px] py-[12px] flex items-start gap-[10px]">
+                <AlertTriangle
+                  size={18}
+                  className="text-[#C10007] shrink-0 mt-[1px]"
+                  aria-hidden="true"
+                />
+                <p className="text-[13px] leading-[18px] text-[#C10007] font-medium">
+                  Phải xử lý tất cả EPC lỗi trước khi xác nhận kết quả quét
+                </p>
+              </div>
+            )}
+
+            {/* Invalid List or Resolved Empty State (2459:1451) */}
+            {invalidCount === 0 ? (
+              <div className="rounded-[16px] border border-[#B9F8CF] bg-white px-[20px] py-[36px] flex flex-col items-center text-center">
+                <div className="w-[52px] h-[52px] rounded-full bg-[#DCFCE7] text-[#00A63E] flex items-center justify-center">
+                  <CheckCircle2 size={28} />
+                </div>
+                <p className="mt-[12px] text-[15px] font-semibold text-[#008236]">
+                  ✓ Đã xử lý hết EPC không hợp lệ.
+                </p>
+                <p className="mt-[4px] text-[13px] text-[#525252] max-w-[280px]">
+                  Các EPC lỗi đã được gỡ khỏi kết quả quét hiện tại. Dữ liệu EPC
+                  gốc và các EPC hợp lệ vẫn được bảo toàn.
+                </p>
+              </div>
+            ) : (
+              <>
+                <div className="space-y-[10px]">
+                  <h2 className="text-[15px] font-semibold text-[#171717] tabular-nums">
+                    Danh sách EPC lỗi ({invalidCount})
+                  </h2>
+
+                  <EpcListSearchBar
+                    value={searchQuery}
+                    onChange={setManualSearchQuery}
+                    searchMode={searchMode}
+                    onQrScanResult={applyQrSearchResult}
+                    qrCandidates={invalidQrCandidates}
+                    qrContextLabel={skuCode}
+                    onQrScannerOpenChange={setQrModalOpen}
+                    openQrTrigger={qrOpenToken}
+                    totalCount={invalidCount}
+                    filteredCount={filteredInvalid.length}
+                    onOpenSortFilter={() => setSortFilterSheetOpen(true)}
+                    activeSortFilterCount={activeSortFilterCount}
+                    sortFilterActiveLabel={formatActiveEpcSortLabel(sortKey)}
+                    onResetSortFilter={resetSortAndFilters}
+                  />
+
+                  <EpcBulkSelectionBar
+                    visibleCount={visibleInvalidCodes.length}
+                    selectedCount={selectedVisibleCount}
+                    selectAllState={selectAllState}
+                    onToggleSelectAll={handleToggleAll}
+                    onRequestBulkDelete={() => setBulkDeleteConfirmOpen(true)}
+                    hideInlineDeleteButton
+                  />
+                </div>
+
+                {filteredInvalid.length === 0 && hasFilterOrSearch ? (
+                  <EpcSearchEmptyState
+                    onClearSearch={() => {
+                      clearSearch();
+                      resetSortAndFilters();
+                    }}
+                    onRescanQr={requestOpenQrScanner}
+                  />
+                ) : (
+                  <div className="space-y-[10px]">
+                    {filteredInvalid.map(({ item: epc, sequenceLabel }) => {
+                      const checked = selectedInvalidIds.has(epc.epcCode);
+                      return (
+                        <div
+                          key={epc.epcCode}
+                          className="rounded-[14px] border border-[#FFC9C9] bg-white px-[12px] py-[12px] flex items-start gap-[8px]"
+                        >
+                          <EpcSelectionCheckbox
+                            checked={checked}
+                            onChange={() => handleToggleOne(epc.epcCode)}
+                            ariaLabel={`Chọn EPC ${epc.epcCode}`}
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-[6px] min-w-0">
+                              <EpcSequenceBadge label={sequenceLabel} />
+                              <p className="font-mono text-[13px] font-semibold text-[#171717] break-all min-w-0">
+                                {epc.epcCode}
+                              </p>
+                            </div>
+                            <p className="mt-[4px] text-[12px] leading-[17px] text-[#C10007]">
+                              Lý do: {epc.reason ?? 'EPC không hợp lệ'}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-[4px] shrink-0">
+                            <EpcCopyButton
+                              epcCode={epc.epcCode}
+                              onCopyFeedback={showFeedback}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteSingle(epc.epcCode)}
+                              aria-label={`Xóa EPC lỗi ${epc.epcCode}`}
+                              className="w-[36px] h-[36px] rounded-[8px] text-[#E7000B] hover:bg-[#FEF2F2] active:bg-[#FEE2E2] flex items-center justify-center shrink-0 cursor-pointer"
+                            >
+                              <Trash2 size={16} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+
+          <GlobalFloatingActionMenu
+            actions={[
+              ...(selectedVisibleCount > 0
+                ? [
+                    {
+                      id: 'delete-selected',
+                      label: `Xóa đã chọn (${selectedVisibleCount})`,
+                      tone: 'danger' as const,
+                      icon: <Trash2 size={17} aria-hidden="true" />,
+                      onClick: () => setBulkDeleteConfirmOpen(true),
+                    } satisfies GlobalFloatingActionItem,
+                  ]
+                : []),
+              {
+                id: 'close',
+                label: 'Đóng',
+                tone: 'neutral',
+                icon: <X size={17} aria-hidden="true" />,
+                onClick: handleClose,
+              },
+            ]}
+            selectionBadgeCount={selectedVisibleCount}
+            hidden={bulkDeleteConfirmOpen || qrModalOpen || sortFilterSheetOpen}
+          />
+        </div>
+
+        <EpcSortFilterSheet
+          open={sortFilterSheetOpen}
+          onClose={() => setSortFilterSheetOpen(false)}
+          sortOptions={invalidSortOptions}
+          filterGroups={invalidFilterGroups}
+          appliedSortKey={sortKey}
+          appliedFilters={filters}
+          onApply={applySortAndFilters}
+        />
+
+        <EpcBulkDeleteConfirmationDialog
+          open={bulkDeleteConfirmOpen}
+          selectedCount={selectedVisibleCount}
+          onCancel={() => setBulkDeleteConfirmOpen(false)}
+          onConfirm={handleConfirmBulkDelete}
+        />
+      </MobileAppShell>
+    );
+  }
+
+  // =========================================================================
+  // UNIFIED COMPARISON VIEW (Cases A–F — HUMAN_BA_P5_STOCKTAKE_UX_OVERRIDE_V1.0)
+  // Always displays: [Dự kiến] [Thực tế] [+ Thiếu (if scanned & >0)] [+ Dư (if >0)]
+  // Strictly read-only (no checkboxes / no delete buttons).
+  // =========================================================================
+  const group = resolvedGroup!;
+  const vm = comparisonModel!;
+  const cardStyle = getSummaryCardStyle(
+    group,
+    vm.isCreatePreview,
+    vm.isLocationScanned
+  );
+
+  const activeDescriptor =
+    vm.tabs.find((t) => t.key === activeComparisonTab) ?? vm.tabs[0];
+
+  const comparisonDescriptor: EpcSortableDescriptor<StocktakeComparisonEpcRow> = {
+    getId: (row) => row.rowKey,
+    getEpcCode: (row) => row.epcCode,
+    getLifecycleState: (row) => row.statusBadgeLabel,
+  };
+  const comparisonPresentation = processEpcListPresentation({
+    items: activeDescriptor.items,
+    descriptor: comparisonDescriptor,
+    searchQuery,
+    searchMode,
+    sortKey,
+    filters,
+  });
+  const filteredRows = comparisonPresentation.visibleRows;
+  const comparisonSortOptions = getAvailableEpcSortOptions(
+    activeDescriptor.items,
+    comparisonDescriptor
+  );
+  const comparisonFilterGroups = getAvailableEpcFilterGroups(
+    activeDescriptor.items,
+    comparisonDescriptor
+  );
+  const hasSearch = searchQuery.trim().length > 0;
+  const hasFilterOrSearch = hasSearch || activeSortFilterCount > 0;
+
+  const comparisonQrCandidates = Array.from(
+    new Set(vm.tabs.flatMap((t) => t.items.map((r) => r.epcCode)))
+  );
+
+  // R2.5 Editable Valid EPC Bulk Removal eligibility:
+  // Allowed ONLY on DRAFT Stocktake (RESULTS or DETAIL), scanned location, ACTUAL or EXCESS observed tabs.
+  // NEVER on EXPECTED (immutable snapshot), MISSING, SUMMARY, CREATE_PREVIEW, COMPLETED, or CANCELLED.
+  const canBulkRemoveValidEpcs = Boolean(
+    activeDocument?.status === StocktakeStatus.DRAFT &&
+      !vm.isFinalized &&
+      !vm.isCreatePreview &&
+      vm.isLocationScanned &&
+      (epcDetailTarget.origin === 'RESULTS' ||
+        epcDetailTarget.origin === 'DETAIL') &&
+      (activeDescriptor.key === 'ACTUAL' || activeDescriptor.key === 'EXCESS') &&
+      activeDescriptor.items.length > 0
+  );
+
+  const visibleValidCodes = canBulkRemoveValidEpcs
+    ? filteredRows.map((r) => r.item.epcCode)
+    : [];
+  const validSelectAllState = computeSelectAllState(
+    visibleValidCodes,
+    selectedValidIds
+  );
+  const selectedValidVisibleCount = countSelectedVisibleIds(
+    visibleValidCodes,
+    selectedValidIds
+  );
+
+  const handleToggleValidOne = (code: string) => {
+    setSelectedValidIds((prev) => toggleSingleEpcSelection(code, prev));
+  };
+
+  const handleToggleValidAll = () => {
+    setSelectedValidIds((prev) =>
+      toggleSelectAllVisibleIds(visibleValidCodes, prev)
+    );
+  };
+
+  const handleConfirmValidBulkRemove = () => {
+    const toRemove = visibleValidCodes.filter((code) =>
+      selectedValidIds.has(code)
+    );
+    if (toRemove.length === 0) {
+      setBulkValidRemoveConfirmOpen(false);
+      return;
+    }
+
+    if (epcDetailTarget.origin === 'RESULTS') {
+      const res = removeWorkingValidEpcs(toRemove);
+      setSelectedValidIds(new Set());
+      setBulkValidRemoveConfirmOpen(false);
+      if (res.removedCount > 0) {
+        showFeedback(
+          'success',
+          `Đã xóa ${res.removedCount} EPC hợp lệ khỏi kết quả quét hiện tại.`
+        );
+      }
+      return;
+    }
+
+    const sig = computeCanonicalSelectionSignature(
+      toRemove.map((c) => c.trim().toUpperCase())
+    );
+    const res = removeConfirmedLocationValidEpcs(
+      epcDetailTarget.locationId,
+      toRemove,
+      sig
+    );
+    setSelectedValidIds(new Set());
+    setBulkValidRemoveConfirmOpen(false);
+    if (!res.success) {
+      showFeedback('error', res.message);
+      return;
+    }
+    if (res.revertedToNotScanned) {
+      showToast(res.message);
+      handleClose();
+      return;
+    }
+    showFeedback('success', res.message);
+  };
+
+  const siblingTabMatch = hasSearch && filteredRows.length === 0
+    ? findSiblingTabEpcMatch(
+        searchQuery,
+        vm.tabs
+          .filter((t) => t.key !== activeDescriptor.key)
+          .map((t) => ({
+            tabId: t.key,
+            tabLabel: t.label,
+            epcCodes: t.items.map((r) => r.epcCode),
+          }))
+      )
+    : null;
+
+  const metricColumns =
+    2 + (vm.isLocationScanned && vm.missingCount > 0 ? 1 : 0) + (vm.excessCount > 0 ? 1 : 0);
+
+  return (
+    <MobileAppShell
+      screenId="P5_EPC_DETAIL_COMPARISON"
+      sourceNodeId={cardStyle.sourceNodeId}
+    >
+      <div
+        className="min-h-screen bg-[#F5F5F5] flex flex-col"
+        data-ux-override="HUMAN_BA_P5_STOCKTAKE_UX_OVERRIDE_V1.0"
+      >
+        {/* Top Header */}
         <header className="sticky top-0 z-10 bg-white border-b border-[#E5E5E5] px-[16px] py-[10px] flex items-center gap-[12px]">
           <button
             type="button"
             onClick={handleClose}
-            aria-label="Quay lại kết quả quét"
+            aria-label="Quay lại"
             className="w-[36px] h-[36px] -ml-[6px] rounded-[10px] flex items-center justify-center text-[#171717] hover:bg-[#F5F5F5] cursor-pointer shrink-0"
           >
             <ArrowLeft size={20} />
           </button>
           <div className="min-w-0">
             <h1 className="text-[17px] font-semibold leading-[22px] text-[#171717] truncate">
-              Danh sách EPC lỗi
+              {cardStyle.title}
             </h1>
-            <p className="text-[12px] text-[#737373] truncate">{skuCode}</p>
+            <p className="text-[12px] text-[#737373] truncate">
+              {group.skuCode}
+            </p>
           </div>
         </header>
 
-        <div className="flex-1 px-[16px] py-[16px] space-y-[14px]">
-          {/* Summary Card */}
-          <div className="rounded-[16px] border border-[#FFC9C9] bg-white p-[16px]">
+        <div className="flex-1 px-[16px] pt-[16px] pb-[96px] space-y-[14px]">
+          <EpcInlineFeedbackToast feedback={feedback} />
+
+          {/* SKU Summary Card */}
+          <div
+            className={`rounded-[16px] border ${cardStyle.borderClass} bg-white p-[16px] space-y-[12px]`}
+          >
             <div className="flex items-start justify-between gap-[10px]">
               <div className="min-w-0">
                 <p className="text-[15px] font-semibold text-[#171717] truncate">
-                  {skuCode}
+                  {group.skuCode}
                 </p>
-                {productName && (
-                  <p className="text-[12px] text-[#525252] truncate mt-[2px]">
-                    {productName}
-                  </p>
-                )}
+                <p className="text-[12px] text-[#525252] truncate mt-[2px]">
+                  {group.productName}
+                </p>
               </div>
               <span
-                className={`shrink-0 inline-flex items-center px-[10px] py-[4px] rounded-[8px] text-[12px] font-semibold tabular-nums ${
-                  invalidCount > 0
-                    ? 'bg-[#E7000B] text-white'
-                    : 'bg-[#DCFCE7] text-[#008236]'
-                }`}
+                className={`shrink-0 inline-flex items-center px-[10px] py-[4px] rounded-[8px] text-[12px] font-semibold whitespace-nowrap ${cardStyle.badgeClass}`}
               >
-                {invalidCount} EPC lỗi
+                {cardStyle.badgeLabel}
               </span>
             </div>
 
-            {(expectedCount > 0 || validCount > 0) && (
-              <div className="mt-[10px] pt-[10px] border-t border-[#F5F5F5] flex items-center gap-[16px] text-[13px] text-[#525252]">
-                <span>
-                  Dự kiến:{' '}
-                  <strong className="text-[#171717] tabular-nums">
-                    {expectedCount}
-                  </strong>
-                </span>
-                <span>
-                  Hợp lệ được giữ lại:{' '}
-                  <strong className="text-[#008236] tabular-nums">
-                    {validCount}
-                  </strong>
-                </span>
-              </div>
-            )}
-          </div>
-
-          {/* Conditional Blocking Warning Banner (hidden when 0 invalid remain) */}
-          {invalidCount > 0 && (
-            <div className="rounded-[12px] border border-[#FFC9C9] bg-[#FEF2F2] px-[14px] py-[12px] flex items-start gap-[10px]">
-              <AlertTriangle
-                size={18}
-                className="text-[#C10007] shrink-0 mt-[1px]"
-                aria-hidden="true"
-              />
-              <p className="text-[13px] leading-[18px] text-[#C10007] font-medium">
-                Phải xử lý tất cả EPC lỗi trước khi xác nhận kết quả quét
-              </p>
-            </div>
-          )}
-
-          {/* Section Title + Select All / Bulk Delete */}
-          <div className="flex items-center justify-between gap-[8px]">
-            <h2 className="text-[15px] font-semibold text-[#171717] tabular-nums">
-              Danh sách EPC lỗi ({invalidCount})
-            </h2>
-
-            {invalidCount > 0 && (
-              <div className="flex items-center gap-[10px]">
-                <label className="inline-flex items-center gap-[6px] text-[13px] font-medium text-[#525252] cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={allSelected}
-                    onChange={toggleAll}
-                    className="w-[16px] h-[16px] rounded accent-[#E7000B] cursor-pointer"
-                  />
-                  Chọn tất cả
-                </label>
-              </div>
-            )}
-          </div>
-
-          {activeSelected.length > 0 && (
-            <button
-              type="button"
-              onClick={handleDeleteSelected}
-              className="w-full h-[42px] rounded-[12px] bg-[#E7000B] text-white text-[14px] font-medium flex items-center justify-center gap-[8px] hover:bg-[#C10007] cursor-pointer"
+            {/* Aligned Metric Tiles (Neutral Dự kiến, Green Thực tế, Amber Thiếu, Orange Dư) */}
+            <div
+              className={`grid gap-[8px] pt-[10px] border-t border-[#F5F5F5] ${
+                metricColumns === 4
+                  ? 'grid-cols-4'
+                  : metricColumns === 3
+                    ? 'grid-cols-3'
+                    : 'grid-cols-2'
+              }`}
             >
-              <Trash2 size={16} />
-              Xóa {activeSelected.length} EPC đã chọn
-            </button>
-          )}
-
-          {/* Invalid List or Resolved Empty State (2459:1451) */}
-          {invalidCount === 0 ? (
-            <div className="rounded-[16px] border border-[#B9F8CF] bg-white px-[20px] py-[36px] flex flex-col items-center text-center">
-              <div className="w-[52px] h-[52px] rounded-full bg-[#DCFCE7] text-[#00A63E] flex items-center justify-center">
-                <CheckCircle2 size={28} />
+              <div className="rounded-[10px] bg-[#F5F5F5] px-[8px] py-[8px] text-center">
+                <p className="text-[11px] text-[#525252]">Dự kiến</p>
+                <p className="text-[15px] font-bold text-[#171717] tabular-nums">
+                  {vm.expectedCount}
+                </p>
               </div>
-              <p className="mt-[12px] text-[15px] font-semibold text-[#008236]">
-                Đã xử lý hết EPC không hợp lệ
-              </p>
-              <p className="mt-[4px] text-[13px] text-[#525252] max-w-[280px]">
-                Các EPC lỗi đã được gỡ khỏi kết quả quét hiện tại. Dữ liệu EPC
-                gốc và các EPC hợp lệ vẫn được bảo toàn.
-              </p>
+              <div className="rounded-[10px] bg-[#DCFCE7]/60 px-[8px] py-[8px] text-center">
+                <p className="text-[11px] text-[#008236]">Thực tế</p>
+                <p className="text-[15px] font-bold text-[#008236] tabular-nums">
+                  {vm.actualCount}
+                </p>
+              </div>
+              {vm.isLocationScanned && vm.missingCount > 0 && (
+                <div className="rounded-[10px] bg-[#FFFBEB] px-[8px] py-[8px] text-center">
+                  <p className="text-[11px] text-[#BB4D00]">Thiếu</p>
+                  <p className="text-[15px] font-bold text-[#BB4D00] tabular-nums">
+                    {vm.missingCount}
+                  </p>
+                </div>
+              )}
+              {vm.excessCount > 0 && (
+                <div className="rounded-[10px] bg-[#FFF7ED] px-[8px] py-[8px] text-center">
+                  <p className="text-[11px] text-[#CA3500]">Dư</p>
+                  <p className="text-[15px] font-bold text-[#CA3500] tabular-nums">
+                    {vm.excessCount}
+                  </p>
+                </div>
+              )}
             </div>
-          ) : (
-            <div className="space-y-[10px]">
-              {invalidEpcs.map((epc) => {
-                const checked = activeSelected.includes(epc.epcCode);
+          </div>
+
+          {/* Canonical Comparison Tabs: Dự kiến ALWAYS left of Thực tế */}
+          <div className="rounded-[14px] border border-[#E5E5E5] bg-white overflow-hidden">
+            <div
+              role="tablist"
+              aria-label="So sánh danh sách EPC"
+              className={
+                vm.tabs.length <= 3
+                  ? `grid ${vm.tabs.length === 2 ? 'grid-cols-2' : 'grid-cols-3'} border-b border-[#E5E5E5]`
+                  : 'flex items-center overflow-x-auto border-b border-[#E5E5E5]'
+              }
+            >
+              {vm.tabs.map((tab) => {
+                const isActive = activeDescriptor.key === tab.key;
                 return (
-                  <div
-                    key={epc.epcCode}
-                    className="rounded-[14px] border border-[#FFC9C9] bg-white px-[14px] py-[12px] flex items-start gap-[10px]"
+                  <button
+                    key={tab.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    onClick={() => {
+                      setActiveComparisonTab(tab.key);
+                      clearSearch();
+                    }}
+                    className={`relative py-[11px] px-[8px] flex items-center justify-center gap-[5px] text-[13px] whitespace-nowrap transition-colors cursor-pointer ${
+                      vm.tabs.length > 3 ? 'shrink-0 flex-1 min-w-[92px]' : ''
+                    } ${
+                      isActive
+                        ? 'text-[#155DFC] font-semibold'
+                        : 'text-[#737373] font-medium hover:text-[#171717]'
+                    }`}
                   >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => toggleOne(epc.epcCode)}
-                      aria-label={`Chọn EPC ${epc.epcCode}`}
-                      className="mt-[3px] w-[17px] h-[17px] rounded accent-[#E7000B] shrink-0 cursor-pointer"
-                    />
-                    <div className="min-w-0 flex-1">
-                      <p className="font-mono text-[13px] font-semibold text-[#171717] break-all">
-                        {epc.epcCode}
-                      </p>
-                      <p className="mt-[4px] text-[12px] leading-[17px] text-[#C10007]">
-                        Lý do: {epc.reason ?? 'EPC không hợp lệ'}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteSingle(epc.epcCode)}
-                      aria-label={`Xóa EPC lỗi ${epc.epcCode}`}
-                      className="w-[34px] h-[34px] rounded-[10px] text-[#E7000B] hover:bg-[#FEF2F2] flex items-center justify-center shrink-0 cursor-pointer"
+                    <span>{tab.label}</span>
+                    <span
+                      className={`inline-flex items-center justify-center min-w-[22px] h-[20px] px-[6px] rounded-[6px] text-[11px] font-semibold tabular-nums ${getTabCounterClasses(
+                        tab.tone,
+                        isActive
+                      )}`}
                     >
-                      <Trash2 size={17} />
-                    </button>
-                  </div>
+                      {tab.paddedCount}
+                    </span>
+                    {isActive && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute bottom-0 left-[6px] right-[6px] h-[2px] bg-[#155DFC] rounded-full"
+                      />
+                    )}
+                  </button>
                 );
               })}
             </div>
-          )}
-        </div>
 
-        <footer className="sticky bottom-0 z-10 bg-white border-t border-[#E5E5E5] px-[16px] py-[12px]">
-          <button
-            type="button"
-            onClick={handleClose}
-            className="w-full h-[46px] rounded-[12px] border border-[#D4D4D4] bg-white text-[#171717] text-[15px] font-medium hover:bg-[#F5F5F5] cursor-pointer"
-          >
-            Đóng
-          </button>
-        </footer>
-      </div>
-      </MobileAppShell>
-    );
-  }
-
-  // Non-invalid group guaranteed present below
-  const group = resolvedGroup!;
-  const expectedCount = group.expectedEpcs.length;
-  const actualCount = group.validObservedEpcs.length;
-  const missingSet = new Set(group.missingEpcIds);
-  const excessSet = new Set(group.excessEpcIds);
-
-  const missingEpcs: ExpectedSnapshotEpc[] = group.expectedEpcs.filter((e) =>
-    missingSet.has(e.epcId)
-  );
-  const excessEpcs: ObservedStocktakeEpc[] = group.validObservedEpcs.filter(
-    (e) => Boolean(e.epcId && excessSet.has(e.epcId))
-  );
-
-  // =========================================================================
-  // MODE 2: UNSCANNED SKU EPC DETAIL (2459:1321)
-  // =========================================================================
-  if (group.discrepancyKind === 'UNSCANNED') {
-    return (
-      <MobileAppShell screenId="P5_EPC_DETAIL_UNSCANNED" sourceNodeId="2459:1321">
-        <div className="min-h-screen bg-[#F5F5F5] flex flex-col">
-        <header className="sticky top-0 z-10 bg-white border-b border-[#E5E5E5] px-[16px] py-[10px] flex items-center gap-[12px]">
-          <button
-            type="button"
-            onClick={handleClose}
-            aria-label="Quay lại"
-            className="w-[36px] h-[36px] -ml-[6px] rounded-[10px] flex items-center justify-center text-[#171717] hover:bg-[#F5F5F5] cursor-pointer shrink-0"
-          >
-            <ArrowLeft size={20} />
-          </button>
-          <div className="min-w-0">
-            <h1 className="text-[17px] font-semibold leading-[22px] text-[#171717] truncate">
-              Danh sách EPC chưa quét
-            </h1>
-            <p className="text-[12px] text-[#737373] truncate">
-              {group.skuCode}
-            </p>
-          </div>
-        </header>
-
-        <div className="flex-1 px-[16px] py-[16px] space-y-[14px]">
-          <div className="rounded-[16px] border border-[#E5E5E5] bg-white p-[16px]">
-            <div className="flex items-start justify-between gap-[10px]">
-              <div className="min-w-0">
-                <p className="text-[15px] font-semibold text-[#171717] truncate">
-                  {group.skuCode}
-                </p>
-                <p className="text-[12px] text-[#525252] truncate mt-[2px]">
-                  {group.productName}
-                </p>
-              </div>
-              <span className="shrink-0 inline-flex items-center px-[10px] py-[4px] rounded-[8px] bg-[#F5F5F5] text-[#525252] text-[12px] font-semibold">
-                Chưa quét
-              </span>
-            </div>
-
-            <div className="mt-[12px] pt-[10px] border-t border-[#F5F5F5] grid grid-cols-3 gap-[8px] text-center">
-              <div className="rounded-[10px] bg-[#FAFAFA] py-[8px]">
-                <p className="text-[11px] text-[#737373]">Dự kiến</p>
-                <p className="text-[15px] font-bold text-[#171717] tabular-nums">
-                  {expectedCount}
-                </p>
-              </div>
-              <div className="rounded-[10px] bg-[#FAFAFA] py-[8px]">
-                <p className="text-[11px] text-[#737373]">Thực tế</p>
-                <p className="text-[15px] font-bold text-[#525252] tabular-nums">
-                  0
-                </p>
-              </div>
-              <div className="rounded-[10px] bg-[#FFFBEB] py-[8px]">
-                <p className="text-[11px] text-[#BB4D00]">Thiếu</p>
-                <p className="text-[15px] font-bold text-[#BB4D00] tabular-nums">
-                  {missingEpcs.length}
-                </p>
-              </div>
-            </div>
-          </div>
-
-          <h2 className="text-[15px] font-semibold text-[#171717] tabular-nums">
-            Danh sách EPC thiếu ({missingEpcs.length})
-          </h2>
-
-          <div className="space-y-[8px]">
-            {missingEpcs.map((epc, idx) => (
-              <div
-                key={epc.epcId}
-                className="rounded-[12px] border border-[#E5E5E5] bg-white px-[14px] py-[12px] flex items-center gap-[10px]"
-              >
-                <span className="w-[26px] h-[26px] rounded-[8px] bg-[#F5F5F5] text-[#525252] text-[12px] font-semibold flex items-center justify-center shrink-0 tabular-nums">
-                  {formatTwoDigits(idx + 1)}
-                </span>
-                <p className="font-mono text-[13px] font-medium text-[#171717] break-all">
-                  {epc.epcCode}
-                </p>
-              </div>
-            ))}
-          </div>
-
-          <div className="rounded-[12px] border border-[#BEDBFF] bg-[#EFF6FF] px-[14px] py-[10px] flex items-start gap-[8px] text-[12px] leading-[18px] text-[#1C398E]">
-            <Info size={15} className="shrink-0 mt-[2px] text-[#1447E6]" />
-            <span>
-              Dữ liệu Snapshot tồn kho dự kiến trong các vị trí đã chọn.
-            </span>
-          </div>
-        </div>
-
-        <footer className="sticky bottom-0 z-10 bg-white border-t border-[#E5E5E5] px-[16px] py-[12px]">
-          <button
-            type="button"
-            onClick={handleClose}
-            className="w-full h-[46px] rounded-[12px] border border-[#D4D4D4] bg-white text-[#171717] text-[15px] font-medium hover:bg-[#F5F5F5] cursor-pointer"
-          >
-            Đóng
-          </button>
-        </footer>
-      </div>
-      </MobileAppShell>
-    );
-  }
-
-  // =========================================================================
-  // MODE 3: MATCHED SKU EPC DETAIL (2459:854)
-  // =========================================================================
-  if (group.discrepancyKind === 'MATCHED') {
-    const normalizedSearch = matchedSearchQuery.trim().toLowerCase();
-    const filteredMatched = group.validObservedEpcs.filter((e) =>
-      normalizedSearch
-        ? e.epcCode.toLowerCase().includes(normalizedSearch)
-        : true
-    );
-
-    return (
-      <MobileAppShell screenId="P5_EPC_DETAIL_MATCHED" sourceNodeId="2459:854">
-        <div className="min-h-screen bg-[#F5F5F5] flex flex-col">
-        <header className="sticky top-0 z-10 bg-white border-b border-[#E5E5E5] px-[16px] py-[10px] flex items-center gap-[12px]">
-          <button
-            type="button"
-            onClick={handleClose}
-            aria-label="Quay lại"
-            className="w-[36px] h-[36px] -ml-[6px] rounded-[10px] flex items-center justify-center text-[#171717] hover:bg-[#F5F5F5] cursor-pointer shrink-0"
-          >
-            <ArrowLeft size={20} />
-          </button>
-          <div className="min-w-0">
-            <h1 className="text-[17px] font-semibold leading-[22px] text-[#171717] truncate">
-              Danh sách EPC
-            </h1>
-            <p className="text-[12px] text-[#737373] truncate">
-              {group.skuCode}
-            </p>
-          </div>
-        </header>
-
-        <div className="flex-1 px-[16px] py-[16px] space-y-[14px]">
-          {/* Green Summary Card */}
-          <div className="rounded-[16px] border border-[#B9F8CF] bg-white p-[16px]">
-            <div className="flex items-start justify-between gap-[10px]">
-              <div className="min-w-0">
-                <p className="text-[15px] font-semibold text-[#171717] truncate">
-                  {group.skuCode}
-                </p>
-                <p className="text-[12px] text-[#525252] truncate mt-[2px]">
-                  {group.productName}
-                </p>
-              </div>
-              <span className="shrink-0 inline-flex items-center px-[10px] py-[4px] rounded-[8px] bg-[#DCFCE7] text-[#008236] text-[12px] font-semibold">
-                Đủ
-              </span>
-            </div>
-            <p className="mt-[10px] pt-[10px] border-t border-[#F5F5F5] text-[13px] text-[#525252] tabular-nums">
-              Dự kiến:{' '}
-              <strong className="text-[#171717]">{expectedCount}</strong> • Thực
-              tế: <strong className="text-[#008236]">{actualCount}</strong>
-            </p>
-          </div>
-
-          <h2 className="text-[15px] font-semibold text-[#171717] tabular-nums">
-            Danh sách EPC đủ ({group.validObservedEpcs.length})
-          </h2>
-
-          {/* Search Input */}
-          <div className="relative">
-            <Search
-              size={16}
-              className="absolute left-[12px] top-1/2 -translate-y-1/2 text-[#737373] pointer-events-none"
-              aria-hidden="true"
-            />
-            <input
-              type="text"
-              value={matchedSearchQuery}
-              onChange={(e) => setMatchedSearchQuery(e.target.value)}
-              placeholder="Tìm kiếm EPC"
-              className="w-full h-[42px] pl-[36px] pr-[12px] rounded-[12px] border border-[#D4D4D4] bg-white text-[14px] text-[#171717] placeholder:text-[#A3A3A3] focus:outline-none focus:border-[#171717]"
-            />
-          </div>
-
-          {/* Matched Rows */}
-          {filteredMatched.length === 0 ? (
-            <div className="rounded-[14px] border border-dashed border-[#D4D4D4] bg-white py-[28px] px-[16px] text-center text-[13px] text-[#737373]">
-              Không tìm thấy EPC phù hợp với từ khóa.
-            </div>
-          ) : (
-            <div className="space-y-[8px]">
-              {filteredMatched.map((epc, idx) => (
+            <div className="p-[14px] space-y-[12px]">
+              {/* Contextual Tab Info / Warning Banner */}
+              {activeDescriptor.bannerText && (
                 <div
-                  key={epc.epcCode}
-                  className={`rounded-[12px] border bg-white px-[14px] py-[12px] space-y-[6px] ${
-                    epc.currentStateInconsistent
-                      ? 'border-[#FEE685]'
-                      : 'border-[#B9F8CF]'
+                  role="note"
+                  className={`rounded-[10px] border px-[12px] py-[9px] flex items-start gap-[8px] text-[12px] leading-[17px] ${
+                    activeDescriptor.bannerTone === 'WARNING'
+                      ? 'border-[#FEE685] bg-[#FFFBEB] text-[#BB4D00]'
+                      : 'border-[#BEDBFF] bg-[#EFF6FF] text-[#1C398E]'
                   }`}
                 >
-                  <div className="flex items-center gap-[10px]">
-                    <span className="w-[26px] h-[26px] rounded-[8px] bg-[#DCFCE7] text-[#008236] text-[12px] font-semibold flex items-center justify-center shrink-0 tabular-nums">
-                      {formatTwoDigits(idx + 1)}
-                    </span>
-                    <p className="font-mono text-[13px] font-medium text-[#171717] break-all">
-                      {epc.epcCode}
-                    </p>
-                  </div>
-                  {epc.currentStateInconsistent && epc.currentStateWarning && (
-                    <p className="pl-[36px] text-[12px] leading-[17px] text-[#BB4D00]">
-                      {epc.currentStateWarning}
-                    </p>
+                  {activeDescriptor.bannerTone === 'WARNING' ? (
+                    <AlertTriangle
+                      size={15}
+                      className="shrink-0 mt-[2px] text-[#BB4D00]"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <Info
+                      size={15}
+                      className="shrink-0 mt-[2px] text-[#1447E6]"
+                      aria-hidden="true"
+                    />
                   )}
+                  <span>{activeDescriptor.bannerText}</span>
                 </div>
-              ))}
-            </div>
-          )}
-        </div>
+              )}
 
-        <footer className="sticky bottom-0 z-10 bg-white border-t border-[#E5E5E5] px-[16px] py-[12px]">
-          <button
-            type="button"
-            onClick={handleClose}
-            className="w-full h-[46px] rounded-[12px] border border-[#D4D4D4] bg-white text-[#171717] text-[15px] font-medium hover:bg-[#F5F5F5] cursor-pointer"
-          >
-            Đóng
-          </button>
-        </footer>
-      </div>
-      </MobileAppShell>
-    );
-  }
-
-  // =========================================================================
-  // MODE 4: SHORTAGE SKU EPC DETAIL (2459:945 & 2459:1036)
-  // =========================================================================
-  if (group.discrepancyKind === 'SHORTAGE') {
-    return (
-      <MobileAppShell
-        screenId="P5_EPC_DETAIL_SHORTAGE"
-        sourceNodeId={shortageTab === 'MISSING' ? '2459:1036' : '2459:945'}
-      >
-        <div className="min-h-screen bg-[#F5F5F5] flex flex-col">
-        <header className="sticky top-0 z-10 bg-white border-b border-[#E5E5E5] px-[16px] py-[10px] flex items-center gap-[12px]">
-          <button
-            type="button"
-            onClick={handleClose}
-            aria-label="Quay lại"
-            className="w-[36px] h-[36px] -ml-[6px] rounded-[10px] flex items-center justify-center text-[#171717] hover:bg-[#F5F5F5] cursor-pointer shrink-0"
-          >
-            <ArrowLeft size={20} />
-          </button>
-          <div className="min-w-0">
-            <h1 className="text-[17px] font-semibold leading-[22px] text-[#171717] truncate">
-              Danh sách EPC
-            </h1>
-            <p className="text-[12px] text-[#737373] truncate">
-              {group.skuCode}
-            </p>
-          </div>
-        </header>
-
-        <div className="flex-1 px-[16px] py-[16px] space-y-[14px]">
-          {/* Amber Summary Card */}
-          <div className="rounded-[16px] border border-[#FEE685] bg-[#FFFBEB] p-[16px]">
-            <div className="flex items-start justify-between gap-[10px]">
-              <div className="min-w-0">
-                <p className="text-[15px] font-semibold text-[#171717] truncate">
-                  {group.skuCode}
-                </p>
-                <p className="text-[12px] text-[#525252] truncate mt-[2px]">
-                  {group.productName}
-                </p>
-              </div>
-              <span className="shrink-0 inline-flex items-center px-[10px] py-[4px] rounded-[8px] bg-white border border-[#FEE685] text-[#BB4D00] text-[12px] font-semibold tabular-nums">
-                Thiếu: {missingEpcs.length} EPC
-              </span>
-            </div>
-
-            <p className="mt-[10px] pt-[10px] border-t border-[#FEE685]/70 text-[13px] text-[#525252] tabular-nums">
-              Dự kiến:{' '}
-              <strong className="text-[#171717]">{expectedCount}</strong> • Thực
-              tế: <strong className="text-[#008236]">{actualCount}</strong>
-            </p>
-
-            {group.pendingMarkLostCount > 0 && (
-              <div className="mt-[10px] rounded-[10px] border border-[#BEDBFF] bg-[#EFF6FF] px-[12px] py-[8px] flex items-start gap-[6px] text-[12px] leading-[17px] text-[#1C398E]">
-                <Info
-                  size={14}
-                  className="shrink-0 mt-[2px] text-[#1447E6]"
-                  aria-hidden="true"
+              {/* Global R2.2 + R2.4 + R2.6 Search Bar with QR & Sort/Filter */}
+              {activeDescriptor.items.length > 0 && (
+                <EpcListSearchBar
+                  value={searchQuery}
+                  onChange={setManualSearchQuery}
+                  searchMode={searchMode}
+                  onQrScanResult={applyQrSearchResult}
+                  qrCandidates={comparisonQrCandidates}
+                  qrContextLabel={`${group.skuCode} — ${activeDescriptor.label}`}
+                  onQrScannerOpenChange={setQrModalOpen}
+                  openQrTrigger={qrOpenToken}
+                  totalCount={activeDescriptor.items.length}
+                  filteredCount={filteredRows.length}
+                  onOpenSortFilter={() => setSortFilterSheetOpen(true)}
+                  activeSortFilterCount={activeSortFilterCount}
+                  sortFilterActiveLabel={formatActiveEpcSortLabel(sortKey)}
+                  onResetSortFilter={resetSortAndFilters}
                 />
-                <span>
-                  {group.pendingMarkLostCount} EPC &ldquo;Active&rdquo; &amp; ở
-                  vị trí cũ sẽ &ldquo;Mất&rdquo; khi gửi duyệt
-                </span>
-              </div>
-            )}
+              )}
 
-            {group.staleStateMissingCount > 0 && (
-              <div className="mt-[8px] rounded-[10px] border border-[#FEE685] bg-white px-[12px] py-[8px] flex items-start gap-[6px] text-[12px] leading-[17px] text-[#BB4D00]">
-                <AlertTriangle
-                  size={14}
-                  className="shrink-0 mt-[2px] text-[#BB4D00]"
-                  aria-hidden="true"
+              {/* R2.5 Editable Valid EPC Selection Bar (ACTUAL / EXCESS in DRAFT only) */}
+              {canBulkRemoveValidEpcs && (
+                <EpcBulkSelectionBar
+                  variant="valid"
+                  visibleCount={visibleValidCodes.length}
+                  selectedCount={selectedValidVisibleCount}
+                  selectAllState={validSelectAllState}
+                  onToggleSelectAll={handleToggleValidAll}
+                  onRequestBulkDelete={() =>
+                    setBulkValidRemoveConfirmOpen(true)
+                  }
+                  hideInlineDeleteButton
                 />
-                <span>
-                  {group.staleStateMissingCount} EPC thiếu đã thay đổi trạng
-                  thái/vị trí sau Snapshot — không đề xuất đánh dấu Mất.
-                </span>
-              </div>
-            )}
+              )}
+
+              {/* EPC List or Truthful Empty State */}
+              {activeDescriptor.items.length === 0 ? (
+                <div className="rounded-[12px] border border-dashed border-[#D4D4D4] bg-[#FAFAFA] px-[16px] py-[28px] text-center">
+                  <p className="text-[13px] font-medium text-[#525252]">
+                    {activeDescriptor.emptyMessage}
+                  </p>
+                </div>
+              ) : filteredRows.length === 0 && hasFilterOrSearch ? (
+                <EpcSearchEmptyState
+                  onClearSearch={() => {
+                    clearSearch();
+                    resetSortAndFilters();
+                  }}
+                  onRescanQr={requestOpenQrScanner}
+                  activeTabLabel={activeDescriptor.label}
+                  siblingTabHint={
+                    siblingTabMatch
+                      ? {
+                          tabLabel: siblingTabMatch.tabLabel,
+                          matchCount: siblingTabMatch.matchCount,
+                          onSwitchTab: () =>
+                            setActiveComparisonTab(
+                              siblingTabMatch.tabId as StocktakeComparisonTabKey
+                            ),
+                        }
+                      : null
+                  }
+                />
+              ) : (
+                <div className="space-y-[8px]">
+                  {filteredRows.map(({ item: row, sequenceLabel }) => {
+                    const isChecked =
+                      canBulkRemoveValidEpcs &&
+                      selectedValidIds.has(row.epcCode);
+                    return (
+                      <div
+                        key={row.rowKey}
+                        className={`rounded-[12px] border ${
+                          isChecked
+                            ? 'border-[#155DFC] bg-[#F8FAFF]'
+                            : `${getComparisonRowBorderClasses(
+                                activeDescriptor.key,
+                                row.isStaleOrConflict
+                              )} bg-white`
+                        } px-[12px] py-[11px] flex items-start gap-[8px]`}
+                      >
+                        {canBulkRemoveValidEpcs && (
+                          <EpcSelectionCheckbox
+                            checked={isChecked}
+                            onChange={() => handleToggleValidOne(row.epcCode)}
+                            ariaLabel={`Chọn EPC hợp lệ ${row.epcCode}`}
+                          />
+                        )}
+                        <div className="min-w-0 flex-1 space-y-[5px]">
+                          <div className="flex items-start justify-between gap-[8px]">
+                            <div className="flex items-center gap-[6px] min-w-0 flex-1 pt-[2px]">
+                              <EpcSequenceBadge label={sequenceLabel} />
+                              <p className="font-mono text-[13px] font-semibold text-[#171717] break-all min-w-0">
+                                {row.epcCode}
+                              </p>
+                            </div>
+                            <EpcCopyButton
+                              epcCode={row.epcCode}
+                              onCopyFeedback={showFeedback}
+                            />
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-[6px]">
+                            <span
+                              className={`inline-flex items-center px-[8px] py-[2px] rounded-[6px] text-[11px] font-semibold ${getComparisonStatusBadgeClasses(
+                                row.statusBadgeTone
+                              )}`}
+                            >
+                              {row.statusBadgeLabel}
+                            </span>
+                            {row.secondaryMeta && (
+                              <span className="text-[11px] text-[#525252] break-words">
+                                {row.secondaryMeta}
+                              </span>
+                            )}
+                          </div>
+
+                          {row.detailNote && (
+                            <p
+                              className={`text-[12px] leading-[17px] ${
+                                row.isStaleOrConflict
+                                  ? 'text-[#BB4D00]'
+                                  : activeDescriptor.key === 'EXCESS'
+                                    ? 'text-[#9A3412]'
+                                    : 'text-[#525252]'
+                              }`}
+                            >
+                              {row.detailNote}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
-
-          <h2 className="text-[15px] font-semibold text-[#171717]">
-            Danh sách EPCs (Thực tế/Thiếu)
-          </h2>
-
-          {/* 2 Tabs: Thực tế / Thiếu */}
-          <div className="grid grid-cols-2 gap-[8px] rounded-[12px] bg-[#E5E5E5]/70 p-[4px]">
-            <button
-              type="button"
-              onClick={() => setShortageTab('ACTUAL')}
-              className={`h-[38px] rounded-[10px] text-[13px] font-semibold transition-colors cursor-pointer tabular-nums ${
-                shortageTab === 'ACTUAL'
-                  ? 'bg-white text-[#171717] shadow-xs'
-                  : 'text-[#525252]'
-              }`}
-            >
-              Thực tế ({actualCount})
-            </button>
-            <button
-              type="button"
-              onClick={() => setShortageTab('MISSING')}
-              className={`h-[38px] rounded-[10px] text-[13px] font-semibold transition-colors cursor-pointer tabular-nums ${
-                shortageTab === 'MISSING'
-                  ? 'bg-white text-[#BB4D00] shadow-xs'
-                  : 'text-[#525252]'
-              }`}
-            >
-              Thiếu ({missingEpcs.length})
-            </button>
-          </div>
-
-          {shortageTab === 'ACTUAL' ? (
-            group.validObservedEpcs.length === 0 ? (
-              <div className="rounded-[14px] border border-dashed border-[#D4D4D4] bg-white py-[28px] px-[16px] text-center text-[13px] text-[#737373]">
-                Chưa quét được EPC thực tế nào cho SKU này.
-              </div>
-            ) : (
-              <div className="space-y-[8px]">
-                {group.validObservedEpcs.map((epc, idx) => (
-                  <div
-                    key={epc.epcCode}
-                    className={`rounded-[12px] border bg-white px-[14px] py-[12px] space-y-[6px] ${
-                      epc.currentStateInconsistent
-                        ? 'border-[#FEE685]'
-                        : 'border-[#E5E5E5]'
-                    }`}
-                  >
-                    <div className="flex items-center gap-[10px]">
-                      <span className="w-[26px] h-[26px] rounded-[8px] bg-[#DCFCE7] text-[#008236] text-[12px] font-semibold flex items-center justify-center shrink-0 tabular-nums">
-                        {formatTwoDigits(idx + 1)}
-                      </span>
-                      <p className="font-mono text-[13px] font-medium text-[#171717] break-all">
-                        {epc.epcCode}
-                      </p>
-                    </div>
-                    {epc.currentStateInconsistent && epc.currentStateWarning && (
-                      <p className="pl-[36px] text-[12px] leading-[17px] text-[#BB4D00]">
-                        {epc.currentStateWarning}
-                      </p>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )
-          ) : (
-            <>
-              <div className="space-y-[8px]">
-                {missingEpcs.map((epc, idx) => (
-                  <div
-                    key={epc.epcId}
-                    className="rounded-[12px] border border-[#FEE685] bg-white px-[14px] py-[12px] flex items-center gap-[10px]"
-                  >
-                    <span className="w-[26px] h-[26px] rounded-[8px] bg-[#FFFBEB] text-[#BB4D00] text-[12px] font-semibold flex items-center justify-center shrink-0 tabular-nums">
-                      {formatTwoDigits(idx + 1)}
-                    </span>
-                    <p className="font-mono text-[13px] font-medium text-[#171717] break-all">
-                      {epc.epcCode}
-                    </p>
-                  </div>
-                ))}
-              </div>
-
-              <div className="rounded-[12px] border border-[#BEDBFF] bg-[#EFF6FF] px-[14px] py-[10px] flex items-start gap-[8px] text-[12px] leading-[18px] text-[#1C398E]">
-                <Info size={15} className="shrink-0 mt-[2px] text-[#1447E6]" />
-                <span>
-                  Dữ liệu Snapshot tồn kho dự kiến trong các vị trí đã chọn
-                </span>
-              </div>
-            </>
-          )}
         </div>
 
-        <footer className="sticky bottom-0 z-10 bg-white border-t border-[#E5E5E5] px-[16px] py-[12px]">
-          <button
-            type="button"
-            onClick={handleClose}
-            className="w-full h-[46px] rounded-[12px] border border-[#D4D4D4] bg-white text-[#171717] text-[15px] font-medium hover:bg-[#F5F5F5] cursor-pointer"
-          >
-            Đóng
-          </button>
-        </footer>
+        <GlobalFloatingActionMenu
+          actions={[
+            ...(canBulkRemoveValidEpcs && selectedValidVisibleCount > 0
+              ? [
+                  {
+                    id: 'remove-selected-valid',
+                    label: `Xóa đã chọn (${selectedValidVisibleCount})`,
+                    tone: 'danger' as const,
+                    icon: <Trash2 size={17} aria-hidden="true" />,
+                    onClick: () => setBulkValidRemoveConfirmOpen(true),
+                  } satisfies GlobalFloatingActionItem,
+                ]
+              : []),
+            {
+              id: 'close',
+              label: 'Đóng',
+              tone: 'neutral',
+              icon: <X size={17} aria-hidden="true" />,
+              onClick: handleClose,
+            },
+          ]}
+          selectionBadgeCount={
+            canBulkRemoveValidEpcs ? selectedValidVisibleCount : 0
+          }
+          hidden={qrModalOpen || bulkValidRemoveConfirmOpen || sortFilterSheetOpen}
+        />
+
+        <EpcSortFilterSheet
+          open={sortFilterSheetOpen}
+          onClose={() => setSortFilterSheetOpen(false)}
+          sortOptions={comparisonSortOptions}
+          filterGroups={comparisonFilterGroups}
+          appliedSortKey={sortKey}
+          appliedFilters={filters}
+          onApply={applySortAndFilters}
+        />
+
+        <EpcValidBulkRemoveConfirmationDialog
+          open={bulkValidRemoveConfirmOpen}
+          selectedCount={selectedValidVisibleCount}
+          bodyText={`Bạn có chắc muốn xóa ${selectedValidVisibleCount} EPC hợp lệ khỏi kết quả kiểm kê hiện tại không?`}
+          subNote="Hệ thống sẽ giữ nguyên Snapshot dự kiến và tính lại chênh lệch (Thiếu/Dư). Không xóa EPC khỏi dữ liệu gốc và không đánh dấu Mất EPC."
+          onCancel={() => setBulkValidRemoveConfirmOpen(false)}
+          onConfirm={handleConfirmValidBulkRemove}
+        />
       </div>
-      </MobileAppShell>
-    );
-  }
-
-  // =========================================================================
-  // MODE 5: EXCESS SKU EPC DETAIL (2459:1102)
-  // =========================================================================
-  if (group.discrepancyKind === 'EXCESS') {
-    const matchedEpcs = group.validObservedEpcs.filter(
-      (e) => !(e.epcId && excessSet.has(e.epcId))
-    );
-
-    return (
-      <MobileAppShell screenId="P5_EPC_DETAIL_EXCESS" sourceNodeId="2459:1102">
-        <div className="min-h-screen bg-[#F5F5F5] flex flex-col">
-        <header className="sticky top-0 z-10 bg-white border-b border-[#E5E5E5] px-[16px] py-[10px] flex items-center gap-[12px]">
-          <button
-            type="button"
-            onClick={handleClose}
-            aria-label="Quay lại"
-            className="w-[36px] h-[36px] -ml-[6px] rounded-[10px] flex items-center justify-center text-[#171717] hover:bg-[#F5F5F5] cursor-pointer shrink-0"
-          >
-            <ArrowLeft size={20} />
-          </button>
-          <div className="min-w-0">
-            <h1 className="text-[17px] font-semibold leading-[22px] text-[#171717] truncate">
-              Danh sách EPC
-            </h1>
-            <p className="text-[12px] text-[#737373] truncate">
-              {group.skuCode}
-            </p>
-          </div>
-        </header>
-
-        <div className="flex-1 px-[16px] py-[16px] space-y-[14px]">
-          {/* Orange Summary Card */}
-          <div className="rounded-[16px] border border-[#FFD6A8] bg-[#FFF7ED] p-[16px]">
-            <div className="flex items-start justify-between gap-[10px]">
-              <div className="min-w-0">
-                <p className="text-[15px] font-semibold text-[#171717] truncate">
-                  {group.skuCode}
-                </p>
-                <p className="text-[12px] text-[#525252] truncate mt-[2px]">
-                  {group.productName}
-                </p>
-              </div>
-              <span className="shrink-0 inline-flex items-center px-[10px] py-[4px] rounded-[8px] bg-white border border-[#FFD6A8] text-[#CA3500] text-[12px] font-semibold tabular-nums">
-                Dư: {excessEpcs.length} EPC
-              </span>
-            </div>
-
-            <p className="mt-[10px] pt-[10px] border-t border-[#FFD6A8]/70 text-[13px] text-[#525252] tabular-nums">
-              Dự kiến:{' '}
-              <strong className="text-[#171717]">{expectedCount}</strong> • Thực
-              tế: <strong className="text-[#008236]">{actualCount}</strong>
-            </p>
-          </div>
-
-          <h2 className="text-[15px] font-semibold text-[#171717] tabular-nums">
-            Danh sách EPC dư ({excessEpcs.length})
-          </h2>
-
-          <div className="space-y-[8px]">
-            {excessEpcs.map((epc, idx) => (
-              <div
-                key={epc.epcCode}
-                className="rounded-[12px] border border-[#FFD6A8] bg-white px-[14px] py-[12px] space-y-[4px]"
-              >
-                <div className="flex items-center gap-[10px]">
-                  <span className="w-[26px] h-[26px] rounded-[8px] bg-[#FFF7ED] text-[#CA3500] text-[12px] font-semibold flex items-center justify-center shrink-0 tabular-nums">
-                    {formatTwoDigits(idx + 1)}
-                  </span>
-                  <p className="font-mono text-[13px] font-semibold text-[#171717] break-all">
-                    {epc.epcCode}
-                  </p>
-                </div>
-                <p className="pl-[36px] text-[12px] leading-[17px] text-[#1C398E]">
-                  {getExcessOutcomeReason(epc)}
-                </p>
-              </div>
-            ))}
-          </div>
-
-          {matchedEpcs.length > 0 && (
-            <div className="pt-[6px] space-y-[8px]">
-              <h3 className="text-[14px] font-semibold text-[#525252] tabular-nums">
-                EPC khớp dự kiến ({matchedEpcs.length})
-              </h3>
-              {matchedEpcs.map((epc, idx) => (
-                <div
-                  key={epc.epcCode}
-                  className={`rounded-[12px] border bg-white px-[14px] py-[10px] space-y-[6px] ${
-                    epc.currentStateInconsistent
-                      ? 'border-[#FEE685]'
-                      : 'border-[#E5E5E5]'
-                  }`}
-                >
-                  <div className="flex items-center gap-[10px]">
-                    <span className="w-[24px] h-[24px] rounded-[6px] bg-[#DCFCE7] text-[#008236] text-[11px] font-semibold flex items-center justify-center shrink-0 tabular-nums">
-                      {formatTwoDigits(idx + 1)}
-                    </span>
-                    <p className="font-mono text-[13px] text-[#171717] break-all">
-                      {epc.epcCode}
-                    </p>
-                  </div>
-                  {epc.currentStateInconsistent && epc.currentStateWarning && (
-                    <p className="pl-[34px] text-[12px] leading-[17px] text-[#BB4D00]">
-                      {epc.currentStateWarning}
-                    </p>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-
-        <footer className="sticky bottom-0 z-10 bg-white border-t border-[#E5E5E5] px-[16px] py-[12px]">
-          <button
-            type="button"
-            onClick={handleClose}
-            className="w-full h-[46px] rounded-[12px] border border-[#D4D4D4] bg-white text-[#171717] text-[15px] font-medium hover:bg-[#F5F5F5] cursor-pointer"
-          >
-            Đóng
-          </button>
-        </footer>
-      </div>
-      </MobileAppShell>
-    );
-  }
-
-  // =========================================================================
-  // MODE 6: MIXED_DISCREPANCY (both missing and excess by EPC identity — never net to zero!)
-  // =========================================================================
-  return (
-    <MobileAppShell screenId="P5_EPC_DETAIL_MIXED" sourceNodeId="2459:1102">
-      <div className="min-h-screen bg-[#F5F5F5] flex flex-col">
-      <header className="sticky top-0 z-10 bg-white border-b border-[#E5E5E5] px-[16px] py-[10px] flex items-center gap-[12px]">
-        <button
-          type="button"
-          onClick={handleClose}
-          aria-label="Quay lại"
-          className="w-[36px] h-[36px] -ml-[6px] rounded-[10px] flex items-center justify-center text-[#171717] hover:bg-[#F5F5F5] cursor-pointer shrink-0"
-        >
-          <ArrowLeft size={20} />
-        </button>
-        <div className="min-w-0">
-          <h1 className="text-[17px] font-semibold leading-[22px] text-[#171717] truncate">
-            Danh sách EPC
-          </h1>
-          <p className="text-[12px] text-[#737373] truncate">{group.skuCode}</p>
-        </div>
-      </header>
-
-      <div className="flex-1 px-[16px] py-[16px] space-y-[14px]">
-        <div className="rounded-[16px] border border-[#FFD6A8] bg-[#FFF7ED] p-[16px]">
-          <div className="flex items-start justify-between gap-[10px]">
-            <div className="min-w-0">
-              <p className="text-[15px] font-semibold text-[#171717] truncate">
-                {group.skuCode}
-              </p>
-              <p className="text-[12px] text-[#525252] truncate mt-[2px]">
-                {group.productName}
-              </p>
-            </div>
-            <span className="shrink-0 inline-flex items-center px-[10px] py-[4px] rounded-[8px] bg-white border border-[#FFD6A8] text-[#CA3500] text-[12px] font-semibold">
-              Dư &amp; Thiếu
-            </span>
-          </div>
-
-          <div className="mt-[10px] pt-[10px] border-t border-[#FFD6A8]/70 grid grid-cols-4 gap-[6px] text-center text-[12px]">
-            <div>
-              <p className="text-[#737373]">Dự kiến</p>
-              <p className="font-bold text-[#171717] tabular-nums">
-                {expectedCount}
-              </p>
-            </div>
-            <div>
-              <p className="text-[#737373]">Thực tế</p>
-              <p className="font-bold text-[#008236] tabular-nums">
-                {actualCount}
-              </p>
-            </div>
-            <div>
-              <p className="text-[#BB4D00]">Thiếu</p>
-              <p className="font-bold text-[#BB4D00] tabular-nums">
-                {missingEpcs.length}
-              </p>
-            </div>
-            <div>
-              <p className="text-[#CA3500]">Dư</p>
-              <p className="font-bold text-[#CA3500] tabular-nums">
-                {excessEpcs.length}
-              </p>
-            </div>
-          </div>
-        </div>
-
-        {/* 3 Tabs: Thực tế / Thiếu / Dư */}
-        <div className="grid grid-cols-3 gap-[6px] rounded-[12px] bg-[#E5E5E5]/70 p-[4px]">
-          <button
-            type="button"
-            onClick={() => setMixedTab('ACTUAL')}
-            className={`h-[36px] rounded-[10px] text-[12px] font-semibold transition-colors cursor-pointer tabular-nums ${
-              mixedTab === 'ACTUAL'
-                ? 'bg-white text-[#171717] shadow-xs'
-                : 'text-[#525252]'
-            }`}
-          >
-            Thực tế ({actualCount})
-          </button>
-          <button
-            type="button"
-            onClick={() => setMixedTab('MISSING')}
-            className={`h-[36px] rounded-[10px] text-[12px] font-semibold transition-colors cursor-pointer tabular-nums ${
-              mixedTab === 'MISSING'
-                ? 'bg-white text-[#BB4D00] shadow-xs'
-                : 'text-[#525252]'
-            }`}
-          >
-            Thiếu ({missingEpcs.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setMixedTab('EXCESS')}
-            className={`h-[36px] rounded-[10px] text-[12px] font-semibold transition-colors cursor-pointer tabular-nums ${
-              mixedTab === 'EXCESS'
-                ? 'bg-white text-[#CA3500] shadow-xs'
-                : 'text-[#525252]'
-            }`}
-          >
-            Dư ({excessEpcs.length})
-          </button>
-        </div>
-
-        {mixedTab === 'ACTUAL' && (
-          <div className="space-y-[8px]">
-            {group.validObservedEpcs.map((epc, idx) => (
-              <div
-                key={epc.epcCode}
-                className={`rounded-[12px] border bg-white px-[14px] py-[12px] space-y-[6px] ${
-                  epc.currentStateInconsistent
-                    ? 'border-[#FEE685]'
-                    : 'border-[#E5E5E5]'
-                }`}
-              >
-                <div className="flex items-center gap-[10px]">
-                  <span className="w-[26px] h-[26px] rounded-[8px] bg-[#DCFCE7] text-[#008236] text-[12px] font-semibold flex items-center justify-center shrink-0 tabular-nums">
-                    {formatTwoDigits(idx + 1)}
-                  </span>
-                  <p className="font-mono text-[13px] font-medium text-[#171717] break-all">
-                    {epc.epcCode}
-                  </p>
-                </div>
-                {epc.currentStateInconsistent && epc.currentStateWarning && (
-                  <p className="pl-[36px] text-[12px] leading-[17px] text-[#BB4D00]">
-                    {epc.currentStateWarning}
-                  </p>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-
-        {mixedTab === 'MISSING' && (
-          <>
-            <div className="space-y-[8px]">
-              {missingEpcs.map((epc, idx) => (
-                <div
-                  key={epc.epcId}
-                  className="rounded-[12px] border border-[#FEE685] bg-white px-[14px] py-[12px] flex items-center gap-[10px]"
-                >
-                  <span className="w-[26px] h-[26px] rounded-[8px] bg-[#FFFBEB] text-[#BB4D00] text-[12px] font-semibold flex items-center justify-center shrink-0 tabular-nums">
-                    {formatTwoDigits(idx + 1)}
-                  </span>
-                  <p className="font-mono text-[13px] font-medium text-[#171717] break-all">
-                    {epc.epcCode}
-                  </p>
-                </div>
-              ))}
-            </div>
-            <div className="rounded-[12px] border border-[#BEDBFF] bg-[#EFF6FF] px-[14px] py-[10px] flex items-start gap-[8px] text-[12px] leading-[18px] text-[#1C398E]">
-              <Info size={15} className="shrink-0 mt-[2px] text-[#1447E6]" />
-              <span>
-                Dữ liệu Snapshot tồn kho dự kiến trong các vị trí đã chọn
-              </span>
-            </div>
-          </>
-        )}
-
-        {mixedTab === 'EXCESS' && (
-          <div className="space-y-[8px]">
-            {excessEpcs.map((epc, idx) => (
-              <div
-                key={epc.epcCode}
-                className="rounded-[12px] border border-[#FFD6A8] bg-white px-[14px] py-[12px] space-y-[4px]"
-              >
-                <div className="flex items-center gap-[10px]">
-                  <span className="w-[26px] h-[26px] rounded-[8px] bg-[#FFF7ED] text-[#CA3500] text-[12px] font-semibold flex items-center justify-center shrink-0 tabular-nums">
-                    {formatTwoDigits(idx + 1)}
-                  </span>
-                  <p className="font-mono text-[13px] font-semibold text-[#171717] break-all">
-                    {epc.epcCode}
-                  </p>
-                </div>
-                <p className="pl-[36px] text-[12px] leading-[17px] text-[#1C398E]">
-                  {getExcessOutcomeReason(epc)}
-                </p>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      <footer className="sticky bottom-0 z-10 bg-white border-t border-[#E5E5E5] px-[16px] py-[12px]">
-        <button
-          type="button"
-          onClick={handleClose}
-          className="w-full h-[46px] rounded-[12px] border border-[#D4D4D4] bg-white text-[#171717] text-[15px] font-medium hover:bg-[#F5F5F5] cursor-pointer"
-        >
-          Đóng
-        </button>
-      </footer>
-    </div>
     </MobileAppShell>
   );
 };

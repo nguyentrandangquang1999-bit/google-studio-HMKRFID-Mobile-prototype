@@ -1,14 +1,26 @@
 import {
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Loader2,
   Pause,
   Play,
   ScanLine,
+  X as CloseIcon,
 } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import {
+  EpcCopyButton,
+  EpcInlineFeedbackToast,
+  EpcListSearchBar,
+  EpcSearchEmptyState,
+  EpcSequenceBadge,
+  useEpcFeedbackToast,
+  useEpcSearchState,
+} from '../../../components/shared/EpcListStandardControls';
+import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
 import { StocktakeStatus } from '../../../domain/models/stocktake';
 import {
@@ -16,6 +28,10 @@ import {
   ScanSessionState,
 } from '../../../services/scanner/scannerContracts';
 import { scanSimulationService } from '../../../services/scanner/scanSimulationService';
+import {
+  formatEpcSequenceNumber,
+  normalizeEpcSearchQuery,
+} from '../../../services/utils/epcListUtils';
 import { TransferConfirmationDialog } from '../../transfer-out/components/TransferConfirmationDialog';
 import { ScannerQueueController } from '../../transfer-out/services/scannerQueueController';
 import { P5_ROUTE_PATHS } from '../p5Routes';
@@ -23,7 +39,6 @@ import {
   buildP5ScanScenarios,
   P5ScanScenarioId,
 } from '../services/stocktakeFixtureProvider';
-import { formatTwoDigits } from '../services/stocktakeSelectors';
 import {
   StocktakeDuplicateConflictItem,
   StocktakeDuplicateResolution,
@@ -94,6 +109,17 @@ export const StocktakeRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
   >([]);
   const [demoPanelOpen, setDemoPanelOpen] = useState<boolean>(false);
   const [manualEpcInput, setManualEpcInput] = useState<string>('');
+  const {
+    searchQuery,
+    searchMode,
+    setManualSearchQuery,
+    applyQrSearchResult,
+    clearSearch,
+    qrOpenToken,
+    requestOpenQrScanner,
+  } = useEpcSearchState('');
+  const [qrModalOpen, setQrModalOpen] = useState(false);
+  const { feedback, showFeedback } = useEpcFeedbackToast();
 
   const sessionIdRef = useRef<string | null>(null);
   const queueRef = useRef<ScannerQueueController | null>(null);
@@ -676,6 +702,8 @@ export const StocktakeRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
             Danh sách EPC ({uniqueCount})
           </h2>
 
+          <EpcInlineFeedbackToast feedback={feedback} />
+
           {uniqueCount === 0 ? (
             <div className="rounded-[12px] border border-[#E5E7EB] bg-white px-[16px] py-[32px] flex flex-col items-center text-center">
               <ScanLine
@@ -691,62 +719,111 @@ export const StocktakeRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
                 Hãy nhấn &ldquo;Bắt đầu quét&rdquo; bạn nha
               </p>
             </div>
-          ) : (
-            <div className="space-y-[8px]">
-              {capturedEntries.map((entry) => (
-                <div
-                  key={entry.epcCode}
-                  className="rounded-[10px] border border-[#E5E7EB] bg-white px-[16px] py-[12px] flex items-center justify-between gap-[10px]"
-                >
-                  <div className="min-w-0">
-                    <p className="text-[14px] font-semibold text-[#101828] font-mono truncate">
-                      {entry.epcCode}
-                    </p>
-                    {entry.skuCode && (
-                      <p className="mt-[2px] text-[12px] text-[#6A7282] truncate">
-                        {entry.skuCode}
-                      </p>
-                    )}
+          ) : (() => {
+            const norm = normalizeEpcSearchQuery(searchQuery);
+            const filteredEntries = norm
+              ? capturedEntries.filter((entry) => {
+                  const code = entry.epcCode.trim().toLowerCase();
+                  return searchMode === 'EXACT'
+                    ? code === norm
+                    : code.includes(norm);
+                })
+              : capturedEntries;
+            const qrCandidates = capturedEntries.slice(0, 6).map((e) => ({
+              epcCode: e.epcCode,
+              tabLabel: 'Đã quét',
+            }));
+            return (
+              <>
+                <EpcListSearchBar
+                  value={searchQuery}
+                  onChange={setManualSearchQuery}
+                  searchMode={searchMode}
+                  onQrScanResult={applyQrSearchResult}
+                  qrCandidates={qrCandidates}
+                  qrContextLabel="Danh sách EPC đang quét kiểm kê"
+                  onQrScannerOpenChange={setQrModalOpen}
+                  openQrTrigger={qrOpenToken}
+                  totalCount={uniqueCount}
+                  filteredCount={filteredEntries.length}
+                />
+
+                {filteredEntries.length === 0 && norm ? (
+                  <EpcSearchEmptyState
+                    onClearSearch={clearSearch}
+                    onRescanQr={requestOpenQrScanner}
+                  />
+                ) : (
+                  <div className="space-y-[8px]">
+                    {filteredEntries.map((entry) => (
+                      <div
+                        key={entry.epcCode}
+                        className="rounded-[10px] border border-[#E5E7EB] bg-white px-[12px] py-[10px] flex items-center gap-[8px]"
+                      >
+                        <EpcSequenceBadge
+                          label={formatEpcSequenceNumber(entry.sequenceNumber)}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <p className="text-[13px] font-semibold text-[#101828] font-mono break-all">
+                            {entry.epcCode}
+                          </p>
+                          {entry.skuCode && (
+                            <p className="mt-[2px] text-[12px] text-[#6A7282] truncate">
+                              {entry.skuCode}
+                            </p>
+                          )}
+                        </div>
+                        <EpcCopyButton
+                          epcCode={entry.epcCode}
+                          onCopyFeedback={showFeedback}
+                        />
+                      </div>
+                    ))}
                   </div>
-                  <span className="shrink-0 px-[8px] py-[3px] rounded-[6px] bg-[#F3F4F6] text-[12px] font-semibold tabular-nums text-[#4A5565]">
-                    #{formatTwoDigits(entry.sequenceNumber)}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
+                )}
+              </>
+            );
+          })()}
         </section>
+        <div className="h-[72px]" aria-hidden="true" />
       </main>
 
-      {/* Sticky White Footer */}
-      <footer className="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-[440px] z-20 bg-white border-t border-[#E5E7EB] p-[16px] space-y-[8px]">
-        <button
-          type="button"
-          disabled={!canRecord}
-          onClick={handleRecordClick}
-          className={`w-full min-h-[42px] px-[16px] py-[8px] rounded-[8px] text-[14px] font-semibold transition-opacity ${
-            canRecord
-              ? 'bg-[#030213] hover:bg-[#1E2939] text-white cursor-pointer'
-              : 'bg-[#030213] opacity-40 text-white cursor-not-allowed'
-          }`}
-        >
-          {uniqueCount > 0
-            ? `Ghi nhận (${uniqueCount} EPC)`
-            : 'Ghi nhận & Phân tích'}
-        </button>
-        <button
-          type="button"
-          disabled={!canCancel}
-          onClick={handleRequestCancel}
-          className={`w-full min-h-[42px] px-[16px] py-[8px] rounded-[8px] border border-[#D1D5DC] bg-white text-[14px] font-semibold transition-opacity ${
-            canCancel
-              ? 'text-[#364153] hover:bg-[#F9FAFB] cursor-pointer'
-              : 'text-[#99A1AF] opacity-50 cursor-not-allowed'
-          }`}
-        >
-          Hủy
-        </button>
-      </footer>
+      {/* R2.4 Global Floating Action Menu (replaces stacked bottom footer; live scan controls remain direct) */}
+      <GlobalFloatingActionMenu
+        actions={[
+          {
+            id: 'p5-scan-record',
+            label:
+              uniqueCount > 0
+                ? `Ghi nhận (${uniqueCount} EPC)`
+                : 'Ghi nhận & Phân tích',
+            icon: <CheckCircle2 className="w-[17px] h-[17px]" />,
+            onClick: handleRecordClick,
+            variant: 'primary',
+            disabled: !canRecord,
+            disabledReason: !canRecord
+              ? scanState === ScanSessionState.SCANNING
+                ? 'Vui lòng dừng quét trước khi ghi nhận'
+                : 'Bắt đầu và dừng quét trước khi ghi nhận'
+              : undefined,
+          },
+          {
+            id: 'p5-scan-cancel',
+            label: 'Hủy',
+            icon: <CloseIcon className="w-[17px] h-[17px]" />,
+            onClick: handleRequestCancel,
+            variant: 'secondary',
+            disabled: !canCancel,
+          },
+        ]}
+        hidden={
+          analyzingLoading ||
+          zeroConfirmOpen ||
+          cancelConfirmOpen ||
+          pendingDuplicateConflicts.length > 0 ||
+          qrModalOpen
+        }
+      />
 
       {/* Analysis Loading Modal (Source 2459:686) */}
       {analyzingLoading && (

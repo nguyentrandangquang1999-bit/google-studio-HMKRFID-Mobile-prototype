@@ -1,4 +1,5 @@
 import {
+  CancelledReceivingAttemptRecord,
   deriveReceiptCodeFromTransferCode,
   DispatchedEpcHandoffItem,
   DispatchedNonRfidHandoffItem,
@@ -20,7 +21,11 @@ import {
 } from '../../transfer-out/services/transferSelectors';
 import { isValidP2Outcome } from './receivingValidation';
 
-export type ReceivingListStatusTab = 'ALL' | 'IN_TRANSIT' | 'COMPLETED';
+export type ReceivingListStatusTab =
+  | 'ALL'
+  | 'IN_TRANSIT'
+  | 'COMPLETED'
+  | 'CANCELLED';
 
 export type ReceivingResultTabKey = 'UNSCANNED' | 'VALID' | 'INVALID';
 
@@ -66,9 +71,11 @@ export interface ReceivingFilterValidationResult {
 
 export interface FilteredReceivingListResult {
   items: TransferDocument[];
+  cancelledAttempts: CancelledReceivingAttemptRecord[];
   allCount: number;
   inTransitCount: number;
   completedCount: number;
+  cancelledCount: number;
   activeFilterCount: number;
 }
 
@@ -99,6 +106,7 @@ export function getInboundTransfersForWarehouse(
         doc.destinationWarehouseId === destinationWarehouseId &&
         doc.transferOrigin !== 'AUTO_CORRECTION' &&
         doc.status !== TransferStatus.DRAFT &&
+        doc.status !== TransferStatus.CANCELLED &&
         doc.handoff !== null
     );
 }
@@ -228,6 +236,7 @@ export function filterInboundTransfers(
       doc.destinationWarehouseId !== destinationWarehouseId ||
       doc.transferOrigin === 'AUTO_CORRECTION' ||
       doc.status === TransferStatus.DRAFT ||
+      doc.status === TransferStatus.CANCELLED ||
       doc.handoff === null
     ) {
       return false;
@@ -312,24 +321,40 @@ export function filterInboundTransfers(
 
   let inTransitCount = 0;
   let completedCount = 0;
+  const allCancelledAttempts: CancelledReceivingAttemptRecord[] = [];
   for (const doc of matchedBeforeStatusTab) {
     if (doc.status === TransferStatus.IN_TRANSIT) inTransitCount += 1;
     if (doc.status === TransferStatus.COMPLETED) completedCount += 1;
+    if (doc.cancelledReceivingAttempts?.length) {
+      allCancelledAttempts.push(...doc.cancelledReceivingAttempts);
+    }
   }
+  allCancelledAttempts.sort(
+    (a, b) =>
+      new Date(b.cancelledAt).getTime() - new Date(a.cancelledAt).getTime()
+  );
 
   const items = matchedBeforeStatusTab.filter((doc) => {
     if (statusTab === 'IN_TRANSIT')
       return doc.status === TransferStatus.IN_TRANSIT;
     if (statusTab === 'COMPLETED')
       return doc.status === TransferStatus.COMPLETED;
+    if (statusTab === 'CANCELLED') return false;
     return true;
   });
 
+  const cancelledAttempts =
+    statusTab === 'ALL' || statusTab === 'CANCELLED'
+      ? allCancelledAttempts
+      : [];
+
   return {
     items,
-    allCount: matchedBeforeStatusTab.length,
+    cancelledAttempts,
+    allCount: matchedBeforeStatusTab.length + allCancelledAttempts.length,
     inTransitCount,
     completedCount,
+    cancelledCount: allCancelledAttempts.length,
     activeFilterCount: countActiveReceivingFilters(filters),
   };
 }

@@ -1,21 +1,45 @@
 import {
   AlertCircle,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Loader2,
   Play,
   Plus,
   Square,
+  Trash2,
+  X,
 } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import {
+  EpcBulkDeleteConfirmationDialog,
+  EpcBulkSelectionBar,
+  EpcInlineFeedbackToast,
+  EpcListSearchBar,
+  EpcSearchEmptyState,
+  EpcValidBulkRemoveConfirmationDialog,
+  useEpcFeedbackToast,
+  useEpcSearchState,
+} from '../../../components/shared/EpcListStandardControls';
+import {
+  GlobalFloatingActionItem,
+  GlobalFloatingActionMenu,
+} from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
 import {
   ScannerMode,
   ScanSessionState,
 } from '../../../services/scanner/scannerContracts';
 import { scanSimulationService } from '../../../services/scanner/scanSimulationService';
+import {
+  computeSelectAllState,
+  countSelectedVisibleIds,
+  filterEpcRowsWithSequence,
+  toggleSelectAllVisibleIds,
+  toggleSingleEpcSelection,
+} from '../../../services/utils/epcListUtils';
 import { TransferConfirmationDialog } from '../../transfer-out/components/TransferConfirmationDialog';
 import { DisposalScanEpcCard } from '../components/DisposalScanEpcCard';
 import { ValidOnlyRecordingDialog } from '../components/ValidOnlyRecordingDialog';
@@ -29,12 +53,10 @@ import { useEpcDisposal } from '../state/EpcDisposalContext';
 
 /**
  * P7 RFID EPC Disposal Scanner Screen — Sources 2885:124, 2885:169, 2885:271, 2885:376 (02/06 REMASTERED).
- * - Uses shared ScanSimulationService (IDLE / SCANNING / PAUSED / STOPPED / CANCELLED).
- * - Classifies every EPC live during capture (NO 29/04 post-scan grouped result tabs).
- * - Ghi nhận ({validCount} EPC):
- *   Case A (all valid) -> persists DRAFT directly and opens Detail.
- *   Case B (mixed valid + invalid) -> opens ValidOnlyRecordingDialog (2885:376).
- *   Case C (0 valid) -> disabled, never creates an empty draft.
+ * Enhanced with HUMAN_BA_GLOBAL_EPC_LIST_OVERRIDE_V1.0 controls (HUMAN_BA_UX_OVERRIDE):
+ * - Unified EPC Search Bar, #01 sequence numbers preserved during search, Copy EPC on every row.
+ * - 3-state Checkbox / Select All & Bulk Delete Confirmation for invalid scanned EPCs (strictly scoped to current search).
+ * - Preserves Ghi nhận ({validCount} EPC) Cases A/B/C and ValidOnlyRecordingDialog (2885:376).
  */
 export const DisposalScannerScreen: React.FC<ModuleRouteRendererProps> = ({
   activeWarehouse,
@@ -52,6 +74,11 @@ export const DisposalScannerScreen: React.FC<ModuleRouteRendererProps> = ({
     ScanSessionState.IDLE
   );
   const [capturedRawCodes, setCapturedRawCodes] = useState<string[]>([]);
+  const [dismissedInvalidCodes, setDismissedInvalidCodes] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [clearedInvalidBanner, setClearedInvalidBanner] = useState(false);
+
   const [selectedScenarioId, setSelectedScenarioId] =
     useState<P7ScanScenarioId>(P7ScanScenarioId.P7_DEFAULT_MIXED);
   const [simToolsExpanded, setSimToolsExpanded] = useState(false);
@@ -60,6 +87,23 @@ export const DisposalScannerScreen: React.FC<ModuleRouteRendererProps> = ({
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [isRecording, setIsRecording] = useState(false);
+
+  // Global EPC List UX states (HUMAN_BA_UX_OVERRIDE)
+  const {
+    searchQuery,
+    searchMode,
+    setManualSearchQuery,
+    applyQrSearchResult,
+    clearSearch,
+    qrOpenToken,
+    requestOpenQrScanner,
+  } = useEpcSearchState();
+  const [qrModalOpen, setQrModalOpen] = useState(false);
+  const [selectedInvalidCodes, setSelectedInvalidCodes] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [bulkDeleteConfirmOpen, setBulkDeleteConfirmOpen] = useState(false);
+  const { toast, showFeedback } = useEpcFeedbackToast();
 
   const timersRef = useRef<number[]>([]);
   const recordingRequestIdRef = useRef<string | null>(null);
@@ -111,24 +155,138 @@ export const DisposalScannerScreen: React.FC<ModuleRouteRendererProps> = ({
     };
   }, [activeWarehouse.id, setHasPendingScanAttempt]);
 
+  const effectiveRawCodes = useMemo(
+    () =>
+      capturedRawCodes.filter(
+        (code) => !dismissedInvalidCodes.has(code.trim().toUpperCase())
+      ),
+    [capturedRawCodes, dismissedInvalidCodes]
+  );
+
   // Keep global navigation guard synchronized with live scan capture state
   useEffect(() => {
     const hasPending =
       sessionState === ScanSessionState.SCANNING ||
-      capturedRawCodes.length > 0;
+      effectiveRawCodes.length > 0;
     setHasPendingScanAttempt(hasPending);
-  }, [sessionState, capturedRawCodes.length, setHasPendingScanAttempt]);
+  }, [sessionState, effectiveRawCodes.length, setHasPendingScanAttempt]);
 
   // Live classification & deduplication against current SharedDomainDataset
   const batchValidation = useMemo(
     () =>
       validateDisposalScanBatch(
         dataset,
-        capturedRawCodes,
+        effectiveRawCodes,
         activeWarehouse.id
       ),
-    [dataset, capturedRawCodes, activeWarehouse.id]
+    [dataset, effectiveRawCodes, activeWarehouse.id]
   );
+
+  // Filter EPC list while preserving original sequence numbers (#01, #02, ...)
+  const filteredRows = useMemo(
+    () =>
+      filterEpcRowsWithSequence(
+        batchValidation.items,
+        (item) => item.epcCode,
+        searchQuery,
+        searchMode
+      ),
+    [batchValidation.items, searchQuery, searchMode]
+  );
+
+  const qrCandidates = useMemo(
+    () => batchValidation.items.map((item) => item.epcCode),
+    [batchValidation.items]
+  );
+
+  // R2.5: When paused/stopped, ALL visible scanned EPCs (both valid and invalid) are selectable for bulk removal
+  const visibleSelectableCodes = useMemo(
+    () => filteredRows.map((row) => row.item.epcCode),
+    [filteredRows]
+  );
+
+  const selectAllState = useMemo(
+    () => computeSelectAllState(visibleSelectableCodes, selectedInvalidCodes),
+    [visibleSelectableCodes, selectedInvalidCodes]
+  );
+
+  const selectedVisibleCount = useMemo(
+    () => countSelectedVisibleIds(visibleSelectableCodes, selectedInvalidCodes),
+    [visibleSelectableCodes, selectedInvalidCodes]
+  );
+
+  const selectedIncludesValid = useMemo(() => {
+    const validSet = new Set(
+      batchValidation.validItems.map((i) => i.epcCode)
+    );
+    return visibleSelectableCodes.some(
+      (code) => selectedInvalidCodes.has(code) && validSet.has(code)
+    );
+  }, [batchValidation.validItems, visibleSelectableCodes, selectedInvalidCodes]);
+
+  // Clear selection whenever search query changes (Rule IV.1.5)
+  const handleSearchChange = (nextQuery: string) => {
+    setManualSearchQuery(nextQuery);
+    setSelectedInvalidCodes(new Set());
+  };
+
+  const handleQrSearchResult = (epcCode: string) => {
+    applyQrSearchResult(epcCode);
+    setSelectedInvalidCodes(new Set());
+  };
+
+  const handleClearSearch = () => {
+    clearSearch();
+    setSelectedInvalidCodes(new Set());
+  };
+
+  // Clear banner if new invalid EPCs arrive
+  useEffect(() => {
+    if (batchValidation.invalidCount > 0 && clearedInvalidBanner) {
+      setClearedInvalidBanner(false);
+    }
+  }, [batchValidation.invalidCount, clearedInvalidBanner]);
+
+  const removeScannedCodes = (codesToRemove: string[]) => {
+    if (codesToRemove.length === 0) return;
+    const normalizedTargets = new Set(
+      codesToRemove.map((c) => c.trim().toUpperCase())
+    );
+    const removedInvalidCount = batchValidation.invalidItems.filter((item) =>
+      normalizedTargets.has(item.epcCode.trim().toUpperCase())
+    ).length;
+    const remainingInvalidAfter = batchValidation.invalidItems.filter(
+      (item) => !normalizedTargets.has(item.epcCode.trim().toUpperCase())
+    ).length;
+
+    setDismissedInvalidCodes((prev) => {
+      const next = new Set(prev);
+      normalizedTargets.forEach((code) => next.add(code));
+      return next;
+    });
+    setSelectedInvalidCodes((prev) => {
+      const next = new Set(prev);
+      codesToRemove.forEach((c) => next.delete(c));
+      return next;
+    });
+    if (removedInvalidCount > 0 && remainingInvalidAfter === 0) {
+      setClearedInvalidBanner(true);
+    }
+    showFeedback(
+      removedInvalidCount === codesToRemove.length
+        ? `Đã xóa ${codesToRemove.length} EPC lỗi.`
+        : `Đã xóa ${codesToRemove.length} EPC khỏi danh sách quét.`,
+      true
+    );
+  };
+
+  const handleConfirmBulkDelete = () => {
+    const targets = visibleSelectableCodes.filter((code) =>
+      selectedInvalidCodes.has(code)
+    );
+    setBulkDeleteConfirmOpen(false);
+    removeScannedCodes(targets);
+  };
 
   const clearScheduledInjections = () => {
     timersRef.current.forEach((id) => window.clearTimeout(id));
@@ -197,6 +355,16 @@ export const DisposalScannerScreen: React.FC<ModuleRouteRendererProps> = ({
     if (!trimmed || !sessionId) return;
     setErrorBanner(null);
 
+    // Allow manual re-injection of a previously dismissed invalid EPC
+    const upper = trimmed.toUpperCase();
+    if (dismissedInvalidCodes.has(upper)) {
+      setDismissedInvalidCodes((prev) => {
+        const next = new Set(prev);
+        next.delete(upper);
+        return next;
+      });
+    }
+
     const current = scanSimulationService.getSession(sessionId);
     if (!current) return;
 
@@ -236,7 +404,7 @@ export const DisposalScannerScreen: React.FC<ModuleRouteRendererProps> = ({
       }
 
       const result = recordScanIntoNewDraft({
-        rawScannedCodes: capturedRawCodes,
+        rawScannedCodes: effectiveRawCodes,
         expectedValidEpcIds,
         recordingRequestId: recordingRequestIdRef.current,
       });
@@ -293,7 +461,7 @@ export const DisposalScannerScreen: React.FC<ModuleRouteRendererProps> = ({
 
   const handleCancelClick = () => {
     if (
-      capturedRawCodes.length > 0 ||
+      effectiveRawCodes.length > 0 ||
       sessionState === ScanSessionState.SCANNING
     ) {
       setCancelDialogOpen(true);
@@ -327,10 +495,11 @@ export const DisposalScannerScreen: React.FC<ModuleRouteRendererProps> = ({
   const isPaused = sessionState === ScanSessionState.PAUSED;
   const canRecord =
     !isScanning && batchValidation.validCount > 0 && !isRecording;
+  const isSearchActive = searchQuery.trim().length > 0;
 
   const sourceNodeId = isScanning
     ? '2885:169'
-    : capturedRawCodes.length > 0
+    : effectiveRawCodes.length > 0
       ? '2885:271'
       : '2885:124';
 
@@ -345,6 +514,9 @@ export const DisposalScannerScreen: React.FC<ModuleRouteRendererProps> = ({
       />
 
       <main className="flex-1 bg-[#F9FAFB] px-[16px] pt-[14px] pb-[144px] space-y-[14px]">
+        {/* Inline copy / bulk-delete feedback toast */}
+        <EpcInlineFeedbackToast toast={toast} />
+
         {/* Error / Live Drift Banner */}
         {errorBanner && (
           <div
@@ -533,10 +705,52 @@ export const DisposalScannerScreen: React.FC<ModuleRouteRendererProps> = ({
         </section>
 
         {/* Live Classified EPC List (Sources 2885:169 & 2885:271) */}
-        <section>
-          <h2 className="text-[15px] font-semibold text-[#101828] mb-[10px] tabular-nums">
+        <section className="space-y-[10px]">
+          <h2 className="text-[15px] font-semibold text-[#101828] tabular-nums">
             Danh sách EPC ({batchValidation.totalCapturedCount})
           </h2>
+
+          {/* Green confirmation after user clears all invalid EPCs (never shown for search 0 matches) */}
+          {clearedInvalidBanner &&
+            batchValidation.invalidCount === 0 &&
+            !isSearchActive && (
+              <div className="rounded-[12px] bg-[#F0FDF4] border border-[#B9F8CF] px-[12px] py-[10px] flex items-center gap-[8px] text-[13px] font-medium text-[#008236]">
+                <CheckCircle2 size={16} className="shrink-0" aria-hidden="true" />
+                <span>Đã xử lý hết EPC không hợp lệ.</span>
+              </div>
+            )}
+
+          {batchValidation.items.length > 0 && (
+            <EpcListSearchBar
+              value={searchQuery}
+              onChange={handleSearchChange}
+              searchMode={searchMode}
+              onQrScanResult={handleQrSearchResult}
+              qrCandidates={qrCandidates}
+              qrContextLabel="Quét EPC (Xuất hủy)"
+              onQrScannerOpenChange={setQrModalOpen}
+              openQrTrigger={qrOpenToken}
+              visibleCount={filteredRows.length}
+              totalCount={batchValidation.items.length}
+            />
+          )}
+
+          {/* 3-State Select All & Bulk Remove Bar for scanned EPCs (valid & invalid) scoped to search */}
+          {!isScanning && visibleSelectableCodes.length > 0 && (
+            <EpcBulkSelectionBar
+              variant="valid"
+              selectAllState={selectAllState}
+              selectedCount={selectedVisibleCount}
+              visibleCount={visibleSelectableCodes.length}
+              onToggleSelectAll={() =>
+                setSelectedInvalidCodes((prev) =>
+                  toggleSelectAllVisibleIds(visibleSelectableCodes, prev)
+                )
+              }
+              onDeleteSelected={() => setBulkDeleteConfirmOpen(true)}
+              hideInlineDeleteButton
+            />
+          )}
 
           {batchValidation.items.length === 0 ? (
             <div className="bg-white border border-dashed border-[#D1D5DC] rounded-[12px] px-[16px] py-[28px] text-center">
@@ -544,39 +758,102 @@ export const DisposalScannerScreen: React.FC<ModuleRouteRendererProps> = ({
                 Chưa có EPC nào được quét
               </p>
             </div>
+          ) : filteredRows.length === 0 ? (
+            <EpcSearchEmptyState
+              onClearSearch={handleClearSearch}
+              onRescanQr={requestOpenQrScanner}
+            />
           ) : (
             <div className="space-y-[10px]">
-              {batchValidation.items.map((item) => (
-                <DisposalScanEpcCard key={item.epcCode} item={item} />
-              ))}
+              {filteredRows.map(({ item, sequenceLabel }) => {
+                const isRemovableInvalid = !isScanning && !item.isValid;
+                return (
+                  <DisposalScanEpcCard
+                    key={item.epcCode}
+                    item={item}
+                    sequenceLabel={sequenceLabel}
+                    onCopyFeedback={showFeedback}
+                    selectable={!isScanning}
+                    selected={selectedInvalidCodes.has(item.epcCode)}
+                    onToggleSelect={() =>
+                      setSelectedInvalidCodes((prev) =>
+                        toggleSingleEpcSelection(item.epcCode, prev)
+                      )
+                    }
+                    onRemoveSingle={
+                      isRemovableInvalid
+                        ? () => removeScannedCodes([item.epcCode])
+                        : undefined
+                    }
+                  />
+                );
+              })}
             </div>
           )}
         </section>
       </main>
 
-      {/* Sticky Footer: Stacked Ghi nhận + Hủy */}
-      <footer className="sticky bottom-0 z-20 bg-white border-t border-[#E5E7EB] px-[16px] py-[12px] space-y-[8px]">
-        <button
-          type="button"
-          onClick={handleRecordClick}
-          disabled={!canRecord}
-          className={`w-full h-[46px] rounded-[10px] text-[15px] font-semibold transition-colors tabular-nums ${
-            canRecord
-              ? 'bg-[#000000] hover:bg-[#1E2939] text-white cursor-pointer'
-              : 'bg-[#E5E7EB] text-[#99A1AF] cursor-not-allowed'
-          }`}
-        >
-          Ghi nhận ({batchValidation.validCount} EPC)
-        </button>
+      <GlobalFloatingActionMenu
+        actions={[
+          {
+            id: 'record-disposal',
+            label: `Ghi nhận (${batchValidation.validCount} EPC)`,
+            tone: 'primary',
+            icon: <CheckCircle2 size={17} aria-hidden="true" />,
+            disabled: !canRecord,
+            disabledReason: isScanning
+              ? 'Vui lòng dừng quét trước khi ghi nhận.'
+              : batchValidation.validCount === 0
+                ? 'Cần ít nhất 1 EPC hợp lệ để ghi nhận.'
+                : undefined,
+            onClick: handleRecordClick,
+          },
+          ...(!isScanning && selectedVisibleCount > 0
+            ? [
+                {
+                  id: 'delete-selected',
+                  label: `Xóa đã chọn (${selectedVisibleCount})`,
+                  tone: 'danger' as const,
+                  icon: <Trash2 size={17} aria-hidden="true" />,
+                  onClick: () => setBulkDeleteConfirmOpen(true),
+                } satisfies GlobalFloatingActionItem,
+              ]
+            : []),
+          {
+            id: 'cancel-scan',
+            label: 'Hủy',
+            tone: 'neutral',
+            icon: <X size={17} aria-hidden="true" />,
+            onClick: handleCancelClick,
+          },
+        ]}
+        selectionBadgeCount={!isScanning ? selectedVisibleCount : 0}
+        hidden={
+          bulkDeleteConfirmOpen ||
+          validOnlyDialogOpen ||
+          cancelDialogOpen ||
+          qrModalOpen
+        }
+      />
 
-        <button
-          type="button"
-          onClick={handleCancelClick}
-          className="w-full h-[44px] rounded-[10px] bg-white border border-[#D1D5DC] hover:bg-[#F9FAFB] text-[14px] font-semibold text-[#364153] transition-colors cursor-pointer"
-        >
-          Hủy
-        </button>
-      </footer>
+      {/* Bulk Scanned EPC Remove Confirmation Dialog (R2.2 + R2.5) */}
+      {selectedIncludesValid ? (
+        <EpcValidBulkRemoveConfirmationDialog
+          open={bulkDeleteConfirmOpen}
+          selectedCount={selectedVisibleCount}
+          bodyText={`Bạn có chắc muốn xóa ${selectedVisibleCount} EPC đã chọn khỏi phiên quét hiện tại không?`}
+          subNote="Các EPC sẽ được gỡ khỏi danh sách quét chưa ghi nhận và không làm thay đổi dữ liệu EPC gốc."
+          onCancel={() => setBulkDeleteConfirmOpen(false)}
+          onConfirm={handleConfirmBulkDelete}
+        />
+      ) : (
+        <EpcBulkDeleteConfirmationDialog
+          open={bulkDeleteConfirmOpen}
+          selectedCount={selectedVisibleCount}
+          onCancel={() => setBulkDeleteConfirmOpen(false)}
+          onConfirm={handleConfirmBulkDelete}
+        />
+      )}
 
       {/* Valid-Only Recording Warning Dialog (Source 2885:376) */}
       <ValidOnlyRecordingDialog

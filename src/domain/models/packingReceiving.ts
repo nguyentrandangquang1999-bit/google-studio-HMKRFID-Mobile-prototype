@@ -15,6 +15,8 @@
  *    default receiving location assignment, and live batch reconciliationRevision binding.
  */
 
+import { DocumentCancellationSnapshot } from './documentCancellation';
+
 export enum PackingListStatus {
   /** Web-side draft — hidden on Mobile operational Packing List screens */
   DRAFT = 'DRAFT',
@@ -35,6 +37,8 @@ export enum SupplierReceivingStatus {
   DRAFT = 'DRAFT',
   /** Đã hoàn thành — Immutable completed receipt after atomic domain commit */
   COMPLETED = 'COMPLETED',
+  /** Đã hủy — Permanently archived cancelled draft receipt (never mutates PL/Inventory/EPC Master) */
+  CANCELLED = 'CANCELLED',
 }
 
 export enum SupplierReceivingType {
@@ -255,6 +259,59 @@ export interface SupplierReceivingCompletionRecord {
   }>;
 }
 
+export interface FrozenCancelledReceivingSkuLine {
+  packingListLineId: string;
+  skuId: string;
+  skuCode: string;
+  productName: string;
+  trackingType: SupplierReceivingType;
+  expectedQuantity: number;
+  cumulativeReceivedAtCancellation: number;
+  remainingAtCancellation: number;
+  excessAtCancellation: number;
+  sessionQuantity: number;
+  acceptedEpcCount: number;
+  invalidObservationCount: number;
+  pendingAcceptedEpcs: PendingAcceptedEpcCandidate[];
+  pendingInvalidObservations: PendingInvalidEpcObservation[];
+  unitCost: number | null;
+  sessionReceiptValue: number | null;
+  returnAllocationReference?: {
+    returnSourceReference?: string | null;
+    maxAllowedQuantity?: number;
+    alreadyAllocatedAtCancellation?: number;
+    remainingAllowedAtCancellation?: number;
+  } | null;
+}
+
+export interface SupplierReceivingCancellationSnapshotData {
+  /** Marker distinguishing complete R2.6 historical snapshots from legacy pre-R2.6 snapshots */
+  schemaVersion?: 'R26_FULL_HISTORICAL_V1';
+  packingListId: string;
+  packingListCode: string;
+  packingListType?: PackingListType;
+  packingListStatusAtCancellation?: PackingListStatus;
+  packingListCumulativeExpectedAtCancellation?: number;
+  packingListCumulativeReceivedAtCancellation?: number;
+  supplierId: string;
+  supplierCode: string;
+  supplierName: string;
+  warehouseId?: string;
+  warehouseName?: string;
+  documentCreatedAt?: string;
+  receivingType: SupplierReceivingType;
+  packingListLinesSnapshot?: PackingListLine[];
+  expectedLinesAtCancellation?: PackingListLine[];
+  frozenSkuLines?: FrozenCancelledReceivingSkuLine[];
+  receiptLines: SupplierReceivingLine[];
+  recordedScanEvidence: ReceivingScanSessionEvidence[];
+  pendingTotalUnits?: number;
+  pendingTotalValue?: number | null;
+  totalPendingSessionUnits?: number;
+  totalPendingInvalidCount?: number;
+  pendingReceiptValue?: number | null;
+}
+
 export interface SupplierReceivingDocument {
   id: string;
   documentCode: string;
@@ -276,6 +333,12 @@ export interface SupplierReceivingDocument {
   recordedScanEvidence: ReceivingScanSessionEvidence[];
   completionEvidence: SupplierReceivingCompletionRecord | null;
   receiptValue?: number | null;
+  /** Phase 07 R2.5: Cancellation metadata & permanently frozen snapshot */
+  cancelledAt?: string | null;
+  cancelledById?: string | null;
+  cancelledByName?: string | null;
+  cancellationOperationId?: string | null;
+  cancellationSnapshot?: DocumentCancellationSnapshot<SupplierReceivingCancellationSnapshotData> | null;
 }
 
 export function getPackingListStatusLabel(
@@ -305,6 +368,8 @@ export function getSupplierReceivingStatusLabel(
       return 'Lưu tạm';
     case SupplierReceivingStatus.COMPLETED:
       return 'Hoàn thành';
+    case SupplierReceivingStatus.CANCELLED:
+      return 'Đã hủy';
     default:
       return String(status);
   }

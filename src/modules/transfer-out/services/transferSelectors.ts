@@ -58,7 +58,11 @@ export interface TransferComputedTotals {
   totalValue: number;
 }
 
-export type TransferListStatusTab = 'ALL' | 'DRAFT' | 'IN_TRANSIT';
+export type TransferListStatusTab =
+  | 'ALL'
+  | 'DRAFT'
+  | 'IN_TRANSIT'
+  | 'CANCELLED';
 
 export interface TransferFilterValidationResult {
   valid: boolean;
@@ -70,6 +74,7 @@ export interface FilteredTransferListResult {
   allCount: number;
   draftCount: number;
   inTransitCount: number;
+  cancelledCount: number;
   activeFilterCount: number;
 }
 
@@ -545,15 +550,19 @@ export function filterTransferDocuments(
 
   let draftCount = 0;
   let inTransitCount = 0;
+  let cancelledCount = 0;
   for (const doc of matchedBeforeStatusTab) {
     if (doc.status === TransferStatus.DRAFT) draftCount += 1;
     if (doc.status === TransferStatus.IN_TRANSIT) inTransitCount += 1;
+    if (doc.status === TransferStatus.CANCELLED) cancelledCount += 1;
   }
 
   const items = matchedBeforeStatusTab.filter((doc) => {
     if (statusTab === 'DRAFT') return doc.status === TransferStatus.DRAFT;
     if (statusTab === 'IN_TRANSIT')
       return doc.status === TransferStatus.IN_TRANSIT;
+    if (statusTab === 'CANCELLED')
+      return doc.status === TransferStatus.CANCELLED;
     return true;
   });
 
@@ -562,6 +571,7 @@ export function filterTransferDocuments(
     allCount: matchedBeforeStatusTab.length,
     draftCount,
     inTransitCount,
+    cancelledCount,
     activeFilterCount: countActiveFilters(filters),
   };
 }

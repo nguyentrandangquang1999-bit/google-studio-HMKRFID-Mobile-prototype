@@ -30,6 +30,7 @@ import {
   completeLocationTransfer,
   LocationTransferMutationResult,
 } from '../services/locationTransferService';
+import { mergeP3ScanBatchIntoOperation } from '../services/locationTransferValidation';
 
 export interface LocationEpcDetailSelection {
   skuKey: string;
@@ -159,7 +160,7 @@ export const LocationTransferProvider: React.FC<{
   const [activeOperation, setActiveOperation] =
     useState<LocationTransferOperation | null>(null);
   const [activeResultTab, setActiveResultTab] =
-    useState<P3ResultTabKey>('VALID');
+    useState<P3ResultTabKey>('UNSCANNED');
   const [epcDetailSelection, setEpcDetailSelection] =
     useState<LocationEpcDetailSelection | null>(null);
 
@@ -279,6 +280,7 @@ export const LocationTransferProvider: React.FC<{
     // Changing destination clears any stale uncompleted operation
     hasActiveResultsRef.current = false;
     setActiveOperation(null);
+    setActiveResultTab('UNSCANNED');
     setEpcDetailSelection(null);
   }, []);
 
@@ -289,6 +291,7 @@ export const LocationTransferProvider: React.FC<{
     setDestinationLocationPath(null);
     hasActiveResultsRef.current = false;
     setActiveOperation(null);
+    setActiveResultTab('UNSCANNED');
     setEpcDetailSelection(null);
   }, []);
 
@@ -297,6 +300,7 @@ export const LocationTransferProvider: React.FC<{
       setSelectedBinId(binId);
       hasActiveResultsRef.current = false;
       setActiveOperation(null);
+      setActiveResultTab('UNSCANNED');
       setEpcDetailSelection(null);
 
       if (!binId || !activeWarehouseId) {
@@ -337,6 +341,7 @@ export const LocationTransferProvider: React.FC<{
       setDestinationLocationPath(hierarchy.fullPath);
       hasActiveResultsRef.current = false;
       setActiveOperation(null);
+      setActiveResultTab('UNSCANNED');
       setEpcDetailSelection(null);
     },
     [activeWarehouseId]
@@ -446,27 +451,28 @@ export const LocationTransferProvider: React.FC<{
         };
       }
 
-      const op: LocationTransferOperation = {
-        operationId,
-        activeWarehouseId,
-        destinationLocationId,
-        destinationLocationPath: destCheck.hierarchy.fullPath,
-        scanMode: activeScanMode,
-        selectedSkuId:
-          activeScanMode === LocationScanMode.LOCAL ? activeLocalSkuId : null,
-        selectedSkuCode:
-          activeScanMode === LocationScanMode.LOCAL ? activeLocalSkuCode : null,
-        recordedValidEpcs: batchResult.recordedValidEpcs,
-        recordedInvalidEpcs: batchResult.recordedInvalidEpcs,
-        createdAt: now,
-        updatedAt: now,
-      };
-
       hasPendingScanAttemptRef.current = false;
       setHasPendingScanAttemptState(false);
 
       hasActiveResultsRef.current = true;
-      setActiveOperation(op);
+      setActiveOperation((prev) =>
+        mergeP3ScanBatchIntoOperation(prev, {
+          operationId,
+          activeWarehouseId,
+          destinationLocationId,
+          destinationLocationPath: destCheck.hierarchy!.fullPath,
+          scanMode: activeScanMode,
+          selectedSkuId:
+            activeScanMode === LocationScanMode.LOCAL ? activeLocalSkuId : null,
+          selectedSkuCode:
+            activeScanMode === LocationScanMode.LOCAL
+              ? activeLocalSkuCode
+              : null,
+          recordedValidEpcs: batchResult.recordedValidEpcs,
+          recordedInvalidEpcs: batchResult.recordedInvalidEpcs,
+          nowIso: now,
+        })
+      );
       setPendingCompletionSuccess(null);
       setEpcDetailSelection(null);
       setActiveResultTab(
@@ -634,7 +640,7 @@ export const LocationTransferProvider: React.FC<{
     setDestinationLocationPath(null);
     setLocalSelectedSkuIds([]);
     setActiveOperation(null);
-    setActiveResultTab('VALID');
+    setActiveResultTab('UNSCANNED');
     setEpcDetailSelection(null);
     setHasPendingScanAttemptState(false);
     setPendingCompletionSuccess(null);

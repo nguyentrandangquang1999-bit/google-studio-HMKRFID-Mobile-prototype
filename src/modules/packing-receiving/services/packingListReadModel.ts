@@ -62,6 +62,7 @@ export interface PackingListSummary {
   excessTotal: number;
   completedReceiptCount: number;
   draftReceiptCount: number;
+  cancelledReceiptCount: number;
   hasRfidLines: boolean;
   hasNonRfidLines: boolean;
   rfidLineCount: number;
@@ -163,6 +164,16 @@ export function getWorkingReceiptTotalUnits(
     receipt.completionEvidence
   ) {
     return receipt.completionEvidence.totalReceivedUnits;
+  }
+  if (
+    receipt.status === SupplierReceivingStatus.CANCELLED &&
+    receipt.cancellationSnapshot?.frozenData
+  ) {
+    return (
+      receipt.cancellationSnapshot.frozenData.pendingTotalUnits ??
+      receipt.cancellationSnapshot.frozenData.totalPendingSessionUnits ??
+      0
+    );
   }
   return receipt.receiptLines.reduce((sum, line) => {
     const qty =
@@ -580,6 +591,9 @@ export function computePackingListSummary(
   const draftReceipts = plReceipts.filter(
     (r) => r.status === SupplierReceivingStatus.DRAFT
   );
+  const cancelledReceipts = plReceipts.filter(
+    (r) => r.status === SupplierReceivingStatus.CANCELLED
+  );
 
   const completedQtyByPlLineId = new Map<string, number>();
   for (const receipt of completedReceipts) {
@@ -666,6 +680,7 @@ export function computePackingListSummary(
     excessTotal,
     completedReceiptCount: completedReceipts.length,
     draftReceiptCount: draftReceipts.length,
+    cancelledReceiptCount: cancelledReceipts.length,
     hasRfidLines,
     hasNonRfidLines,
     rfidLineCount,

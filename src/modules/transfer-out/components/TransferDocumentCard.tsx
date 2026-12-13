@@ -28,6 +28,7 @@ export const TransferDocumentCard: React.FC<TransferDocumentCardProps> = ({
   const isRfid = document.goodsType === TransferGoodsType.RFID;
   const isDraft = document.status === TransferStatus.DRAFT;
   const isCompleted = document.status === TransferStatus.COMPLETED;
+  const isCancelled = document.status === TransferStatus.CANCELLED;
 
   const sourceWarehouseName =
     warehouses.find((w) => w.id === document.sourceWarehouseId)?.name ??
@@ -71,14 +72,22 @@ export const TransferDocumentCard: React.FC<TransferDocumentCardProps> = ({
 
         <span
           className={
-            isDraft
-              ? 'inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#FEF9C2] text-[#A65F00] text-[12px] font-medium shrink-0'
-              : isCompleted
-                ? 'inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#DCFCE7] text-[#008236] text-[12px] font-medium shrink-0'
-                : 'inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#DBEAFE] text-[#1447E6] text-[12px] font-medium shrink-0'
+            isCancelled
+              ? 'inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#FEE2E2] text-[#B91C1C] text-[12px] font-medium shrink-0'
+              : isDraft
+                ? 'inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#FEF9C2] text-[#A65F00] text-[12px] font-medium shrink-0'
+                : isCompleted
+                  ? 'inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#DCFCE7] text-[#008236] text-[12px] font-medium shrink-0'
+                  : 'inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#DBEAFE] text-[#1447E6] text-[12px] font-medium shrink-0'
           }
         >
-          {isDraft ? 'Tạm' : isCompleted ? 'Hoàn thành' : 'Đang đi'}
+          {isCancelled
+            ? 'Đã hủy'
+            : isDraft
+              ? 'Tạm'
+              : isCompleted
+                ? 'Hoàn thành'
+                : 'Đang đi'}
         </span>
       </div>
 

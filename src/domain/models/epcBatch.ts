@@ -63,6 +63,8 @@ export interface ExpectedEpcMembership {
   confirmedSessionId: string | null;
   /** Frozen prior receipt state right before confirmation for stable "{prev} -> Đã xác nhận nhận" UI */
   previousStateBeforeConfirmation: BatchTagReceiptState | null;
+  /** Phase 07 R2.5: Reconciliation revision in which this tag was most recently confirmed */
+  confirmedInRevision?: number | null;
   /** Completion ID if this CREATED tag was cancelled during a partial batch completion */
   cancelledByCompletionId: string | null;
   /** Non-binding future P10 handoff metadata hook (P10 remains PENDING_MODULE) */
@@ -78,6 +80,36 @@ export interface RecordedBatchValidResult {
   previousReceiptState: BatchTagReceiptState;
   resultingReceiptState: BatchTagReceiptState.RECEIPT_CONFIRMED;
   recordedAt: string;
+  /** Reconciliation revision when confirmed (defaults to 1 for legacy records) */
+  reconciliationRevision?: number;
+  /** Non-destructive revocation marker appended when reversed during current-cycle correction */
+  revokedByOperationId?: string | null;
+  revokedAt?: string | null;
+}
+
+/**
+ * Append-only audit evidence for current-cycle P8/P9 receipt-state revocation
+ * (Phase 07 R2.5 — Bounded Prototype Implementation Policy).
+ */
+export interface BatchReceiptRevocationItem {
+  tagId: string;
+  canonicalEpcCode: string;
+  previousStateBeforeRevocation: BatchTagReceiptState.RECEIPT_CONFIRMED;
+  restoredReceiptState: BatchTagReceiptState;
+  originalConfirmedSessionId: string | null;
+  originalConfirmedAt: string | null;
+}
+
+export interface BatchReceiptRevocationRecord {
+  revocationId: string;
+  operationId: string;
+  batchId: string;
+  reconciliationRevision: number;
+  revokedAt: string;
+  revokedById: string;
+  revokedByName: string;
+  policyAuthority: 'BOUNDED_PROTOTYPE_POLICY_P8_RECEIPT_REVOCATION_V1.0';
+  items: BatchReceiptRevocationItem[];
 }
 
 export interface RecordedBatchInvalidObservation {
@@ -183,6 +215,8 @@ export interface EpcBatchDocument extends DocumentReference<EpcBatchStatus> {
   reopenedByName?: string | null;
   /** Append-only P9 reopen history (backward-compatible default = []) */
   reopenHistory?: BatchReopenRecord[];
+  /** Phase 07 R2.5: Append-only receipt revocation history (Bounded Prototype Policy) */
+  receiptRevocationHistory?: BatchReceiptRevocationRecord[];
 }
 
 export function getBatchReconciliationRevision(

@@ -736,6 +736,7 @@ export function applyAutoFixItemInPlace(
     resultingLocationId,
     autoTransferDocumentId: autoTransferId,
     autoTransferDocumentCode: autoTransferCode,
+    relatedDocumentId: params.relatedDocumentId ?? null,
     actorId: params.actorId,
     committedAt: params.nowIso,
   };

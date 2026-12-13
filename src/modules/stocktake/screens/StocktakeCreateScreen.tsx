@@ -1,5 +1,6 @@
 import {
   Box,
+  CheckCircle2,
   ChevronDown,
   DoorOpen,
   Info,
@@ -11,14 +12,18 @@ import {
 import React, { useMemo, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import { StocktakeSkuAnalysisGroup } from '../../../domain/models/stocktake';
 import {
   getBinsForShelf,
   getRoomsForWarehouse,
   getShelvesForRoom,
   resolveLeafLocationHierarchy,
 } from '../../location-transfer/services/locationHierarchyService';
+import { StocktakeResultTabsPanel } from '../components/StocktakeResultTabsPanel';
 import { P5_ROUTE_PATHS } from '../p5Routes';
+import { buildLiveLocationInventoryPreview } from '../services/stocktakeSkuReadModel';
 import { useStocktake } from '../state/StocktakeContext';
 
 /**
@@ -38,6 +43,11 @@ export const StocktakeCreateScreen: React.FC<ModuleRouteRendererProps> = ({
     addCreateLocationId,
     removeCreateLocationId,
     submitCreateStocktake,
+    createPreviewLocationId,
+    setCreatePreviewLocationId,
+    createPreviewTab,
+    setCreatePreviewTab,
+    openEpcDetail,
     toastMessage,
     showToast,
   } = useStocktake();
@@ -73,6 +83,39 @@ export const StocktakeCreateScreen: React.FC<ModuleRouteRendererProps> = ({
           Boolean(item.hierarchy)
       );
   }, [selectedCreateLocationIds, dataset]);
+
+  const effectivePreviewLocationId = useMemo(() => {
+    if (resolvedSelectedLocations.length === 0) return null;
+    if (
+      createPreviewLocationId &&
+      resolvedSelectedLocations.some((l) => l.id === createPreviewLocationId)
+    ) {
+      return createPreviewLocationId;
+    }
+    return resolvedSelectedLocations[0].id;
+  }, [resolvedSelectedLocations, createPreviewLocationId]);
+
+  const liveLocationPreview = useMemo(() => {
+    if (!effectivePreviewLocationId) return null;
+    return buildLiveLocationInventoryPreview(
+      dataset,
+      activeWarehouse.id,
+      effectivePreviewLocationId
+    );
+  }, [dataset, activeWarehouse.id, effectivePreviewLocationId]);
+
+  const handleOpenPreviewSkuDetail = (group: StocktakeSkuAnalysisGroup) => {
+    if (!effectivePreviewLocationId) return;
+    openEpcDetail({
+      origin: 'CREATE_PREVIEW',
+      stocktakeId: 'CREATE_PREVIEW',
+      locationId: effectivePreviewLocationId,
+      skuKey: group.skuKey,
+      isLocationScanned: false,
+      initialTab: 'EXPECTED',
+    });
+    onNavigate(P5_ROUTE_PATHS.EPC_DETAIL);
+  };
 
   const handleRoomChange = (roomId: string) => {
     setSelectedRoomId(roomId);
@@ -291,27 +334,71 @@ export const StocktakeCreateScreen: React.FC<ModuleRouteRendererProps> = ({
             </div>
           ) : (
             <div className="space-y-[8px]">
-              {resolvedSelectedLocations.map(({ id, hierarchy }) => (
-                <div
-                  key={id}
-                  className="rounded-[10px] border border-[#BEDBFF] bg-white px-[14px] py-[12px] flex items-center justify-between gap-[10px]"
-                >
-                  <span className="text-[14px] font-medium text-[#101828] break-words min-w-0">
-                    {hierarchy.fullPath}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => removeCreateLocationId(id)}
-                    aria-label={`Xóa vị trí ${hierarchy.fullPath}`}
-                    className="w-[36px] h-[36px] rounded-[8px] flex items-center justify-center text-[#E7000B] hover:bg-[#FEF2F2] shrink-0 transition-colors cursor-pointer"
+              {resolvedSelectedLocations.map(({ id, hierarchy }) => {
+                const isViewed = id === effectivePreviewLocationId;
+                return (
+                  <div
+                    key={id}
+                    className={`rounded-[10px] border bg-white px-[14px] py-[12px] flex items-center justify-between gap-[10px] transition-colors ${
+                      isViewed
+                        ? 'border-[#155DFC] ring-1 ring-[#155DFC]/15'
+                        : 'border-[#BEDBFF]'
+                    }`}
                   >
-                    <Trash2 size={18} aria-hidden="true" />
-                  </button>
-                </div>
-              ))}
+                    <button
+                      type="button"
+                      onClick={() => setCreatePreviewLocationId(id)}
+                      className="flex-1 min-w-0 text-left cursor-pointer"
+                    >
+                      <span className="block text-[14px] font-medium text-[#101828] break-words">
+                        {hierarchy.fullPath}
+                      </span>
+                      {resolvedSelectedLocations.length > 1 && isViewed && (
+                        <span className="mt-[2px] inline-block text-[11px] font-semibold text-[#155DFC]">
+                          Đang xem trước tồn kho dự kiến
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => removeCreateLocationId(id)}
+                      aria-label={`Xóa vị trí ${hierarchy.fullPath}`}
+                      className="w-[36px] h-[36px] rounded-[8px] flex items-center justify-center text-[#E7000B] hover:bg-[#FEF2F2] shrink-0 transition-colors cursor-pointer"
+                    >
+                      <Trash2 size={18} aria-hidden="true" />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
         </section>
+
+        {/* SECTION 03B (Góp ý #1.1 — HUMAN_BA_P5_STOCKTAKE_UX_OVERRIDE_V1.0): Live Pre-Create 3-Tab Preview */}
+        {resolvedSelectedLocations.length > 0 && liveLocationPreview && (
+          <StocktakeResultTabsPanel
+            mode="CREATE_PREVIEW"
+            sectionTitle="Danh sách SKU dự kiến"
+            locations={resolvedSelectedLocations.map(({ id, hierarchy }) => ({
+              locationId: id,
+              binName: hierarchy.binName,
+              locationPathSnapshot: hierarchy.fullPath,
+            }))}
+            viewedLocationId={liveLocationPreview.locationId}
+            onChangeViewedLocation={(locId) => {
+              setCreatePreviewLocationId(locId);
+              setCreatePreviewTab('UNSCANNED');
+            }}
+            activeTab={createPreviewTab}
+            onChangeTab={setCreatePreviewTab}
+            unscannedGroups={liveLocationPreview.unscannedGroups}
+            validGroups={liveLocationPreview.validGroups}
+            invalidGroups={liveLocationPreview.invalidGroups}
+            expectedEpcCount={liveLocationPreview.expectedEpcCount}
+            isLocationScanned={false}
+            onSelectSkuGroup={handleOpenPreviewSkuDetail}
+          />
+        )}
 
         {/* SECTION 04: Snapshot Info Banner */}
         <div
@@ -330,21 +417,23 @@ export const StocktakeCreateScreen: React.FC<ModuleRouteRendererProps> = ({
         </div>
       </main>
 
-      {/* SECTION 05: Sticky White Footer — Tạo Phiếu */}
-      <footer className="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-[440px] z-20 bg-white border-t border-[#E5E7EB] p-[16px]">
-        <button
-          type="button"
-          disabled={!canCreate}
-          onClick={handleCreateStocktake}
-          className={`w-full min-h-[44px] px-[16px] py-[10px] rounded-[10px] text-[15px] font-semibold transition-colors ${
-            canCreate
-              ? 'bg-[#030213] hover:bg-[#1E2939] text-white cursor-pointer'
-              : 'bg-[#D4D4D4] text-[#737373] cursor-not-allowed'
-          }`}
-        >
-          Tạo Phiếu
-        </button>
-      </footer>
+      {/* R2.4 Global Floating Action Menu — Tạo Phiếu */}
+      <GlobalFloatingActionMenu
+        actions={[
+          {
+            id: 'p5-create-stocktake',
+            label: 'Tạo Phiếu',
+            icon: <CheckCircle2 className="w-[18px] h-[18px]" />,
+            onClick: handleCreateStocktake,
+            variant: 'primary',
+            disabled: !canCreate,
+            disabledReason: !canCreate
+              ? 'Vui lòng chọn ít nhất 1 vị trí để tạo phiếu kiểm kê'
+              : undefined,
+          },
+        ]}
+        ariaLabel="Thao tác tạo phiếu kiểm kê"
+      />
 
       {toastMessage && (
         <div

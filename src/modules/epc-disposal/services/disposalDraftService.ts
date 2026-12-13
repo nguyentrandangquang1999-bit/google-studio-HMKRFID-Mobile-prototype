@@ -7,12 +7,25 @@
  */
 
 import {
+  CANCELLATION_NON_COMPLETION_DISCLAIMER,
+  computeCanonicalPayloadSignature,
+  computeCanonicalSelectionSignature,
+  createStableOperationId,
+  DocumentCancellationSnapshot,
+  DraftCancellationBaseResult,
+  R25_SOURCE_AUTHORITIES,
+  R26_SOURCE_AUTHORITIES,
+} from '../../../domain/models/documentCancellation';
+import {
+  DisposalAcceptedEpcLine,
   DisposalReasonCode,
+  EpcDisposalCancellationSnapshotData,
   EpcDisposalDocument,
   EpcDisposalStatus,
   formatDisposalReasonDisplay,
   isEpcDisposalDocument,
 } from '../../../domain/models/epcDisposal';
+import { appendAuditEvent } from '../../../domain/models/evidence';
 import {
   AppCapability,
   checkActorPermission,
@@ -337,7 +350,10 @@ export function updateDisposalDraftReason(
   if (target.status !== EpcDisposalStatus.DRAFT) {
     return {
       success: false,
-      errorMessage: 'Phiếu xuất hủy đã hoàn thành, không thể chỉnh sửa lý do.',
+      errorMessage:
+        target.status === EpcDisposalStatus.CANCELLED
+          ? 'Phiếu xuất hủy đã bị hủy, không thể chỉnh sửa lý do.'
+          : 'Phiếu xuất hủy đã hoàn thành, không thể chỉnh sửa lý do.',
     };
   }
 
@@ -461,7 +477,10 @@ export function removeEpcFromDisposalDraft(
   if (target.status !== EpcDisposalStatus.DRAFT) {
     return {
       success: false,
-      errorMessage: 'Phiếu xuất hủy đã hoàn thành, không thể xóa EPC.',
+      errorMessage:
+        target.status === EpcDisposalStatus.CANCELLED
+          ? 'Phiếu xuất hủy đã bị hủy, không thể xóa EPC.'
+          : 'Phiếu xuất hủy đã hoàn thành, không thể xóa EPC.',
     };
   }
 
@@ -525,3 +544,550 @@ export function removeEpcFromDisposalDraft(
     persistenceOutcome: commitResult.persistenceOutcome,
   };
 }
+
+export interface RemoveEpcsFromDraftParams {
+  disposalId: string;
+  activeWarehouseId: string;
+  epcIds: string[];
+  operationId?: string;
+  expectedSelectionSignature?: string;
+  strictSelectionValidation?: boolean;
+  actor?: PermissionCheckInputActor;
+}
+
+export interface BulkRemoveDisposalDraftResult extends UpdateDisposalDraftResult {
+  removedCount: number;
+  removedIds?: string[];
+  idempotentReplay?: boolean;
+  operationId?: string;
+}
+
+/**
+ * Atomically removes multiple EPC lines (valid or drifted/invalid) from an open DRAFT disposal document in ONE transaction.
+ * Used by Phase 07 R2.2 invalid cleanup and Phase 07 R2.5 valid EPC bulk removal (HUMAN_BA_VALID_EPC_BULK_REMOVAL_V1.0).
+ * - Strictly rejects COMPLETED and CANCELLED documents, wrong warehouse, or unauthorized actors.
+ * - Supports optional idempotency (`operationId`) and stale-selection guard (`expectedSelectionSignature`).
+ * - Never modifies EPC Master, lifecycleState, warehouseId, locationId, or InventoryRecord.
+ * - Rolls back atomically if durable persistence fails (AC-21).
+ */
+export function removeEpcsFromDisposalDraft(
+  repo: MockDomainRepository,
+  params: RemoveEpcsFromDraftParams
+): BulkRemoveDisposalDraftResult {
+  const perm = checkActorPermission(
+    params.actor,
+    AppCapability.DISPOSE_EPC,
+    params.activeWarehouseId
+  );
+  if (!perm.allowed) {
+    return {
+      success: false,
+      removedCount: 0,
+      errorCode: 'PERMISSION_DENIED',
+      errorMessage: perm.message,
+    };
+  }
+
+  const uniqueTargetIds = new Set(
+    params.epcIds.map((id) => id.trim()).filter(Boolean)
+  );
+  if (uniqueTargetIds.size === 0) {
+    return {
+      success: false,
+      removedCount: 0,
+      errorMessage: 'Chưa chọn EPC nào để xóa.',
+    };
+  }
+
+  const opId = params.operationId?.trim() || createStableOperationId('P7-REM');
+  const auditEventId = `AUD-P7-BULK-REM-${opId}`;
+  const snap = repo.getSnapshot();
+  const replayEvent = (snap.auditEvents ?? []).find(
+    (ev) => ev.eventId === auditEventId
+  );
+  if (replayEvent) {
+    const live = snap.disposalDocuments
+      .filter(isEpcDisposalDocument)
+      .find((d) => d.id === params.disposalId);
+    const replayIds = Array.isArray(replayEvent.afterState?.removedIds)
+      ? (replayEvent.afterState.removedIds as string[])
+      : [];
+    return {
+      success: true,
+      idempotentReplay: true,
+      removedCount: replayIds.length,
+      removedIds: replayIds,
+      operationId: opId,
+      document: live,
+    };
+  }
+
+  const target = snap.disposalDocuments
+    .filter(isEpcDisposalDocument)
+    .find((d) => d.id === params.disposalId);
+
+  if (!target) {
+    return {
+      success: false,
+      removedCount: 0,
+      errorMessage: 'Không tìm thấy phiếu xuất hủy.',
+    };
+  }
+  if (target.warehouseId !== params.activeWarehouseId) {
+    return {
+      success: false,
+      removedCount: 0,
+      errorMessage: 'Phiếu xuất hủy không thuộc kho đang làm việc.',
+    };
+  }
+  if (target.status !== EpcDisposalStatus.DRAFT) {
+    return {
+      success: false,
+      removedCount: 0,
+      errorMessage:
+        target.status === EpcDisposalStatus.CANCELLED
+          ? 'Phiếu xuất hủy đã bị hủy, không thể xóa EPC.'
+          : 'Phiếu xuất hủy đã hoàn thành, không thể xóa EPC.',
+    };
+  }
+
+  const matchedLines = target.acceptedEpcLines.filter((line) =>
+    uniqueTargetIds.has(line.epcId)
+  );
+
+  if (
+    params.strictSelectionValidation &&
+    matchedLines.length !== uniqueTargetIds.size
+  ) {
+    return {
+      success: false,
+      removedCount: 0,
+      errorMessage:
+        'Một số EPC đã chọn không còn tồn tại trên phiếu xuất hủy tạm. Giao dịch đã bị hủy bỏ nguyên vẹn.',
+    };
+  }
+
+  if (params.expectedSelectionSignature !== undefined) {
+    const actualSig = computeCanonicalSelectionSignature(
+      matchedLines.map((l) => l.epcId)
+    );
+    if (actualSig !== params.expectedSelectionSignature.trim()) {
+      return {
+        success: false,
+        removedCount: 0,
+        errorMessage:
+          'Danh sách EPC đã thay đổi sau khi mở xác nhận. Vui lòng rà soát lại.',
+      };
+    }
+  }
+
+  if (matchedLines.length === 0) {
+    return {
+      success: true,
+      removedCount: 0,
+      removedIds: [],
+      operationId: opId,
+      document: target,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  let actualRemovedCount = 0;
+  let removedIds: string[] = [];
+
+  const commitResult = repo.commitDomainUpdateWithResult(
+    (working) => {
+      const idx = working.disposalDocuments.findIndex(
+        (d) => d.id === params.disposalId
+      );
+      if (idx < 0) {
+        throw new Error('Không tìm thấy phiếu xuất hủy.');
+      }
+      const current = working.disposalDocuments[idx];
+      if (
+        !isEpcDisposalDocument(current) ||
+        current.status !== EpcDisposalStatus.DRAFT
+      ) {
+        throw new Error('Chỉ được xóa EPC khi phiếu đang ở trạng thái Tạm.');
+      }
+
+      const txMatched = current.acceptedEpcLines.filter((line) =>
+        uniqueTargetIds.has(line.epcId)
+      );
+      if (
+        params.strictSelectionValidation &&
+        txMatched.length !== uniqueTargetIds.size
+      ) {
+        throw new Error(
+          'Một số EPC đã chọn không còn tồn tại trên phiếu xuất hủy tạm.'
+        );
+      }
+
+      if (params.expectedSelectionSignature !== undefined) {
+        const txSig = computeCanonicalSelectionSignature(
+          txMatched.map((l) => l.epcId)
+        );
+        if (txSig !== params.expectedSelectionSignature.trim()) {
+          throw new Error(
+            'Danh sách EPC đã thay đổi trong lúc xác nhận. Vui lòng rà soát lại.'
+          );
+        }
+      }
+
+      const nextLines = current.acceptedEpcLines.filter(
+        (line) => !uniqueTargetIds.has(line.epcId)
+      );
+      actualRemovedCount = current.acceptedEpcLines.length - nextLines.length;
+      removedIds = txMatched.map((l) => l.epcId);
+
+      const updatedDoc: EpcDisposalDocument = {
+        ...current,
+        acceptedEpcLines: nextLines,
+        updatedAt: nowIso,
+      };
+      working.disposalDocuments[idx] = updatedDoc;
+
+      appendAuditEvent(working, {
+        eventId: auditEventId,
+        eventType: 'EPC_DISPOSAL_DRAFT_EPCS_BULK_REMOVED',
+        moduleId: 'P7',
+        warehouseId: current.warehouseId,
+        actorId: perm.resolvedActorId,
+        actorName: perm.resolvedActorName,
+        actorRole: perm.resolvedRole,
+        entityType: 'DISPOSAL_DOCUMENT',
+        entityId: current.id,
+        documentCode: current.documentCode,
+        afterState: {
+          authority: R25_SOURCE_AUTHORITIES.VALID_EPC_BULK_REMOVAL,
+          removedCount: actualRemovedCount,
+          removedIds,
+          remainingLineCount: nextLines.length,
+        },
+        summary: `Xóa ${actualRemovedCount} EPC khỏi phiếu xuất hủy tạm ${current.documentCode}.`,
+        occurredAt: nowIso,
+      });
+
+      return working;
+    },
+    { requireDurablePersistence: true }
+  );
+
+  if (!commitResult.committed) {
+    const isPersistenceFailure =
+      commitResult.rejectionCode === 'PERSISTENCE_FAILED' ||
+      commitResult.persistenceOutcome === PersistenceOutcome.PERSISTENCE_FAILED;
+    return {
+      success: false,
+      removedCount: 0,
+      errorCode: isPersistenceFailure ? 'PERSISTENCE_FAILED' : 'COMMIT_FAILED',
+      errorMessage: isPersistenceFailure
+        ? (commitResult.persistenceError ??
+          'Không thể lưu thay đổi danh sách EPC vào bộ nhớ trình duyệt. Dữ liệu cũ vẫn được giữ nguyên.')
+        : (commitResult.updaterError ?? 'Không thể xóa các EPC đã chọn khỏi phiếu tạm.'),
+      persistenceOutcome: commitResult.persistenceOutcome,
+    };
+  }
+
+  const updated = commitResult.snapshot.disposalDocuments
+    .filter(isEpcDisposalDocument)
+    .find((d) => d.id === params.disposalId);
+
+  return {
+    success: true,
+    removedCount: actualRemovedCount,
+    removedIds,
+    operationId: opId,
+    document: updated,
+    persistenceOutcome: commitResult.persistenceOutcome,
+  };
+}
+
+export interface P7DraftCancellationResult extends DraftCancellationBaseResult {
+  document?: EpcDisposalDocument;
+  snapshot?: DocumentCancellationSnapshot<EpcDisposalCancellationSnapshotData>;
+  persistenceOutcome?: PersistenceOutcome;
+}
+
+export type CancelDisposalDraftResult = P7DraftCancellationResult;
+
+/**
+ * Phase 07 R2.5 — Atomically cancels a persisted P7 DRAFT EPC Disposal document (`DRAFT -> CANCELLED`).
+ * - Authority: HUMAN_BA_DRAFT_DOCUMENT_CANCELLATION_V1.0.
+ * - Permanently freezes DocumentCancellationSnapshot; NEVER hard-deletes or reopens.
+ * - ZERO EPC operational cancellation, ZERO inventory deduction, ZERO accounting write-off handoff.
+ * - Rejects COMPLETED and already CANCELLED documents (idempotent on same cancellationOperationId).
+ */
+export interface P7CancellationWorkingPayload {
+  reasonCode?: DisposalReasonCode | null;
+  customReason?: string | null;
+  acceptedEpcLines?: DisposalAcceptedEpcLine[];
+  expectedBaseUpdatedAt?: string | null;
+}
+
+export function buildP7CancellationReviewSignature(params: {
+  disposalId: string;
+  baseUpdatedAt?: string | null;
+  reasonCode: DisposalReasonCode | null;
+  customReason: string | null;
+  acceptedEpcLines: readonly DisposalAcceptedEpcLine[];
+}): string {
+  const lineParts = params.acceptedEpcLines
+    .map((l) => `E:${l.epcId}:${l.epcCode.trim().toUpperCase()}`)
+    .sort();
+  return computeCanonicalPayloadSignature([
+    `P7-CANCEL:${params.disposalId}`,
+    `REV:${params.baseUpdatedAt ?? 'ANY'}`,
+    `REASON:${params.reasonCode ?? 'NONE'}:${(params.customReason ?? '').trim()}`,
+    ...lineParts,
+  ]);
+}
+
+export function cancelDisposalDraft(
+  repo: MockDomainRepository,
+  params: {
+    disposalId: string;
+    activeWarehouseId: string;
+    workingPayload?: P7CancellationWorkingPayload;
+    reviewedPayloadSignature?: string;
+    cancellationOperationId?: string;
+    actor?: PermissionCheckInputActor;
+    nowIso?: string;
+  }
+): P7DraftCancellationResult {
+  const perm = checkActorPermission(
+    params.actor,
+    AppCapability.DISPOSE_EPC,
+    params.activeWarehouseId
+  );
+  if (!perm.allowed) {
+    return {
+      success: false,
+      errorCode: 'PERMISSION_DENIED',
+      message: perm.message ?? 'Không có quyền thực hiện thao tác hủy phiếu xuất hủy.',
+    };
+  }
+
+  const opId =
+    params.cancellationOperationId?.trim() ||
+    createStableOperationId('CANCEL-P7');
+  const nowIso = params.nowIso ?? new Date().toISOString();
+
+  const preSnap = repo.getSnapshot();
+  const preDoc = preSnap.disposalDocuments
+    .filter(isEpcDisposalDocument)
+    .find((d) => d.id === params.disposalId);
+
+  if (
+    preDoc &&
+    preDoc.status === EpcDisposalStatus.CANCELLED &&
+    preDoc.cancellationOperationId === opId
+  ) {
+    return {
+      success: true,
+      idempotentReplay: true,
+      document: preDoc,
+      snapshot: preDoc.cancellationSnapshot ?? undefined,
+      cancellationOperationId: opId,
+      message: `Phiếu xuất hủy ${preDoc.documentCode} đã được hủy trước đó.`,
+    };
+  }
+
+  let cancelledDoc: EpcDisposalDocument | undefined;
+  let frozenSnapshot:
+    | DocumentCancellationSnapshot<EpcDisposalCancellationSnapshotData>
+    | undefined;
+  let failCode: DraftCancellationBaseResult['errorCode'];
+  let failMsg: string | undefined;
+
+  const commitRes = repo.commitDomainUpdateWithResult(
+    (working) => {
+      const idx = working.disposalDocuments.findIndex(
+        (d) => d.id === params.disposalId && isEpcDisposalDocument(d)
+      );
+      if (idx < 0) {
+        failCode = 'NOT_FOUND';
+        failMsg = 'Không tìm thấy phiếu xuất hủy cần hủy.';
+        throw new Error(failMsg);
+      }
+
+      const current = working.disposalDocuments[idx] as EpcDisposalDocument;
+      if (current.warehouseId !== params.activeWarehouseId) {
+        failCode = 'PERMISSION_DENIED';
+        failMsg = 'Phiếu xuất hủy không thuộc kho đang làm việc.';
+        throw new Error(failMsg);
+      }
+
+      if (
+        current.status === EpcDisposalStatus.CANCELLED &&
+        current.cancellationOperationId === opId
+      ) {
+        cancelledDoc = current;
+        frozenSnapshot = current.cancellationSnapshot ?? undefined;
+        return working;
+      }
+
+      if (current.status !== EpcDisposalStatus.DRAFT) {
+        failCode = 'INVALID_STATUS';
+        failMsg =
+          current.status === EpcDisposalStatus.CANCELLED
+            ? `Phiếu xuất hủy ${current.documentCode} đã bị hủy trước đó.`
+            : `Chỉ có thể hủy phiếu xuất hủy ở trạng thái Tạm. Phiếu ${current.documentCode} đã hoàn thành.`;
+        throw new Error(failMsg);
+      }
+
+      if (
+        params.workingPayload?.expectedBaseUpdatedAt &&
+        current.updatedAt !== params.workingPayload.expectedBaseUpdatedAt
+      ) {
+        failCode = 'STALE_CONFIRMATION';
+        failMsg =
+          'Phiếu xuất hủy tạm đã thay đổi trước khi xác nhận hủy. Vui lòng kiểm tra lại.';
+        throw new Error(failMsg);
+      }
+
+      const effectiveReasonCode =
+        params.workingPayload?.reasonCode !== undefined
+          ? params.workingPayload.reasonCode
+          : current.reasonCode;
+      const effectiveCustomReason =
+        params.workingPayload?.customReason !== undefined
+          ? params.workingPayload.customReason
+          : current.customReason;
+      const effectiveReasonDisplay = formatDisposalReasonDisplay(
+        effectiveReasonCode,
+        effectiveCustomReason
+      );
+      const effectiveLines: DisposalAcceptedEpcLine[] =
+        params.workingPayload?.acceptedEpcLines !== undefined
+          ? JSON.parse(JSON.stringify(params.workingPayload.acceptedEpcLines))
+          : JSON.parse(JSON.stringify(current.acceptedEpcLines));
+
+      if (params.reviewedPayloadSignature) {
+        const expectedSig = buildP7CancellationReviewSignature({
+          disposalId: current.id,
+          baseUpdatedAt:
+            params.workingPayload?.expectedBaseUpdatedAt ?? current.updatedAt,
+          reasonCode: effectiveReasonCode,
+          customReason: effectiveCustomReason,
+          acceptedEpcLines: effectiveLines,
+        });
+        if (expectedSig !== params.reviewedPayloadSignature) {
+          failCode = 'STALE_CONFIRMATION';
+          failMsg =
+            'Dữ liệu phiếu xuất hủy đã thay đổi sau khi mở xác nhận hủy. Vui lòng kiểm tra và xác nhận lại.';
+          throw new Error(failMsg);
+        }
+      }
+
+      const preservedAutoFixIds = (working.autoFixOperations ?? [])
+        .filter((op) => op.relatedDocumentId === current.id)
+        .map((op) => op.autoFixId);
+
+      const snapshot: DocumentCancellationSnapshot<EpcDisposalCancellationSnapshotData> =
+        {
+          cancellationOperationId: opId,
+          documentId: current.id,
+          documentCode: current.documentCode,
+          documentType: 'EPC_DISPOSAL',
+          warehouseId: current.warehouseId,
+          previousStatus: EpcDisposalStatus.DRAFT,
+          resultingStatus: 'CANCELLED',
+          cancelledAt: nowIso,
+          cancelledById: perm.resolvedActorId,
+          cancelledByName: perm.resolvedActorName,
+          sourceDocumentReferences: {
+            warehouseId: current.warehouseId,
+          },
+          preservedAutoFixIds,
+          nonCompletionDisclaimer: CANCELLATION_NON_COMPLETION_DISCLAIMER,
+          frozenData: {
+            reasonCode: effectiveReasonCode,
+            customReason: effectiveCustomReason,
+            reasonDisplay: effectiveReasonDisplay,
+            acceptedEpcLines: effectiveLines,
+            createdById: current.createdById,
+            createdByName: current.createdByName,
+            createdAt: current.createdAt,
+            totalAcceptedEpcs: effectiveLines.length,
+          },
+        };
+
+      const updatedDoc: EpcDisposalDocument = {
+        ...current,
+        reasonCode: effectiveReasonCode,
+        customReason: effectiveCustomReason,
+        reasonDisplay: effectiveReasonDisplay,
+        acceptedEpcLines: effectiveLines,
+        status: EpcDisposalStatus.CANCELLED,
+        updatedAt: nowIso,
+        cancelledAt: nowIso,
+        cancelledById: perm.resolvedActorId,
+        cancelledByName: perm.resolvedActorName,
+        cancellationOperationId: opId,
+        cancellationSnapshot: snapshot,
+      };
+
+      working.disposalDocuments[idx] = updatedDoc;
+
+      appendAuditEvent(working, {
+        eventId: `AUD-P7-CANCEL-${opId}`,
+        eventType: 'EPC_DISPOSAL_DRAFT_CANCELLED',
+        moduleId: 'P7',
+        warehouseId: current.warehouseId,
+        actorId: perm.resolvedActorId,
+        actorName: perm.resolvedActorName,
+        actorRole: perm.resolvedRole,
+        entityType: 'DISPOSAL_DOCUMENT',
+        entityId: current.id,
+        documentCode: current.documentCode,
+        beforeState: { status: EpcDisposalStatus.DRAFT },
+        afterState: {
+          status: EpcDisposalStatus.CANCELLED,
+          authority: R25_SOURCE_AUTHORITIES.DRAFT_DOCUMENT_CANCELLATION,
+          cancellationOperationId: opId,
+          frozenLineCount: current.acceptedEpcLines.length,
+        },
+        summary: `Hủy phiếu xuất hủy tạm ${current.documentCode} (${current.acceptedEpcLines.length} EPC chưa hủy tác nghiệp).`,
+        occurredAt: nowIso,
+      });
+
+      cancelledDoc = updatedDoc;
+      frozenSnapshot = snapshot;
+      return working;
+    },
+    { requireDurablePersistence: true }
+  );
+
+  if (!commitRes.committed || !cancelledDoc) {
+    const isPersistFail =
+      !failCode &&
+      (commitRes.rejectionCode === 'PERSISTENCE_FAILED' ||
+        commitRes.persistenceOutcome === PersistenceOutcome.PERSISTENCE_FAILED);
+    return {
+      success: false,
+      errorCode: isPersistFail
+        ? 'PERSISTENCE_FAILED'
+        : failCode ?? 'VALIDATION_FAILED',
+      message: isPersistFail
+        ? 'Không thể lưu bền vững thao tác hủy phiếu xuất hủy.'
+        : failMsg ??
+          commitRes.updaterError ??
+          'Không thể hủy phiếu xuất hủy tạm.',
+      cancellationOperationId: opId,
+      persistenceOutcome: commitRes.persistenceOutcome,
+    };
+  }
+
+  return {
+    success: true,
+    idempotentReplay: false,
+    document: cancelledDoc,
+    snapshot: frozenSnapshot,
+    cancellationOperationId: opId,
+    message: `Đã hủy phiếu xuất hủy ${cancelledDoc.documentCode}.`,
+    persistenceOutcome: commitRes.persistenceOutcome,
+  };
+}
+
+

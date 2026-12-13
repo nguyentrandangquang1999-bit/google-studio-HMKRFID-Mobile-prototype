@@ -451,3 +451,139 @@ export function getEligibleLocalScanSkus(
       return a.sku.code.localeCompare(b.sku.code);
     });
 }
+
+/**
+ * Phase 07 R2.2 (`HUMAN_BA_P3_DESTINATION_RESULT_TABS_V1.0`):
+ * Merges a newly recorded Global or Local RFID scan batch into the active P3 working operation
+ * for the same warehouse and destination without losing prior scans or duplicating canonical EPCs.
+ */
+export function mergeP3ScanBatchIntoOperation(
+  existing: import('../../../domain/models/locationTransfer').LocationTransferOperation | null,
+  incoming: {
+    operationId: string;
+    activeWarehouseId: string;
+    destinationLocationId: string;
+    destinationLocationPath: string;
+    scanMode: LocationScanMode;
+    selectedSkuId: string | null;
+    selectedSkuCode: string | null;
+    recordedValidEpcs: P3RecordedEpc[];
+    recordedInvalidEpcs: P3RecordedEpc[];
+    nowIso: string;
+  }
+): import('../../../domain/models/locationTransfer').LocationTransferOperation {
+  const canMerge =
+    existing !== null &&
+    existing.activeWarehouseId === incoming.activeWarehouseId &&
+    existing.destinationLocationId === incoming.destinationLocationId;
+
+  if (!canMerge) {
+    return {
+      operationId: incoming.operationId,
+      activeWarehouseId: incoming.activeWarehouseId,
+      destinationLocationId: incoming.destinationLocationId,
+      destinationLocationPath: incoming.destinationLocationPath,
+      scanMode: incoming.scanMode,
+      selectedSkuId:
+        incoming.scanMode === LocationScanMode.LOCAL
+          ? incoming.selectedSkuId
+          : null,
+      selectedSkuCode:
+        incoming.scanMode === LocationScanMode.LOCAL
+          ? incoming.selectedSkuCode
+          : null,
+      recordedValidEpcs: [...incoming.recordedValidEpcs],
+      recordedInvalidEpcs: [...incoming.recordedInvalidEpcs],
+      createdAt: incoming.nowIso,
+      updatedAt: incoming.nowIso,
+    };
+  }
+
+  const validMap = new Map<string, P3RecordedEpc>();
+  const invalidMap = new Map<string, P3RecordedEpc>();
+
+  for (const item of existing.recordedValidEpcs) {
+    validMap.set(item.epcCode.trim().toUpperCase(), item);
+  }
+  for (const item of existing.recordedInvalidEpcs) {
+    invalidMap.set(item.epcCode.trim().toUpperCase(), item);
+  }
+
+  // Incoming latest classification overrides stale entries cleanly without duplicates
+  for (const item of incoming.recordedValidEpcs) {
+    const key = item.epcCode.trim().toUpperCase();
+    invalidMap.delete(key);
+    validMap.set(key, item);
+  }
+  for (const item of incoming.recordedInvalidEpcs) {
+    const key = item.epcCode.trim().toUpperCase();
+    // Preserve an already-valid EPC from a prior Global/matching Local scan instead of
+    // downgrading it due to an unrelated Local SKU scan mismatch
+    if (
+      validMap.has(key) &&
+      item.validationOutcome === P3EpcValidationOutcome.INVALID_SKU_MISMATCH
+    ) {
+      continue;
+    }
+    validMap.delete(key);
+    invalidMap.set(key, item);
+  }
+
+  const staysSingleLocalSku =
+    existing.scanMode === LocationScanMode.LOCAL &&
+    incoming.scanMode === LocationScanMode.LOCAL &&
+    existing.selectedSkuId !== null &&
+    existing.selectedSkuId === incoming.selectedSkuId;
+
+  return {
+    operationId: existing.operationId,
+    activeWarehouseId: incoming.activeWarehouseId,
+    destinationLocationId: incoming.destinationLocationId,
+    destinationLocationPath: incoming.destinationLocationPath,
+    scanMode: staysSingleLocalSku
+      ? LocationScanMode.LOCAL
+      : LocationScanMode.GLOBAL,
+    selectedSkuId: staysSingleLocalSku ? existing.selectedSkuId : null,
+    selectedSkuCode: staysSingleLocalSku ? existing.selectedSkuCode : null,
+    recordedValidEpcs: Array.from(validMap.values()),
+    recordedInvalidEpcs: Array.from(invalidMap.values()),
+    createdAt: existing.createdAt,
+    updatedAt: incoming.nowIso,
+  };
+}
+
+/**
+ * Computes the presentation-only "Chưa quét" Local Scan SKU scope.
+ * Never fabricates expected EPC identities or dumps warehouse stock.
+ * Only lists SKUs explicitly added via "Tìm và Thêm SKU" that do not yet have any scanned EPCs.
+ */
+export function computeP3UnscannedLocalSkus(
+  dataset: SharedDomainDataset,
+  localSelectedSkuIds: readonly string[],
+  grouping: P3GroupedEpcSummary
+): import('../../../domain/models/locationTransfer').P3UnscannedLocalSkuItem[] {
+  if (localSelectedSkuIds.length === 0) {
+    return [];
+  }
+  const scannedSkuIds = new Set<string>();
+  for (const group of grouping.allGroups) {
+    if (group.skuId && (group.validCount > 0 || group.invalidCount > 0)) {
+      scannedSkuIds.add(group.skuId);
+    }
+  }
+
+  const result: import('../../../domain/models/locationTransfer').P3UnscannedLocalSkuItem[] =
+    [];
+  for (const skuId of localSelectedSkuIds) {
+    if (scannedSkuIds.has(skuId)) continue;
+    const sku = dataset.skus.find((s) => s.id === skuId);
+    if (!sku) continue;
+    result.push({
+      skuId: sku.id,
+      skuCode: sku.code,
+      skuName: sku.name,
+    });
+  }
+  return result;
+}
+

@@ -11,15 +11,29 @@ import {
   PermissionCheckInputActor,
 } from '../../../domain/models/permissions';
 import {
+  CANCELLATION_NON_COMPLETION_DISCLAIMER,
+  computeCanonicalPayloadSignature,
+  computeCanonicalSelectionSignature,
+  createStableOperationId,
+  DocumentCancellationSnapshot,
+  DraftCancellationBaseResult,
+  R25_SOURCE_AUTHORITIES,
+  R26_SOURCE_AUTHORITIES,
+  ValidEpcBulkRemovalBaseResult,
+} from '../../../domain/models/documentCancellation';
+import {
   DispatchedEpcHandoffItem,
   DispatchedNonRfidHandoffItem,
   isTransferDocument,
   isValidTransferGoodsType,
   MaterialEpcChange,
+  NonRfidTransferLine,
   P1EpcValidationOutcome,
   PendingCorrectionIntent,
   RecordedEpc,
+  RfidTransferLine,
   TransferDocument,
+  TransferDraftCancellationData,
   TransferGoodsType,
   TransferOrigin,
   TransferP2Handoff,
@@ -158,7 +172,11 @@ export function getTransferDocumentById(
 export function assertEditableTransfer(doc: TransferDocument): void {
   if (doc.status !== TransferStatus.DRAFT) {
     const label =
-      doc.status === TransferStatus.COMPLETED ? 'Hoàn thành' : 'Đang đi';
+      doc.status === TransferStatus.COMPLETED
+        ? 'Hoàn thành'
+        : doc.status === TransferStatus.CANCELLED
+          ? 'Đã hủy'
+          : 'Đang đi';
     throw new Error(
       `Phiếu chuyển ${doc.documentCode} đang ở trạng thái ${label} (Read-only) và không thể chỉnh sửa.`
     );
@@ -639,19 +657,27 @@ function resolveTargetDocument(
 
     if (rawDoc.status !== TransferStatus.DRAFT) {
       const statusLabel =
-        rawDoc.status === TransferStatus.COMPLETED ? 'Hoàn thành' : 'Đang đi';
+        rawDoc.status === TransferStatus.COMPLETED
+          ? 'Hoàn thành'
+          : rawDoc.status === TransferStatus.CANCELLED
+            ? 'Đã hủy'
+            : 'Đang đi';
       return {
         valid: false,
         errorCode:
-          mode === 'COMPLETE_OUTBOUND'
-            ? 'TRANSFER_ALREADY_DISPATCHED'
-            : 'READ_ONLY_TRANSFER_MUTATION_NOT_ALLOWED',
+          rawDoc.status === TransferStatus.CANCELLED
+            ? 'READ_ONLY_TRANSFER_MUTATION_NOT_ALLOWED'
+            : mode === 'COMPLETE_OUTBOUND'
+              ? 'TRANSFER_ALREADY_DISPATCHED'
+              : 'READ_ONLY_TRANSFER_MUTATION_NOT_ALLOWED',
         errorMessage:
-          mode === 'COMPLETE_OUTBOUND'
-            ? rawDoc.status === TransferStatus.COMPLETED
-              ? 'Phiếu chuyển này đã hoàn thành nhận hàng và không thể xuất lại.'
-              : 'Phiếu chuyển này đã hoàn thành và đang vận chuyển.'
-            : `Phiếu chuyển đang ở trạng thái ${statusLabel} (Read-only) và không thể lưu thay đổi.`,
+          rawDoc.status === TransferStatus.CANCELLED
+            ? `Phiếu chuyển ${rawDoc.documentCode} đã bị hủy và không thể chỉnh sửa hoặc hoàn thành.`
+            : mode === 'COMPLETE_OUTBOUND'
+              ? rawDoc.status === TransferStatus.COMPLETED
+                ? 'Phiếu chuyển này đã hoàn thành nhận hàng và không thể xuất lại.'
+                : 'Phiếu chuyển này đã hoàn thành và đang vận chuyển.'
+              : `Phiếu chuyển đang ở trạng thái ${statusLabel} (Read-only) và không thể lưu thay đổi.`,
         existingIndex: idx,
         existingDoc: rawDoc,
       };
@@ -700,10 +726,15 @@ function resolveTargetDocument(
         return {
           valid: false,
           errorCode:
-            mode === 'COMPLETE_OUTBOUND'
-              ? 'TRANSFER_ALREADY_DISPATCHED'
-              : 'READ_ONLY_TRANSFER_MUTATION_NOT_ALLOWED',
-          errorMessage: `Thao tác chuyển hàng này đã được hoàn thành (${matched.documentCode}).`,
+            matched.status === TransferStatus.CANCELLED
+              ? 'READ_ONLY_TRANSFER_MUTATION_NOT_ALLOWED'
+              : mode === 'COMPLETE_OUTBOUND'
+                ? 'TRANSFER_ALREADY_DISPATCHED'
+                : 'READ_ONLY_TRANSFER_MUTATION_NOT_ALLOWED',
+          errorMessage:
+            matched.status === TransferStatus.CANCELLED
+              ? `Phiếu chuyển ${matched.documentCode} đã bị hủy và không thể mở lại.`
+              : `Thao tác chuyển hàng này đã được hoàn thành (${matched.documentCode}).`,
           existingIndex: opIdx,
           existingDoc: matched,
         };
@@ -1787,3 +1818,637 @@ export function completeTransferOutbound(
     persistenceError: commitResult.persistenceError,
   };
 }
+
+export interface P1ValidEpcBulkRemovalResult extends ValidEpcBulkRemovalBaseResult {
+  document?: TransferDocument;
+  persistenceOutcome?: PersistenceOutcome;
+}
+
+export interface P1DraftCancellationResult extends DraftCancellationBaseResult {
+  document?: TransferDocument;
+  snapshot?: DocumentCancellationSnapshot<TransferDraftCancellationData>;
+  persistenceOutcome?: PersistenceOutcome;
+}
+
+/**
+ * Pure working-draft helper for P1 Valid EPC bulk removal (Phase 07 R2.5).
+ * Removes selected canonical valid EPC codes from the working draft without mutating EPC Master or inventory.
+ */
+export function removeValidEpcsFromWorkingDraft(
+  workingDraft: TransferWorkingDraft,
+  epcCodes: readonly string[]
+): {
+  workingDraft: TransferWorkingDraft;
+  removedCount: number;
+  removedEpcCodes: string[];
+} {
+  if (
+    workingDraft.status !== TransferStatus.DRAFT ||
+    workingDraft.goodsType !== TransferGoodsType.RFID
+  ) {
+    return { workingDraft, removedCount: 0, removedEpcCodes: [] };
+  }
+
+  const targetCodes = new Set(
+    epcCodes.map((c) => c.trim().toUpperCase()).filter(Boolean)
+  );
+  if (targetCodes.size === 0) {
+    return { workingDraft, removedCount: 0, removedEpcCodes: [] };
+  }
+
+  const removedEpcCodes: string[] = [];
+  const nextRecordedEpcs = workingDraft.recordedEpcs.filter((item) => {
+    const norm = item.epcCode.trim().toUpperCase();
+    if (targetCodes.has(norm) && isValidP1Outcome(item.validationOutcome)) {
+      removedEpcCodes.push(item.epcCode);
+      return false;
+    }
+    return true;
+  });
+
+  if (removedEpcCodes.length === 0) {
+    return { workingDraft, removedCount: 0, removedEpcCodes: [] };
+  }
+
+  return {
+    workingDraft: {
+      ...workingDraft,
+      recordedEpcs: nextRecordedEpcs,
+      isDirty: true,
+    },
+    removedCount: removedEpcCodes.length,
+    removedEpcCodes,
+  };
+}
+
+/**
+ * Phase 07 R2.5 — Atomically removes selected VALID EPCs from a persisted P1 DRAFT transfer document.
+ * - Authority: HUMAN_BA_VALID_EPC_BULK_REMOVAL_V1.0.
+ * - Enforces AppCapability.CREATE_TRANSFER, sourceWarehouseId match, and `{ requireDurablePersistence: true }`.
+ * - Rejects IN_TRANSIT, COMPLETED, and CANCELLED documents.
+ * - Automatically removes dynamically scanned SKU groups with 0 remaining EPCs and recalculates totalValue.
+ * - Zero mutation to EPC Master or InventoryRecord.
+ */
+export function removeValidEpcsFromTransferDraft(
+  repository: MockDomainRepository,
+  params: {
+    documentId: string;
+    sourceWarehouseId: string;
+    epcCodes: readonly string[];
+    operationId?: string;
+    expectedSelectionSignature?: string;
+    actor?: PermissionCheckInputActor | null;
+    nowIso?: string;
+  }
+): P1ValidEpcBulkRemovalResult {
+  const perm = checkActorPermission(
+    params.actor,
+    AppCapability.CREATE_TRANSFER,
+    params.sourceWarehouseId
+  );
+  if (!perm.allowed) {
+    return {
+      success: false,
+      removedCount: 0,
+      removedIds: [],
+      removedEpcCodes: [],
+      errorCode: 'PERMISSION_DENIED',
+      message: perm.message ?? 'Không có quyền thao tác phiếu chuyển hàng.',
+    };
+  }
+
+  const diagnostics = repository.getDiagnostics();
+  if (diagnostics.persistenceBlocked) {
+    return {
+      success: false,
+      removedCount: 0,
+      removedIds: [],
+      removedEpcCodes: [],
+      errorCode: 'PERSISTENCE_FAILED',
+      message:
+        'Kho lưu trữ đang bị khóa bảo vệ chờ khôi phục; không thể xóa EPC khỏi phiếu tạm.',
+      persistenceOutcome: diagnostics.persistenceOutcome,
+    };
+  }
+
+  const uniqueTargetCodes = Array.from(
+    new Set(params.epcCodes.map((c) => c.trim().toUpperCase()).filter(Boolean))
+  );
+  if (uniqueTargetCodes.length === 0) {
+    return {
+      success: false,
+      removedCount: 0,
+      removedIds: [],
+      removedEpcCodes: [],
+      errorCode: 'EMPTY_SELECTION',
+      message: 'Vui lòng chọn ít nhất 1 EPC hợp lệ để xóa.',
+    };
+  }
+
+  const opId = params.operationId?.trim() || createStableOperationId('P1-REM');
+  const auditEventId = `AUD-P1-BULK-REM-${opId}`;
+  const preSnap = repository.getSnapshot();
+  const existingReplayEvent = (preSnap.auditEvents ?? []).find(
+    (ev) => ev.eventId === auditEventId
+  );
+  if (existingReplayEvent) {
+    const liveDoc = getTransferDocumentById(repository, params.documentId);
+    const replayCodes = Array.isArray(
+      existingReplayEvent.afterState?.removedEpcCodes
+    )
+      ? (existingReplayEvent.afterState.removedEpcCodes as string[])
+      : [];
+    return {
+      success: true,
+      idempotentReplay: true,
+      removedCount: replayCodes.length,
+      removedIds: replayCodes,
+      removedEpcCodes: replayCodes,
+      document: liveDoc ?? undefined,
+      operationId: opId,
+      message: `Đã xử lý xóa ${replayCodes.length} EPC hợp lệ trước đó.`,
+    };
+  }
+
+  const now = params.nowIso ?? new Date().toISOString();
+  let updatedDoc: TransferDocument | undefined;
+  let removedCodes: string[] = [];
+  let failCode: ValidEpcBulkRemovalBaseResult['errorCode'];
+  let failMsg: string | undefined;
+
+  const commitRes = repository.commitDomainUpdateWithResult(
+    (dataset) => {
+      const idx = dataset.transferDocuments.findIndex(
+        (d) => d.id === params.documentId && isTransferDocument(d)
+      );
+      if (idx < 0) {
+        failCode = 'NOT_FOUND';
+        failMsg = 'Không tìm thấy phiếu chuyển cần cập nhật.';
+        throw new Error(failMsg);
+      }
+      const doc = dataset.transferDocuments[idx] as TransferDocument;
+      if (doc.sourceWarehouseId !== params.sourceWarehouseId) {
+        failCode = 'PERMISSION_DENIED';
+        failMsg = 'Phiếu chuyển không thuộc kho đi đang thao tác.';
+        throw new Error(failMsg);
+      }
+      if (doc.status !== TransferStatus.DRAFT) {
+        failCode = 'INVALID_STATUS';
+        failMsg = `Phiếu chuyển ${doc.documentCode} không ở trạng thái Tạm nên không thể xóa EPC.`;
+        throw new Error(failMsg);
+      }
+      if (doc.goodsType !== TransferGoodsType.RFID) {
+        failCode = 'VALIDATION_FAILED';
+        failMsg = 'Xóa EPC chỉ áp dụng cho phiếu chuyển hàng loại RFID.';
+        throw new Error(failMsg);
+      }
+
+      const flatEpcs = flattenRfidLines(doc.rfidLines);
+      const validByNorm = new Map<string, RecordedEpc>();
+      for (const epc of flatEpcs) {
+        if (isValidP1Outcome(epc.validationOutcome)) {
+          validByNorm.set(epc.epcCode.trim().toUpperCase(), epc);
+        }
+      }
+
+      const matchedRemovable: RecordedEpc[] = [];
+      for (const code of uniqueTargetCodes) {
+        const found = validByNorm.get(code);
+        if (!found) {
+          failCode = 'INELIGIBLE_SELECTION';
+          failMsg = `EPC ${code} không còn nằm trong danh sách hợp lệ của phiếu tạm ${doc.documentCode}. Giao dịch đã được hủy bỏ nguyên vẹn.`;
+          throw new Error(failMsg);
+        }
+        matchedRemovable.push(found);
+      }
+
+      if (params.expectedSelectionSignature !== undefined) {
+        const actualSig = computeCanonicalSelectionSignature(
+          matchedRemovable.map((e) => e.epcCode.trim().toUpperCase())
+        );
+        if (actualSig !== params.expectedSelectionSignature.trim()) {
+          failCode = 'STALE_CONFIRMATION';
+          failMsg =
+            'Danh sách EPC đã thay đổi sau khi mở xác nhận. Vui lòng rà soát lại và thử lại.';
+          throw new Error(failMsg);
+        }
+      }
+
+      const targetSet = new Set(uniqueTargetCodes);
+      const remainingEpcs = flatEpcs.filter(
+        (epc) => !targetSet.has(epc.epcCode.trim().toUpperCase())
+      );
+      const nextRfidLines = buildRfidLinesFromRecordedEpcs(remainingEpcs);
+      const nextTotals = computeTransferTotals(
+        {
+          goodsType: doc.goodsType,
+          rfidLines: nextRfidLines,
+          nonRfidLines: doc.nonRfidLines,
+        },
+        dataset.skus
+      );
+
+      const nextDoc: TransferDocument = {
+        ...doc,
+        rfidLines: nextRfidLines,
+        totalValue: nextTotals.totalValue,
+        updatedAt: now,
+      };
+      dataset.transferDocuments[idx] = nextDoc;
+
+      removedCodes = matchedRemovable.map((e) => e.epcCode);
+      appendAuditEvent(dataset, {
+        eventId: auditEventId,
+        eventType: 'TRANSFER_DRAFT_VALID_EPCS_BULK_REMOVED',
+        moduleId: 'P1',
+        warehouseId: doc.sourceWarehouseId,
+        actorId: perm.resolvedActorId,
+        actorName: perm.resolvedActorName,
+        actorRole: perm.resolvedRole,
+        entityType: 'TRANSFER_DOCUMENT',
+        entityId: doc.id,
+        documentCode: doc.documentCode,
+        afterState: {
+          authority: R25_SOURCE_AUTHORITIES.VALID_EPC_BULK_REMOVAL,
+          removedCount: removedCodes.length,
+          removedEpcCodes: removedCodes,
+          remainingValidCount: nextTotals.totalValidEpcCount,
+          remainingTotalValue: nextTotals.totalValue,
+        },
+        summary: `Xóa ${removedCodes.length} EPC hợp lệ khỏi phiếu chuyển tạm ${doc.documentCode}.`,
+        occurredAt: now,
+      });
+
+      updatedDoc = nextDoc;
+      return dataset;
+    },
+    { requireDurablePersistence: true }
+  );
+
+  if (!commitRes.committed || !updatedDoc) {
+    const isPersistFail =
+      !failCode && commitRes.rejectionCode === 'PERSISTENCE_FAILED';
+    return {
+      success: false,
+      removedCount: 0,
+      removedIds: [],
+      removedEpcCodes: [],
+      errorCode: isPersistFail
+        ? 'PERSISTENCE_FAILED'
+        : failCode ?? 'VALIDATION_FAILED',
+      message: isPersistFail
+        ? 'Không thể lưu bền vững thay đổi xóa EPC khỏi phiếu chuyển tạm.'
+        : failMsg ??
+          commitRes.updaterError ??
+          'Không thể xóa EPC hợp lệ khỏi phiếu chuyển tạm.',
+      operationId: opId,
+      persistenceOutcome: commitRes.persistenceOutcome,
+    };
+  }
+
+  return {
+    success: true,
+    removedCount: removedCodes.length,
+    removedIds: removedCodes,
+    removedEpcCodes: removedCodes,
+    document: updatedDoc,
+    operationId: opId,
+    message: `Đã xóa ${removedCodes.length} EPC hợp lệ khỏi phiếu ${updatedDoc.documentCode}.`,
+    persistenceOutcome: commitRes.persistenceOutcome,
+  };
+}
+
+/**
+ * Phase 07 R2.5 — Atomically cancels a persisted P1 DRAFT transfer document (`DRAFT -> CANCELLED`).
+ * - Authority: HUMAN_BA_DRAFT_DOCUMENT_CANCELLATION_V1.0.
+ * - Permanently freezes DocumentCancellationSnapshot; NEVER hard-deletes or reopens.
+ * - Preserves committed Auto-Fix operation references without reversing them.
+ * - Rejects IN_TRANSIT, COMPLETED, and already CANCELLED documents (idempotent on same operationId).
+ * - Zero mutation to EPC Master or InventoryRecord.
+ */
+export type CancelTransferDraftResult = P1DraftCancellationResult;
+
+/**
+ * Phase 07 R2.6 (R26-F01) — Latest recorded working payload for atomic P1 draft cancellation.
+ * Must contain ONLY explicitly recorded working data (never unrecorded live scanner captures).
+ */
+export interface P1CancellationWorkingPayload {
+  destinationWarehouseId?: string;
+  recordedEpcs?: RecordedEpc[];
+  nonRfidLines?: NonRfidTransferLine[];
+}
+
+export function buildP1CancellationReviewSignature(params: {
+  documentId: string;
+  baseUpdatedAt: string;
+  destinationWarehouseId: string;
+  recordedEpcs?: RecordedEpc[];
+  nonRfidLines?: NonRfidTransferLine[];
+}): string {
+  const epcParts = (params.recordedEpcs ?? [])
+    .map(
+      (e) =>
+        `${e.epcCode.trim().toUpperCase()}|${e.validationOutcome}|${e.skuId ?? ''}|${e.recordedAt}`
+    )
+    .sort();
+  const nonRfidParts = (params.nonRfidLines ?? [])
+    .map((l) => `${l.skuId}|${l.requestedQuantity}`)
+    .sort();
+  return computeCanonicalPayloadSignature([
+    'P1_CANCEL',
+    params.documentId,
+    params.baseUpdatedAt,
+    params.destinationWarehouseId,
+    ...epcParts,
+    ...nonRfidParts,
+  ]);
+}
+
+export function cancelTransferDraft(
+  repository: MockDomainRepository,
+  params: {
+    documentId: string;
+    sourceWarehouseId: string;
+    cancellationOperationId?: string;
+    actor?: PermissionCheckInputActor | null;
+    nowIso?: string;
+    /** Phase 07 R2.6 (R26-F01): Latest recorded working payload to freeze atomically */
+    workingPayload?: P1CancellationWorkingPayload;
+    /** Optimistic concurrency guard: base updatedAt seen when operator opened confirmation */
+    expectedBaseUpdatedAt?: string;
+    /** Payload signature reviewed by operator in confirmation modal */
+    reviewedPayloadSignature?: string;
+  }
+): P1DraftCancellationResult {
+  const perm = checkActorPermission(
+    params.actor,
+    AppCapability.CREATE_TRANSFER,
+    params.sourceWarehouseId
+  );
+  if (!perm.allowed) {
+    return {
+      success: false,
+      errorCode: 'PERMISSION_DENIED',
+      message: perm.message ?? 'Không có quyền hủy phiếu chuyển hàng.',
+    };
+  }
+
+  const diagnostics = repository.getDiagnostics();
+  if (diagnostics.persistenceBlocked) {
+    return {
+      success: false,
+      errorCode: 'PERSISTENCE_FAILED',
+      message:
+        'Kho lưu trữ đang bị khóa bảo vệ chờ khôi phục; không thể hủy phiếu chuyển.',
+      persistenceOutcome: diagnostics.persistenceOutcome,
+    };
+  }
+
+  const opId =
+    params.cancellationOperationId?.trim() ||
+    createStableOperationId('CANCEL-P1');
+  const now = params.nowIso ?? new Date().toISOString();
+
+  const preDoc = getTransferDocumentById(repository, params.documentId);
+  if (
+    preDoc &&
+    preDoc.status === TransferStatus.CANCELLED &&
+    preDoc.cancellationOperationId === opId
+  ) {
+    return {
+      success: true,
+      idempotentReplay: true,
+      document: preDoc,
+      snapshot: preDoc.cancellationSnapshot ?? undefined,
+      cancellationOperationId: opId,
+      message: `Phiếu chuyển ${preDoc.documentCode} đã được hủy trước đó.`,
+    };
+  }
+
+  let cancelledDoc: TransferDocument | undefined;
+  let frozenSnapshot:
+    | DocumentCancellationSnapshot<TransferDraftCancellationData>
+    | undefined;
+  let failCode: DraftCancellationBaseResult['errorCode'];
+  let failMsg: string | undefined;
+
+  const commitRes = repository.commitDomainUpdateWithResult(
+    (dataset) => {
+      const idx = dataset.transferDocuments.findIndex(
+        (d) => d.id === params.documentId && isTransferDocument(d)
+      );
+      if (idx < 0) {
+        failCode = 'NOT_FOUND';
+        failMsg = 'Không tìm thấy phiếu chuyển cần hủy.';
+        throw new Error(failMsg);
+      }
+
+      const doc = dataset.transferDocuments[idx] as TransferDocument;
+      if (doc.sourceWarehouseId !== params.sourceWarehouseId) {
+        failCode = 'PERMISSION_DENIED';
+        failMsg = 'Phiếu chuyển không thuộc kho đi đang thao tác.';
+        throw new Error(failMsg);
+      }
+
+      if (
+        doc.status === TransferStatus.CANCELLED &&
+        doc.cancellationOperationId === opId
+      ) {
+        cancelledDoc = doc;
+        frozenSnapshot = doc.cancellationSnapshot ?? undefined;
+        return dataset;
+      }
+
+      if (doc.status !== TransferStatus.DRAFT) {
+        failCode = 'INVALID_STATUS';
+        failMsg =
+          doc.status === TransferStatus.CANCELLED
+            ? `Phiếu chuyển ${doc.documentCode} đã bị hủy trước đó.`
+            : `Chỉ có thể hủy phiếu chuyển ở trạng thái Tạm. Phiếu ${doc.documentCode} đang ở trạng thái ${doc.status}.`;
+        throw new Error(failMsg);
+      }
+
+      if (
+        params.expectedBaseUpdatedAt &&
+        doc.updatedAt !== params.expectedBaseUpdatedAt
+      ) {
+        failCode = 'STALE_CONFIRMATION';
+        failMsg =
+          'Phiếu chuyển tạm đã thay đổi từ một phiên khác. Vui lòng xem lại dữ liệu mới nhất trước khi xác nhận hủy.';
+        throw new Error(failMsg);
+      }
+
+      const effectiveDestinationWarehouseId =
+        params.workingPayload?.destinationWarehouseId?.trim() ||
+        doc.destinationWarehouseId;
+
+      let effectiveRfidLines: RfidTransferLine[] = JSON.parse(
+        JSON.stringify(doc.rfidLines)
+      );
+      let effectiveNonRfidLines: NonRfidTransferLine[] = JSON.parse(
+        JSON.stringify(doc.nonRfidLines)
+      );
+
+      if (
+        doc.goodsType === TransferGoodsType.RFID &&
+        params.workingPayload?.recordedEpcs !== undefined
+      ) {
+        const clonedEpcs: RecordedEpc[] = JSON.parse(
+          JSON.stringify(params.workingPayload.recordedEpcs)
+        );
+        effectiveRfidLines = buildRfidLinesFromRecordedEpcs(clonedEpcs);
+      }
+
+      if (
+        doc.goodsType === TransferGoodsType.NON_RFID &&
+        params.workingPayload?.nonRfidLines !== undefined
+      ) {
+        effectiveNonRfidLines = JSON.parse(
+          JSON.stringify(params.workingPayload.nonRfidLines)
+        );
+      }
+
+      if (params.reviewedPayloadSignature) {
+        const actualSignature = buildP1CancellationReviewSignature({
+          documentId: doc.id,
+          baseUpdatedAt: doc.updatedAt,
+          destinationWarehouseId: effectiveDestinationWarehouseId,
+          recordedEpcs:
+            doc.goodsType === TransferGoodsType.RFID
+              ? flattenRfidLines(effectiveRfidLines)
+              : undefined,
+          nonRfidLines:
+            doc.goodsType === TransferGoodsType.NON_RFID
+              ? effectiveNonRfidLines
+              : undefined,
+        });
+        if (actualSignature !== params.reviewedPayloadSignature) {
+          failCode = 'STALE_CONFIRMATION';
+          failMsg =
+            'Dữ liệu làm việc trên phiếu chuyển đã thay đổi sau khi mở xác nhận hủy. Vui lòng xác nhận lại.';
+          throw new Error(failMsg);
+        }
+      }
+
+      const effectiveDocForTotals: TransferDocument = {
+        ...doc,
+        destinationWarehouseId: effectiveDestinationWarehouseId,
+        rfidLines: effectiveRfidLines,
+        nonRfidLines: effectiveNonRfidLines,
+      };
+      const totals = computeTransferTotals(effectiveDocForTotals, dataset.skus);
+      const preservedAutoFixIds = (dataset.autoFixOperations ?? [])
+        .filter((op) => op.relatedDocumentId === doc.id)
+        .map((op) => op.autoFixId);
+
+      const snapshot: DocumentCancellationSnapshot<TransferDraftCancellationData> =
+        {
+          cancellationOperationId: opId,
+          documentId: doc.id,
+          documentCode: doc.documentCode,
+          documentType: 'TRANSFER',
+          warehouseId: doc.sourceWarehouseId,
+          previousStatus: TransferStatus.DRAFT,
+          resultingStatus: 'CANCELLED',
+          cancelledAt: now,
+          cancelledById: perm.resolvedActorId,
+          cancelledByName: perm.resolvedActorName,
+          sourceDocumentReferences: {
+            sourceWarehouseId: doc.sourceWarehouseId,
+            destinationWarehouseId: effectiveDestinationWarehouseId,
+          },
+          preservedAutoFixIds,
+          nonCompletionDisclaimer: CANCELLATION_NON_COMPLETION_DISCLAIMER,
+          frozenData: {
+            goodsType: doc.goodsType,
+            transferOrigin: doc.transferOrigin ?? 'USER_CREATED',
+            sourceWarehouseId: doc.sourceWarehouseId,
+            destinationWarehouseId: effectiveDestinationWarehouseId,
+            rfidLines: JSON.parse(JSON.stringify(effectiveRfidLines)),
+            nonRfidLines: JSON.parse(JSON.stringify(effectiveNonRfidLines)),
+            totalValue: totals.totalValue,
+            totalValidEpcCount: totals.totalValidEpcCount,
+            totalInvalidEpcCount: totals.totalInvalidEpcCount,
+            totalNonRfidQuantity: totals.totalNonRfidQuantity,
+            totalSkuCount: totals.totalSkuCount,
+          },
+        };
+
+      const nextDoc: TransferDocument = {
+        ...doc,
+        destinationWarehouseId: effectiveDestinationWarehouseId,
+        rfidLines: JSON.parse(JSON.stringify(effectiveRfidLines)),
+        nonRfidLines: JSON.parse(JSON.stringify(effectiveNonRfidLines)),
+        status: TransferStatus.CANCELLED,
+        updatedAt: now,
+        totalValue: totals.totalValue,
+        cancelledAt: now,
+        cancelledById: perm.resolvedActorId,
+        cancelledByName: perm.resolvedActorName,
+        cancellationOperationId: opId,
+        cancellationSnapshot: snapshot,
+      };
+
+      dataset.transferDocuments[idx] = nextDoc;
+
+      appendAuditEvent(dataset, {
+        eventId: `AUD-P1-CANCEL-${opId}`,
+        eventType: 'TRANSFER_DRAFT_CANCELLED',
+        moduleId: 'P1',
+        warehouseId: doc.sourceWarehouseId,
+        actorId: perm.resolvedActorId,
+        actorName: perm.resolvedActorName,
+        actorRole: perm.resolvedRole,
+        entityType: 'TRANSFER_DOCUMENT',
+        entityId: doc.id,
+        documentCode: doc.documentCode,
+        beforeState: { status: TransferStatus.DRAFT },
+        afterState: {
+          status: TransferStatus.CANCELLED,
+          authority: params.workingPayload
+            ? R26_SOURCE_AUTHORITIES.CANCELLATION_INTEGRITY
+            : R25_SOURCE_AUTHORITIES.DRAFT_DOCUMENT_CANCELLATION,
+          cancellationOperationId: opId,
+          preservedAutoFixCount: preservedAutoFixIds.length,
+          frozeLatestWorkingPayload: Boolean(params.workingPayload),
+        },
+        summary: `Hủy phiếu chuyển tạm ${doc.documentCode} (${doc.sourceWarehouseId} → ${effectiveDestinationWarehouseId}).`,
+        occurredAt: now,
+      });
+
+      cancelledDoc = nextDoc;
+      frozenSnapshot = snapshot;
+      return dataset;
+    },
+    { requireDurablePersistence: true }
+  );
+
+  if (!commitRes.committed || !cancelledDoc) {
+    const isPersistFail =
+      !failCode && commitRes.rejectionCode === 'PERSISTENCE_FAILED';
+    return {
+      success: false,
+      errorCode: isPersistFail
+        ? 'PERSISTENCE_FAILED'
+        : failCode ?? 'VALIDATION_FAILED',
+      message: isPersistFail
+        ? 'Không thể lưu bền vững thao tác hủy phiếu chuyển.'
+        : failMsg ??
+          commitRes.updaterError ??
+          'Không thể hủy phiếu chuyển tạm.',
+      cancellationOperationId: opId,
+      persistenceOutcome: commitRes.persistenceOutcome,
+    };
+  }
+
+  return {
+    success: true,
+    idempotentReplay: false,
+    document: cancelledDoc,
+    snapshot: frozenSnapshot,
+    cancellationOperationId: opId,
+    message: `Đã hủy phiếu chuyển ${cancelledDoc.documentCode}.`,
+    persistenceOutcome: commitRes.persistenceOutcome,
+  };
+}
+

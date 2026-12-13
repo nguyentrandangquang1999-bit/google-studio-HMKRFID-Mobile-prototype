@@ -18,11 +18,24 @@ import {
   TransferWorkingDraft,
 } from '../../../domain/models/transfer';
 import { SharedDomainDataset } from '../../../domain/models/types';
+import {
+  clearRecoveryCheckpoint,
+  clearRecoveryCheckpointByKey,
+  DraftRecoveryCheckpoint,
+  DraftSaveIndicatorStatus,
+  evaluateRecoveryCompatibility,
+  listModuleRecoveryCheckpoints,
+  loadRecoveryCheckpoint,
+  RecoveryCompatibilityResult,
+  saveRecoveryCheckpoint,
+} from '../../../services/recovery/draftRecoveryService';
 import { mockDomainRepository } from '../../../services/repositories/mockRepository';
 import { useActorPermission } from '../../../state/auth/ActorPermissionContext';
 import { useWarehouseContext } from '../../../state/warehouse/WarehouseContext';
 import { ensureP1MasterFixturesSeeded } from '../services/transferFixtureProvider';
 import {
+  cancelTransferDraft,
+  CancelTransferDraftResult,
   commitP1ScanRecordAutoFix,
   completeTransferOutbound,
   createWorkingDraftFromDocument,
@@ -30,6 +43,7 @@ import {
   getTransferDocumentById,
   getTransferDocumentsFromDataset,
   P1RecordScanAutoFixResult,
+  removeValidEpcsFromWorkingDraft,
   saveTransferDraft,
   TransferMutationResult,
 } from '../services/transferOutboundService';
@@ -88,6 +102,7 @@ export interface TransferWorkflowContextValue {
   openReadOnlyDetail: (docId: string) => boolean;
   mergeRecordedEpcs: (incomingEpcs: RecordedEpc[]) => P1RecordScanAutoFixResult;
   removeInvalidEpcs: (epcCodes: string[]) => void;
+  removeValidEpcs: (epcCodes: string[]) => number;
   upsertNonRfidLine: (params: {
     skuId: string;
     skuCode: string;
@@ -99,9 +114,31 @@ export interface TransferWorkflowContextValue {
   removeNonRfidLine: (skuId: string) => void;
   saveDraft: () => TransferMutationResult;
   completeOutbound: () => TransferMutationResult;
+  cancelCurrentDraft: (options?: {
+    reviewedPayloadSignature?: string;
+    expectedBaseUpdatedAt?: string;
+  }) => CancelTransferDraftResult;
   discardWorkingDraft: () => void;
   openEpcDetail: (ctx: EpcDetailNavigationContext) => void;
   closeEpcDetail: () => void;
+  // Phase 07 R2.6 (Góp ý #8) — Save Indicator & Durable Draft Recovery
+  saveIndicatorState: {
+    status: DraftSaveIndicatorStatus;
+    lastBusinessSavedAt: string | null;
+    recoverySavedAt: string | null;
+    errorMessage: string | null;
+  };
+  pendingRecovery: {
+    checkpoint: DraftRecoveryCheckpoint<TransferWorkingDraft>;
+    compatibility: RecoveryCompatibilityResult;
+  } | null;
+  unsavedNewRecoveries: DraftRecoveryCheckpoint<TransferWorkingDraft>[];
+  restorePendingRecovery: () => boolean;
+  discardPendingRecovery: () => void;
+  dismissRecoveryDialog: () => void;
+  retrySaveRecovery: () => void;
+  resumeUnsavedNewRecovery: (recoveryId: string) => boolean;
+  discardUnsavedNewRecovery: (recoveryId: string) => void;
 }
 
 const TransferWorkflowContext = createContext<
@@ -141,6 +178,17 @@ export const TransferWorkflowProvider: React.FC<{
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const previousWarehouseRef = useRef<string | null>(activeWarehouseId);
   const mutationBusyRef = useRef<boolean>(false);
+
+  // Phase 07 R2.6 (Góp ý #8) — Recovery & Save Indicator state
+  const [recoverySavedAt, setRecoverySavedAt] = useState<string | null>(null);
+  const [recoverySaveError, setRecoverySaveError] = useState<string | null>(
+    null
+  );
+  const [pendingRecovery, setPendingRecovery] = useState<{
+    checkpoint: DraftRecoveryCheckpoint<TransferWorkingDraft>;
+    compatibility: RecoveryCompatibilityResult;
+  } | null>(null);
+  const [recoveryTick, setRecoveryTick] = useState(0);
 
   // Idempotently seed P1 master SKUs, EPCs, and Inventory once on mount and subscribe to live commits
   useEffect(() => {
@@ -199,8 +247,80 @@ export const TransferWorkflowProvider: React.FC<{
       setListSearchQuery('');
       setListStatusTab('ALL');
       setAppliedFilters(EMPTY_TRANSFER_FILTERS);
+      setRecoverySavedAt(null);
+      setRecoverySaveError(null);
+      setPendingRecovery(null);
+      setRecoveryTick((t) => t + 1);
     }
   }, [activeWarehouseId]);
+
+  const persistWorkingDraftRecovery = useCallback(
+    (draft: TransferWorkingDraft | null) => {
+      if (!draft || !draft.isDirty) return;
+      const persistedDoc = draft.documentId
+        ? getTransferDocumentById(mockDomainRepository, draft.documentId)
+        : null;
+      const liveSnap = mockDomainRepository.getSnapshot();
+      const autoFixIds = (liveSnap.autoFixOperations ?? [])
+        .filter((op) => op.moduleId === 'P1')
+        .map((op) => op.autoFixId);
+      const res = saveRecoveryCheckpoint<TransferWorkingDraft>({
+        moduleId: 'P1',
+        actorId: activeActor.actorId,
+        warehouseId: draft.sourceWarehouseId,
+        documentId: draft.documentId,
+        workingSessionId: draft.workingOperationId,
+        documentCode: draft.documentCode,
+        baseDocumentRevision: persistedDoc?.updatedAt ?? null,
+        recordedWorkingPayload: draft,
+        referencedCommittedOperationIds: autoFixIds,
+        lastBusinessSavedAt: persistedDoc?.updatedAt ?? null,
+      });
+      if (res.ok && res.checkpoint) {
+        setRecoverySavedAt(res.checkpoint.recoverySavedAt);
+        setRecoverySaveError(null);
+        setRecoveryTick((t) => t + 1);
+      } else {
+        setRecoverySaveError(
+          res.error ?? 'Không thể lưu dữ liệu khôi phục trên thiết bị.'
+        );
+      }
+    },
+    [activeActor.actorId]
+  );
+
+  // Auto-save recovery checkpoint when dirty working draft mutates (Góp ý #8)
+  useEffect(() => {
+    if (workingDraft?.isDirty) {
+      persistWorkingDraftRecovery(workingDraft);
+    }
+  }, [workingDraft, persistWorkingDraftRecovery]);
+
+  // Flush recovery checkpoint on pagehide / visibilitychange
+  useEffect(() => {
+    if (typeof window === 'undefined' || !workingDraft?.isDirty) return;
+    const flush = () => persistWorkingDraftRecovery(workingDraft);
+    const onVis = () => {
+      if (document.visibilityState === 'hidden') flush();
+    };
+    window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.removeEventListener('pagehide', flush);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [workingDraft, persistWorkingDraftRecovery]);
+
+  const unsavedNewRecoveries = useMemo(() => {
+    if (!activeWarehouseId) return [];
+    void recoveryTick;
+    return listModuleRecoveryCheckpoints<TransferWorkingDraft>({
+      actorId: activeActor.actorId,
+      warehouseId: activeWarehouseId,
+      moduleId: 'P1',
+      onlyUnsavedNew: true,
+    });
+  }, [activeActor.actorId, activeWarehouseId, recoveryTick]);
 
   useEffect(() => {
     return () => {
@@ -280,22 +400,55 @@ export const TransferWorkflowProvider: React.FC<{
     [activeActor]
   );
 
-  const openDraftForEdit = useCallback((docId: string): boolean => {
-    const doc = getTransferDocumentById(mockDomainRepository, docId);
-    if (!doc) return false;
-    try {
-      const liveSnapshot = mockDomainRepository.getSnapshot();
-      const draft = createWorkingDraftFromDocument(doc, liveSnapshot);
-      setWorkingDraft(draft);
-      setReadOnlyDocId(null);
-      setEpcDetailContext(null);
-      setHasPendingScanAttempt(false);
-      setStaleReviewAlert(null);
-      return true;
-    } catch {
-      return false;
-    }
-  }, []);
+  const openDraftForEdit = useCallback(
+    (docId: string): boolean => {
+      const doc = getTransferDocumentById(mockDomainRepository, docId);
+      if (!doc) return false;
+      try {
+        const liveSnapshot = mockDomainRepository.getSnapshot();
+        const draft = createWorkingDraftFromDocument(doc, liveSnapshot);
+        setWorkingDraft(draft);
+        setReadOnlyDocId(null);
+        setEpcDetailContext(null);
+        setHasPendingScanAttempt(false);
+        setStaleReviewAlert(null);
+        setRecoverySavedAt(null);
+        setRecoverySaveError(null);
+
+        const loaded = loadRecoveryCheckpoint<TransferWorkingDraft>({
+          actorId: activeActor.actorId,
+          warehouseId: doc.sourceWarehouseId,
+          moduleId: 'P1',
+          documentId: doc.id,
+        });
+        if (loaded.checkpoint) {
+          const committedOps = (liveSnapshot.autoFixOperations ?? []).map(
+            (l) => l.autoFixId
+          );
+          const compatibility = evaluateRecoveryCompatibility(
+            loaded.checkpoint,
+            {
+              activeActorId: activeActor.actorId,
+              activeWarehouseId: doc.sourceWarehouseId,
+              liveDocumentStatus: doc.status,
+              liveBaseDocumentRevision: doc.updatedAt,
+              committedOperationIds: committedOps,
+            }
+          );
+          setPendingRecovery({
+            checkpoint: loaded.checkpoint,
+            compatibility,
+          });
+        } else {
+          setPendingRecovery(null);
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [activeActor.actorId]
+  );
 
   const openReadOnlyDetail = useCallback((docId: string): boolean => {
     const doc = getTransferDocumentById(mockDomainRepository, docId);
@@ -384,6 +537,20 @@ export const TransferWorkflowProvider: React.FC<{
     });
   }, []);
 
+  const removeValidEpcs = useCallback(
+    (epcCodes: string[]): number => {
+      if (epcCodes.length === 0 || !workingDraft) return 0;
+      setStaleReviewAlert(null);
+      const { workingDraft: nextDraft, removedCount } =
+        removeValidEpcsFromWorkingDraft(workingDraft, epcCodes);
+      if (removedCount > 0) {
+        setWorkingDraft(nextDraft);
+      }
+      return removedCount;
+    },
+    [workingDraft]
+  );
+
   const upsertNonRfidLine = useCallback(
     (params: {
       skuId: string;
@@ -461,6 +628,17 @@ export const TransferWorkflowProvider: React.FC<{
         activeActor
       );
       if (result.success) {
+        clearRecoveryCheckpoint({
+          actorId: activeActor.actorId,
+          warehouseId: workingDraft.sourceWarehouseId,
+          moduleId: 'P1',
+          documentId: workingDraft.documentId,
+          workingSessionId: workingDraft.workingOperationId,
+        });
+        setRecoverySavedAt(null);
+        setRecoverySaveError(null);
+        setPendingRecovery(null);
+        setRecoveryTick((t) => t + 1);
         setWorkingDraft(null);
         setEpcDetailContext(null);
         setHasPendingScanAttempt(false);
@@ -499,6 +677,17 @@ export const TransferWorkflowProvider: React.FC<{
         { hasPendingScanAttempt }
       );
       if (result.success) {
+        clearRecoveryCheckpoint({
+          actorId: activeActor.actorId,
+          warehouseId: workingDraft.sourceWarehouseId,
+          moduleId: 'P1',
+          documentId: workingDraft.documentId,
+          workingSessionId: workingDraft.workingOperationId,
+        });
+        setRecoverySavedAt(null);
+        setRecoverySaveError(null);
+        setPendingRecovery(null);
+        setRecoveryTick((t) => t + 1);
         setWorkingDraft(null);
         setEpcDetailContext(null);
         setHasPendingScanAttempt(false);
@@ -539,12 +728,188 @@ export const TransferWorkflowProvider: React.FC<{
     }
   }, [workingDraft, hasPendingScanAttempt, activeActor]);
 
+  const cancelCurrentDraft = useCallback(
+    (options?: {
+      reviewedPayloadSignature?: string;
+      expectedBaseUpdatedAt?: string;
+    }): CancelTransferDraftResult => {
+      if (!workingDraft || !workingDraft.documentId) {
+        return {
+          success: false,
+          errorCode: 'INVALID_STATUS',
+          message: 'Chỉ có thể hủy phiếu chuyển đã được lưu ở trạng thái Tạm.',
+        };
+      }
+      if (mutationBusyRef.current) {
+        return {
+          success: false,
+          errorCode: 'PERSISTENCE_FAILED',
+          message: 'Đang xử lý thao tác khác, vui lòng chờ.',
+        };
+      }
+
+      mutationBusyRef.current = true;
+      setIsMutating(true);
+      try {
+        const persistedDoc = getTransferDocumentById(
+          mockDomainRepository,
+          workingDraft.documentId
+        );
+        const result = cancelTransferDraft(mockDomainRepository, {
+          documentId: workingDraft.documentId,
+          sourceWarehouseId: workingDraft.sourceWarehouseId,
+          actor: activeActor,
+          workingPayload: {
+            destinationWarehouseId: workingDraft.destinationWarehouseId,
+            recordedEpcs:
+              workingDraft.goodsType === TransferGoodsType.RFID
+                ? workingDraft.recordedEpcs
+                : undefined,
+            nonRfidLines:
+              workingDraft.goodsType === TransferGoodsType.NON_RFID
+                ? workingDraft.nonRfidLines
+                : undefined,
+          },
+          expectedBaseUpdatedAt:
+            options?.expectedBaseUpdatedAt ?? persistedDoc?.updatedAt,
+          reviewedPayloadSignature: options?.reviewedPayloadSignature,
+        });
+        if (result.success && result.document) {
+          clearRecoveryCheckpoint({
+            actorId: activeActor.actorId,
+            warehouseId: workingDraft.sourceWarehouseId,
+            moduleId: 'P1',
+            documentId: workingDraft.documentId,
+            workingSessionId: workingDraft.workingOperationId,
+          });
+          setRecoverySavedAt(null);
+          setRecoverySaveError(null);
+          setPendingRecovery(null);
+          setRecoveryTick((t) => t + 1);
+          setWorkingDraft(null);
+          setReadOnlyDocId(result.document.id);
+          setEpcDetailContext(null);
+          setHasPendingScanAttempt(false);
+          setStaleReviewAlert(null);
+        }
+        return result;
+      } finally {
+        mutationBusyRef.current = false;
+        setIsMutating(false);
+      }
+    },
+    [workingDraft, activeActor]
+  );
+
   const discardWorkingDraft = useCallback(() => {
+    if (workingDraft) {
+      clearRecoveryCheckpoint({
+        actorId: activeActor.actorId,
+        warehouseId: workingDraft.sourceWarehouseId,
+        moduleId: 'P1',
+        documentId: workingDraft.documentId,
+        workingSessionId: workingDraft.workingOperationId,
+      });
+      setRecoveryTick((t) => t + 1);
+    }
+    setRecoverySavedAt(null);
+    setRecoverySaveError(null);
+    setPendingRecovery(null);
     setWorkingDraft(null);
     setEpcDetailContext(null);
     setHasPendingScanAttempt(false);
     setStaleReviewAlert(null);
+  }, [workingDraft, activeActor.actorId]);
+
+  const restorePendingRecovery = useCallback((): boolean => {
+    if (!pendingRecovery || !pendingRecovery.compatibility.compatible) {
+      return false;
+    }
+    const restored = pendingRecovery.checkpoint.recordedWorkingPayload;
+    setWorkingDraft({ ...restored, isDirty: true });
+    setRecoverySavedAt(pendingRecovery.checkpoint.recoverySavedAt);
+    setRecoverySaveError(null);
+    setPendingRecovery(null);
+    showToast('Đã khôi phục dữ liệu chưa lưu từ thiết bị.');
+    return true;
+  }, [pendingRecovery, showToast]);
+
+  const discardPendingRecovery = useCallback(() => {
+    if (!pendingRecovery) return;
+    clearRecoveryCheckpointByKey(pendingRecovery.checkpoint.recoveryId);
+    setPendingRecovery(null);
+    setRecoverySavedAt(null);
+    setRecoverySaveError(null);
+    setRecoveryTick((t) => t + 1);
+    showToast('Đã bỏ dữ liệu khôi phục trên thiết bị.');
+  }, [pendingRecovery, showToast]);
+
+  const dismissRecoveryDialog = useCallback(() => {
+    // Keeps recovery checkpoint intact on device (AC-28)
+    setPendingRecovery(null);
   }, []);
+
+  const retrySaveRecovery = useCallback(() => {
+    persistWorkingDraftRecovery(workingDraft);
+  }, [persistWorkingDraftRecovery, workingDraft]);
+
+  const resumeUnsavedNewRecovery = useCallback(
+    (recoveryId: string): boolean => {
+      const target = unsavedNewRecoveries.find(
+        (c) => c.recoveryId === recoveryId
+      );
+      if (!target || !activeWarehouseId) return false;
+      const compat = evaluateRecoveryCompatibility(target, {
+        activeActorId: activeActor.actorId,
+        activeWarehouseId,
+      });
+      if (!compat.compatible) {
+        showToast(compat.message);
+        return false;
+      }
+      setWorkingDraft({ ...target.recordedWorkingPayload, isDirty: true });
+      setReadOnlyDocId(null);
+      setEpcDetailContext(null);
+      setRecoverySavedAt(target.recoverySavedAt);
+      setRecoverySaveError(null);
+      setPendingRecovery(null);
+      showToast('Đã tiếp tục thao tác chuyển hàng chưa lưu.');
+      return true;
+    },
+    [unsavedNewRecoveries, activeWarehouseId, activeActor.actorId, showToast]
+  );
+
+  const discardUnsavedNewRecovery = useCallback(
+    (recoveryId: string) => {
+      clearRecoveryCheckpointByKey(recoveryId);
+      setRecoveryTick((t) => t + 1);
+      showToast('Đã bỏ dữ liệu khôi phục trên thiết bị.');
+    },
+    [showToast]
+  );
+
+  const saveIndicatorState = useMemo(() => {
+    const persistedDoc = workingDraft?.documentId
+      ? transferDocuments.find((d) => d.id === workingDraft.documentId) ?? null
+      : null;
+    const lastBusinessSavedAt = persistedDoc?.updatedAt ?? null;
+    let status: DraftSaveIndicatorStatus = 'UNSAVED';
+    if (recoverySaveError) {
+      status = 'RECOVERY_FAILED';
+    } else if (workingDraft?.isDirty) {
+      status = recoverySavedAt ? 'UNSAVED_WITH_RECOVERY' : 'UNSAVED';
+    } else if (lastBusinessSavedAt) {
+      status = 'SAVED_DRAFT';
+    } else if (recoverySavedAt) {
+      status = 'LOCAL_RECOVERY_SAVED';
+    }
+    return {
+      status,
+      lastBusinessSavedAt,
+      recoverySavedAt,
+      errorMessage: recoverySaveError,
+    };
+  }, [workingDraft, transferDocuments, recoverySavedAt, recoverySaveError]);
 
   const clearAppliedFilters = useCallback(() => {
     setAppliedFilters(EMPTY_TRANSFER_FILTERS);
@@ -588,13 +953,24 @@ export const TransferWorkflowProvider: React.FC<{
       openReadOnlyDetail,
       mergeRecordedEpcs,
       removeInvalidEpcs,
+      removeValidEpcs,
       upsertNonRfidLine,
       removeNonRfidLine,
       saveDraft,
       completeOutbound,
+      cancelCurrentDraft,
       discardWorkingDraft,
       openEpcDetail,
       closeEpcDetail,
+      saveIndicatorState,
+      pendingRecovery,
+      unsavedNewRecoveries,
+      restorePendingRecovery,
+      discardPendingRecovery,
+      dismissRecoveryDialog,
+      retrySaveRecovery,
+      resumeUnsavedNewRecovery,
+      discardUnsavedNewRecovery,
     }),
     [
       dataset,
@@ -621,13 +997,24 @@ export const TransferWorkflowProvider: React.FC<{
       openReadOnlyDetail,
       mergeRecordedEpcs,
       removeInvalidEpcs,
+      removeValidEpcs,
       upsertNonRfidLine,
       removeNonRfidLine,
       saveDraft,
       completeOutbound,
+      cancelCurrentDraft,
       discardWorkingDraft,
       openEpcDetail,
       closeEpcDetail,
+      saveIndicatorState,
+      pendingRecovery,
+      unsavedNewRecoveries,
+      restorePendingRecovery,
+      discardPendingRecovery,
+      dismissRecoveryDialog,
+      retrySaveRecovery,
+      resumeUnsavedNewRecovery,
+      discardUnsavedNewRecovery,
     ]
   );
 

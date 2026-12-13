@@ -15,6 +15,18 @@ import {
   PermissionCheckInputActor,
 } from '../../../domain/models/permissions';
 import {
+  CANCELLATION_NON_COMPLETION_DISCLAIMER,
+  computeCanonicalPayloadSignature,
+  computeCanonicalSelectionSignature,
+  createStableOperationId,
+  DocumentCancellationSnapshot,
+  DraftCancellationBaseResult,
+  R25_SOURCE_AUTHORITIES,
+  R26_SOURCE_AUTHORITIES,
+  ValidEpcBulkRemovalBaseResult,
+} from '../../../domain/models/documentCancellation';
+import {
+  CancelledReceivingAttemptRecord,
   deriveReceiptCodeFromTransferCode,
   deriveStableReceiptId,
   isTransferDocument,
@@ -26,6 +38,7 @@ import {
   TransferReceipt,
   TransferReceiptDiscrepancy,
   TransferReceiptDiscrepancyType,
+  TransferReceivingAttemptCancellationData,
   TransferReceivingProgressStatus,
   TransferStatus,
 } from '../../../domain/models/transfer';
@@ -178,10 +191,18 @@ export function buildStableReceiptBase(
   now: string
 ): TransferReceipt {
   const existing = doc.receipt;
+  const nextAttemptSequence =
+    existing?.attemptSequence ??
+    (doc.cancelledReceivingAttempts?.length ?? 0) + 1;
+  const defaultReceiptId =
+    nextAttemptSequence > 1
+      ? `${deriveStableReceiptId(doc.id)}-A${nextAttemptSequence}`
+      : deriveStableReceiptId(doc.id);
   return {
-    receiptId: existing?.receiptId ?? deriveStableReceiptId(doc.id),
+    receiptId: existing?.receiptId ?? defaultReceiptId,
     receiptCode:
       existing?.receiptCode ?? deriveReceiptCodeFromTransferCode(doc.documentCode),
+    attemptSequence: nextAttemptSequence,
     transferId: doc.id,
     operationId: existing?.operationId,
     sourceWarehouseId: doc.sourceWarehouseId,
@@ -914,6 +935,236 @@ export function saveRfidReceiptProgress(
         : failureMessage ??
           commitResult.updaterError ??
           'Không thể lưu tạm tiến độ nhận hàng.',
+      persistenceOutcome: commitResult.persistenceOutcome,
+      persistenceError: commitResult.persistenceError,
+    };
+  }
+
+  return {
+    success: true,
+    document: savedDoc,
+    receipt: savedReceipt,
+    persistenceOutcome: commitResult.persistenceOutcome,
+    persistenceError: commitResult.persistenceError,
+  };
+}
+
+/**
+ * Phase 07 R2.6 (R26-F04 — HUMAN_BA_P2_NON_RFID_DRAFT_V1.0):
+ * Saves Non-RFID receiving progress ("Lưu tạm") attached to the canonical IN_TRANSIT TransferDocument.
+ * - Preserves exact distinction between unset quantity (`explicitlyEntered: false, actualQuantityValue: null`)
+ *   and explicit zero (`explicitlyEntered: true, actualQuantity: 0, actualQuantityValue: 0`).
+ * - NEVER credits destination inventory (neither ACTIVE_NON_RFID nor TEMP_CENTRAL/TEMP_BRANCH).
+ * - NEVER marks the outbound transfer COMPLETED or mutates source warehouse stock.
+ * - Preserves stable `receiptId` & `attemptSequence` across repeated saves.
+ */
+export function saveNonRfidReceiptProgress(
+  repository: MockDomainRepository,
+  params: {
+    transferId: string;
+    activeWarehouseId: string;
+    actualQuantitiesBySkuId: Record<string, string | number | null | undefined>;
+    actor?: PermissionCheckInputActor;
+    nowIso?: string;
+  }
+): ReceivingMutationResult {
+  const perm = checkActorPermission(
+    params.actor,
+    AppCapability.RECEIVE_TRANSFER,
+    params.activeWarehouseId
+  );
+  if (!perm.allowed) {
+    return {
+      success: false,
+      errorCode: 'PERMISSION_DENIED',
+      errorMessage: perm.message,
+    };
+  }
+
+  const diagnostics = repository.getDiagnostics();
+  if (diagnostics.persistenceBlocked) {
+    return {
+      success: false,
+      errorCode: 'REPOSITORY_WRITE_BLOCKED_PENDING_RECOVERY',
+      errorMessage:
+        'Không thể lưu tạm vì kho lưu trữ đang bị khóa bảo vệ chờ khôi phục.',
+      persistenceOutcome: diagnostics.persistenceOutcome,
+    };
+  }
+
+  const actor = resolveActorIdentity(params.actor);
+  let savedDoc: TransferDocument | undefined;
+  let savedReceipt: TransferReceipt | undefined;
+  let failureCode: ReceivingErrorCode | undefined;
+  let failureMessage: string | undefined;
+
+  const commitResult = repository.commitDomainUpdateWithResult(
+    (dataset) => {
+      const { index, doc } = findTransferInDataset(dataset, params.transferId);
+      if (!doc || index < 0) {
+        failureCode = 'TRANSFER_NOT_FOUND';
+        failureMessage = 'Không tìm thấy phiếu chuyển cần lưu tạm.';
+        throw new Error(failureMessage);
+      }
+
+      if (
+        doc.status === TransferStatus.COMPLETED ||
+        doc.receipt?.progressStatus === TransferReceivingProgressStatus.COMPLETED
+      ) {
+        failureCode = 'RECEIPT_ALREADY_COMPLETED';
+        failureMessage = 'Phiếu nhận đã hoàn thành và không thể lưu tạm.';
+        throw new Error(failureMessage);
+      }
+
+      if (
+        doc.status !== TransferStatus.IN_TRANSIT ||
+        !doc.handoff?.pendingReceipt
+      ) {
+        failureCode = 'TRANSFER_NOT_ELIGIBLE_FOR_RECEIVING';
+        failureMessage = 'Phiếu chuyển không còn ở trạng thái Đang đi.';
+        throw new Error(failureMessage);
+      }
+
+      if (doc.destinationWarehouseId !== params.activeWarehouseId) {
+        failureCode = 'WAREHOUSE_MISMATCH';
+        failureMessage =
+          'Kho đang thao tác không phải kho đích của phiếu chuyển.';
+        throw new Error(failureMessage);
+      }
+
+      if (doc.goodsType !== TransferGoodsType.NON_RFID) {
+        failureCode = 'GOODS_TYPE_MISMATCH';
+        failureMessage =
+          'Lưu tạm số lượng Thường chỉ áp dụng cho phiếu chuyển loại Thường.';
+        throw new Error(failureMessage);
+      }
+
+      const now = params.nowIso ?? new Date().toISOString();
+      const baseReceipt = buildStableReceiptBase(doc, now);
+      const nonRfidActualLines: NonRfidActualLine[] = [];
+      const discrepancies: TransferReceiptDiscrepancy[] = [];
+
+      for (const dispatched of doc.handoff.dispatchedNonRfidLines) {
+        const raw = params.actualQuantitiesBySkuId[dispatched.skuId];
+        const isUnset =
+          raw === undefined ||
+          raw === null ||
+          (typeof raw === 'string' && raw.trim() === '');
+
+        if (isUnset) {
+          nonRfidActualLines.push({
+            skuId: dispatched.skuId,
+            skuCode: dispatched.skuCode,
+            skuName: dispatched.skuName,
+            expectedQuantity: dispatched.dispatchedQuantity,
+            actualQuantity: 0,
+            explicitlyEntered: false,
+            actualQuantityValue: null,
+          });
+          continue;
+        }
+
+        const validation = validateNonRfidActualQuantityInput(raw);
+        if (!validation.valid || validation.parsedValue === null) {
+          failureCode = 'INVALID_NON_RFID_QUANTITY';
+          failureMessage = `Số lượng thực nhận không hợp lệ tại SKU ${dispatched.skuCode}: ${validation.errorMessage ?? 'Phải là số nguyên không âm.'}`;
+          throw new Error(failureMessage);
+        }
+
+        const actualQty = validation.parsedValue;
+        nonRfidActualLines.push({
+          skuId: dispatched.skuId,
+          skuCode: dispatched.skuCode,
+          skuName: dispatched.skuName,
+          expectedQuantity: dispatched.dispatchedQuantity,
+          actualQuantity: actualQty,
+          explicitlyEntered: true,
+          actualQuantityValue: actualQty,
+        });
+
+        if (actualQty !== dispatched.dispatchedQuantity) {
+          discrepancies.push({
+            transferId: doc.id,
+            receiptId: baseReceipt.receiptId,
+            skuId: dispatched.skuId,
+            skuCode: dispatched.skuCode,
+            skuName: dispatched.skuName,
+            expectedQuantity: dispatched.dispatchedQuantity,
+            actualQuantity: actualQty,
+            differenceQuantity: Math.abs(
+              actualQty - dispatched.dispatchedQuantity
+            ),
+            discrepancyType:
+              actualQty < dispatched.dispatchedQuantity
+                ? TransferReceiptDiscrepancyType.SHORTAGE
+                : TransferReceiptDiscrepancyType.EXCESS,
+            recordedAt: now,
+          });
+        }
+      }
+
+      const nextReceipt: TransferReceipt = {
+        ...baseReceipt,
+        progressStatus: TransferReceivingProgressStatus.SAVED,
+        nonRfidActualLines,
+        discrepancies,
+        updatedAt: now,
+      };
+
+      const updatedDoc: TransferDocument = {
+        ...doc,
+        status: TransferStatus.IN_TRANSIT,
+        updatedAt: now,
+        receipt: nextReceipt,
+      };
+
+      dataset.transferDocuments[index] = updatedDoc;
+      appendAuditEvent(dataset, {
+        eventId: `AUD-P2-NR-SAVE-${nextReceipt.receiptId}-${Date.now()}`,
+        eventType: 'TRANSFER_NON_RFID_RECEIPT_DRAFT_SAVED',
+        moduleId: 'P2',
+        warehouseId: doc.destinationWarehouseId,
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role ?? perm.resolvedRole,
+        entityType: 'TRANSFER_RECEIPT',
+        entityId: nextReceipt.receiptId,
+        documentCode: nextReceipt.receiptCode,
+        afterState: {
+          attemptSequence: nextReceipt.attemptSequence ?? 1,
+          enteredSkuCount: nonRfidActualLines.filter((l) => l.explicitlyEntered)
+            .length,
+          discrepancyCount: discrepancies.length,
+          authority: R26_SOURCE_AUTHORITIES.P2_NON_RFID_DRAFT,
+        },
+        summary: `Lưu tạm phiếu nhận Thường ${nextReceipt.receiptCode} (${nonRfidActualLines.filter((l) => l.explicitlyEntered).length}/${nonRfidActualLines.length} SKU đã nhập).`,
+        occurredAt: now,
+      });
+
+      savedDoc = updatedDoc;
+      savedReceipt = nextReceipt;
+      return dataset;
+    },
+    { requireDurablePersistence: true }
+  );
+
+  if (!commitResult.committed || !savedDoc || !savedReceipt) {
+    const isPersistenceFailure =
+      !failureCode && commitResult.rejectionCode === 'PERSISTENCE_FAILED';
+    return {
+      success: false,
+      errorCode: isPersistenceFailure
+        ? 'PERSISTENCE_FAILED'
+        : failureCode ??
+          (commitResult.rejectionCode ===
+          'REPOSITORY_WRITE_BLOCKED_PENDING_RECOVERY'
+            ? 'REPOSITORY_WRITE_BLOCKED_PENDING_RECOVERY'
+            : 'TRANSACTION_FAILED'),
+      errorMessage: isPersistenceFailure
+        ? 'Không thể lưu bền vững tiến độ nhận hàng vào bộ nhớ trình duyệt. Dữ liệu chưa bị thay đổi.'
+        : failureMessage ??
+          commitResult.updaterError ??
+          'Không thể lưu tạm phiếu nhận Thường.',
       persistenceOutcome: commitResult.persistenceOutcome,
       persistenceError: commitResult.persistenceError,
     };
@@ -1672,3 +1923,772 @@ export function completeNonRfidReceipt(
     persistenceError: commitResult.persistenceError,
   };
 }
+
+export interface P2ValidEpcBulkRemovalResult extends ValidEpcBulkRemovalBaseResult {
+  document?: TransferDocument;
+  receipt?: TransferReceipt;
+  persistenceOutcome?: PersistenceOutcome;
+}
+
+export interface P2ReceivingDraftCancellationResult
+  extends DraftCancellationBaseResult {
+  document?: TransferDocument;
+  cancelledAttempt?: CancelledReceivingAttemptRecord;
+  snapshot?: DocumentCancellationSnapshot<TransferReceivingAttemptCancellationData>;
+  persistenceOutcome?: PersistenceOutcome;
+}
+
+/**
+ * Pure working-state helper for P2 Valid EPC bulk removal (Phase 07 R2.5).
+ * Removes selected canonical valid EPC codes from the active receiving working list.
+ * Dispatched expected EPCs (`doc.handoff.dispatchedEpcs`) remain untouched so `Chưa nhận` increases automatically.
+ */
+export function removeValidEpcsFromReceivingWorking(
+  recordedValidEpcs: readonly P2RecordedEpc[],
+  epcCodes: readonly string[]
+): {
+  recordedValidEpcs: P2RecordedEpc[];
+  removedCount: number;
+  removedEpcCodes: string[];
+} {
+  const targetCodes = new Set(
+    epcCodes.map((c) => c.trim().toUpperCase()).filter(Boolean)
+  );
+  if (targetCodes.size === 0) {
+    return {
+      recordedValidEpcs: [...recordedValidEpcs],
+      removedCount: 0,
+      removedEpcCodes: [],
+    };
+  }
+
+  const removedEpcCodes: string[] = [];
+  const next = recordedValidEpcs.filter((item) => {
+    const norm = item.epcCode.trim().toUpperCase();
+    if (targetCodes.has(norm) && isValidP2Outcome(item.validationOutcome)) {
+      removedEpcCodes.push(item.epcCode);
+      return false;
+    }
+    return true;
+  });
+
+  return {
+    recordedValidEpcs: next,
+    removedCount: removedEpcCodes.length,
+    removedEpcCodes,
+  };
+}
+
+/**
+ * Phase 07 R2.5 — Atomically removes selected VALID EPCs from a persisted P2 receiving draft.
+ * - Authority: HUMAN_BA_VALID_EPC_BULK_REMOVAL_V1.0.
+ * - Preserves `doc.handoff.dispatchedEpcs` untouched (`Chưa nhận` increases automatically).
+ * - ZERO immediate `LOST` transition, ZERO EPC Master mutation, ZERO destination inventory credit.
+ * - Rejects completed receipts, wrong destination warehouse, non-RFID transfers, and stale selections.
+ */
+export function removeValidEpcsFromReceivingDraft(
+  repository: MockDomainRepository,
+  params: {
+    transferId: string;
+    activeWarehouseId: string;
+    epcCodes: readonly string[];
+    operationId?: string;
+    expectedSelectionSignature?: string;
+    actor?: PermissionCheckInputActor;
+    nowIso?: string;
+  }
+): P2ValidEpcBulkRemovalResult {
+  const perm = checkActorPermission(
+    params.actor,
+    AppCapability.RECEIVE_TRANSFER,
+    params.activeWarehouseId
+  );
+  if (!perm.allowed) {
+    return {
+      success: false,
+      removedCount: 0,
+      removedIds: [],
+      removedEpcCodes: [],
+      errorCode: 'PERMISSION_DENIED',
+      message: perm.message ?? 'Không có quyền thực hiện thao tác nhận hàng.',
+    };
+  }
+
+  const diagnostics = repository.getDiagnostics();
+  if (diagnostics.persistenceBlocked) {
+    return {
+      success: false,
+      removedCount: 0,
+      removedIds: [],
+      removedEpcCodes: [],
+      errorCode: 'PERSISTENCE_FAILED',
+      message:
+        'Kho lưu trữ đang bị khóa bảo vệ chờ khôi phục; không thể xóa EPC khỏi phiếu nhận.',
+      persistenceOutcome: diagnostics.persistenceOutcome,
+    };
+  }
+
+  const uniqueTargetCodes = Array.from(
+    new Set(params.epcCodes.map((c) => c.trim().toUpperCase()).filter(Boolean))
+  );
+  if (uniqueTargetCodes.length === 0) {
+    return {
+      success: false,
+      removedCount: 0,
+      removedIds: [],
+      removedEpcCodes: [],
+      errorCode: 'EMPTY_SELECTION',
+      message: 'Vui lòng chọn ít nhất 1 EPC hợp lệ để xóa.',
+    };
+  }
+
+  const opId = params.operationId?.trim() || createStableOperationId('P2-REM');
+  const auditEventId = `AUD-P2-BULK-REM-${opId}`;
+  const preSnap = repository.getSnapshot();
+  const replayEvent = (preSnap.auditEvents ?? []).find(
+    (ev) => ev.eventId === auditEventId
+  );
+  if (replayEvent) {
+    const live = findTransferInDataset(preSnap, params.transferId).doc;
+    const replayCodes = Array.isArray(replayEvent.afterState?.removedEpcCodes)
+      ? (replayEvent.afterState.removedEpcCodes as string[])
+      : [];
+    return {
+      success: true,
+      idempotentReplay: true,
+      removedCount: replayCodes.length,
+      removedIds: replayCodes,
+      removedEpcCodes: replayCodes,
+      document: live ?? undefined,
+      receipt: live?.receipt ?? undefined,
+      operationId: opId,
+      message: `Đã xử lý xóa ${replayCodes.length} EPC hợp lệ khỏi phiếu nhận trước đó.`,
+    };
+  }
+
+  const now = params.nowIso ?? new Date().toISOString();
+  const actor = resolveActorIdentity(params.actor);
+  let updatedDoc: TransferDocument | undefined;
+  let updatedReceipt: TransferReceipt | undefined;
+  let removedCodes: string[] = [];
+  let failCode: ValidEpcBulkRemovalBaseResult['errorCode'];
+  let failMsg: string | undefined;
+
+  const commitRes = repository.commitDomainUpdateWithResult(
+    (dataset) => {
+      const { index, doc } = findTransferInDataset(dataset, params.transferId);
+      if (!doc || index < 0) {
+        failCode = 'NOT_FOUND';
+        failMsg = 'Không tìm thấy phiếu chuyển cần nhận.';
+        throw new Error(failMsg);
+      }
+      if (doc.destinationWarehouseId !== params.activeWarehouseId) {
+        failCode = 'PERMISSION_DENIED';
+        failMsg = 'Kho hiện tại không khớp với kho đích của phiếu chuyển.';
+        throw new Error(failMsg);
+      }
+      if (
+        doc.status !== TransferStatus.IN_TRANSIT ||
+        !doc.receipt ||
+        doc.receipt.progressStatus === TransferReceivingProgressStatus.COMPLETED
+      ) {
+        failCode = 'INVALID_STATUS';
+        failMsg =
+          'Chỉ được xóa EPC hợp lệ khi phiếu nhận đang ở trạng thái bản nháp chưa hoàn thành.';
+        throw new Error(failMsg);
+      }
+      if (doc.goodsType !== TransferGoodsType.RFID) {
+        failCode = 'VALIDATION_FAILED';
+        failMsg = 'Xóa EPC chỉ áp dụng cho phiếu nhận loại RFID.';
+        throw new Error(failMsg);
+      }
+
+      const validByNorm = new Map<string, P2RecordedEpc>();
+      for (const epc of doc.receipt.recordedValidEpcs) {
+        if (isValidP2Outcome(epc.validationOutcome)) {
+          validByNorm.set(epc.epcCode.trim().toUpperCase(), epc);
+        }
+      }
+
+      const matchedRemovable: P2RecordedEpc[] = [];
+      for (const code of uniqueTargetCodes) {
+        const found = validByNorm.get(code);
+        if (!found) {
+          failCode = 'INELIGIBLE_SELECTION';
+          failMsg = `EPC ${code} không còn nằm trong danh sách hợp lệ đã ghi nhận. Giao dịch đã được hủy bỏ nguyên vẹn.`;
+          throw new Error(failMsg);
+        }
+        matchedRemovable.push(found);
+      }
+
+      if (params.expectedSelectionSignature !== undefined) {
+        const actualSig = computeCanonicalSelectionSignature(
+          matchedRemovable.map((e) => e.epcCode.trim().toUpperCase())
+        );
+        if (actualSig !== params.expectedSelectionSignature.trim()) {
+          failCode = 'STALE_CONFIRMATION';
+          failMsg =
+            'Danh sách EPC đã thay đổi sau khi mở xác nhận. Vui lòng rà soát lại.';
+          throw new Error(failMsg);
+        }
+      }
+
+      const targetSet = new Set(uniqueTargetCodes);
+      const nextValidEpcs = doc.receipt.recordedValidEpcs.filter(
+        (e) => !targetSet.has(e.epcCode.trim().toUpperCase())
+      );
+
+      const nextReceipt: TransferReceipt = {
+        ...doc.receipt,
+        recordedValidEpcs: nextValidEpcs,
+        shortageConfirmed: false,
+        updatedAt: now,
+      };
+      const nextDoc: TransferDocument = {
+        ...doc,
+        updatedAt: now,
+        receipt: nextReceipt,
+      };
+      dataset.transferDocuments[index] = nextDoc;
+
+      removedCodes = matchedRemovable.map((e) => e.epcCode);
+      appendAuditEvent(dataset, {
+        eventId: auditEventId,
+        eventType: 'TRANSFER_RECEIVING_VALID_EPCS_BULK_REMOVED',
+        moduleId: 'P2',
+        warehouseId: doc.destinationWarehouseId,
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role ?? perm.resolvedRole,
+        entityType: 'TRANSFER_RECEIPT',
+        entityId: nextReceipt.receiptId,
+        documentCode: nextReceipt.receiptCode,
+        afterState: {
+          authority: R25_SOURCE_AUTHORITIES.VALID_EPC_BULK_REMOVAL,
+          transferId: doc.id,
+          removedCount: removedCodes.length,
+          removedEpcCodes: removedCodes,
+          remainingValidCount: nextValidEpcs.length,
+        },
+        summary: `Xóa ${removedCodes.length} EPC hợp lệ khỏi bản nháp nhận hàng ${nextReceipt.receiptCode} (chuyển về Chưa nhận).`,
+        occurredAt: now,
+      });
+
+      updatedDoc = nextDoc;
+      updatedReceipt = nextReceipt;
+      return dataset;
+    },
+    { requireDurablePersistence: true }
+  );
+
+  if (!commitRes.committed || !updatedDoc || !updatedReceipt) {
+    const isPersistFail =
+      !failCode && commitRes.rejectionCode === 'PERSISTENCE_FAILED';
+    return {
+      success: false,
+      removedCount: 0,
+      removedIds: [],
+      removedEpcCodes: [],
+      errorCode: isPersistFail
+        ? 'PERSISTENCE_FAILED'
+        : failCode ?? 'VALIDATION_FAILED',
+      message: isPersistFail
+        ? 'Không thể lưu bền vững thay đổi xóa EPC khỏi phiếu nhận.'
+        : failMsg ??
+          commitRes.updaterError ??
+          'Không thể xóa EPC hợp lệ khỏi phiếu nhận.',
+      operationId: opId,
+      persistenceOutcome: commitRes.persistenceOutcome,
+    };
+  }
+
+  return {
+    success: true,
+    removedCount: removedCodes.length,
+    removedIds: removedCodes,
+    removedEpcCodes: removedCodes,
+    document: updatedDoc,
+    receipt: updatedReceipt,
+    operationId: opId,
+    message: `Đã xóa ${removedCodes.length} EPC hợp lệ khỏi phiếu nhận ${updatedReceipt.receiptCode}.`,
+    persistenceOutcome: commitRes.persistenceOutcome,
+  };
+}
+
+/**
+ * Phase 07 R2.5 — Bounded Prototype Policy (`BOUNDED_PROTOTYPE_POLICY_P2_RECEIVING_ATTEMPT_ARCHIVE_V1.0`):
+ * Cancels ONLY the persisted P2 receiving draft attempt, archiving a permanently frozen
+ * `CancelledReceivingAttemptRecord` inside `doc.cancelledReceivingAttempts` and resetting `doc.receipt = null`
+ * so a new receiving attempt with a fresh stable `receiptId` and incremented `attemptSequence` can be started.
+ *
+ * CRITICAL INVARIANTS:
+ * - NEVER cancels, deletes, or mutates the parent `IN_TRANSIT` outbound `TransferDocument` or `handoff`.
+ * - NEVER credits destination inventory, NEVER marks EPCs `LOST`, NEVER reverses committed Auto-Fixes.
+ * - Rejects `COMPLETED` receipts or transfers without a persisted receiving draft.
+ * - Strictly idempotent on repeated `cancellationOperationId`.
+ */
+export interface P2CancellationWorkingPayload {
+  recordedValidEpcs?: P2RecordedEpc[];
+  recordedUnexpectedEligibleEpcs?: P2RecordedEpc[];
+  recordedInvalidEpcs?: P2RecordedEpc[];
+  nonRfidQuantityInputs?: Record<string, string | number | null | undefined>;
+  nonRfidActualLines?: NonRfidActualLine[];
+  expectedBaseUpdatedAt?: string | null;
+}
+
+export function buildP2CancellationReviewSignature(params: {
+  transferId: string;
+  receiptId?: string;
+  baseUpdatedAt?: string | null;
+  recordedValidEpcs: readonly P2RecordedEpc[];
+  recordedUnexpectedEligibleEpcs: readonly P2RecordedEpc[];
+  recordedInvalidEpcs: readonly P2RecordedEpc[];
+  nonRfidActualLines: readonly NonRfidActualLine[];
+}): string {
+  const validParts = params.recordedValidEpcs
+    .map((e) => `V:${e.epcCode.trim().toUpperCase()}:${e.recordedAt}`)
+    .sort();
+  const unexpParts = params.recordedUnexpectedEligibleEpcs
+    .map((e) => `U:${e.epcCode.trim().toUpperCase()}:${e.recordedAt}`)
+    .sort();
+  const invParts = params.recordedInvalidEpcs
+    .map(
+      (e) =>
+        `I:${e.epcCode.trim().toUpperCase()}:${e.validationOutcome}:${e.recordedAt}`
+    )
+    .sort();
+  const nrParts = params.nonRfidActualLines
+    .map(
+      (l) =>
+        `NR:${l.skuId}:${l.explicitlyEntered === false ? 'UNSET' : String(l.actualQuantityValue ?? l.actualQuantity)}`
+    )
+    .sort();
+  return computeCanonicalPayloadSignature([
+    `P2-CANCEL:${params.transferId}:${params.receiptId ?? 'ANY'}`,
+    `REV:${params.baseUpdatedAt ?? 'ANY'}`,
+    ...validParts,
+    ...unexpParts,
+    ...invParts,
+    ...nrParts,
+  ]);
+}
+
+export type CancelReceivingDraftResult = P2ReceivingDraftCancellationResult;
+
+export function cancelTransferReceivingDraft(
+  repository: MockDomainRepository,
+  params: {
+    transferId: string;
+    activeWarehouseId: string;
+    workingPayload?: P2CancellationWorkingPayload;
+    reviewedPayloadSignature?: string;
+    cancellationOperationId?: string;
+    actor?: PermissionCheckInputActor;
+    nowIso?: string;
+  }
+): P2ReceivingDraftCancellationResult {
+  const perm = checkActorPermission(
+    params.actor,
+    AppCapability.RECEIVE_TRANSFER,
+    params.activeWarehouseId
+  );
+  if (!perm.allowed) {
+    return {
+      success: false,
+      errorCode: 'PERMISSION_DENIED',
+      message: perm.message ?? 'Không có quyền hủy bản nháp nhận hàng.',
+    };
+  }
+
+  const diagnostics = repository.getDiagnostics();
+  if (diagnostics.persistenceBlocked) {
+    return {
+      success: false,
+      errorCode: 'PERSISTENCE_FAILED',
+      message:
+        'Kho lưu trữ đang bị khóa bảo vệ chờ khôi phục; không thể hủy phiếu nhận tạm.',
+      persistenceOutcome: diagnostics.persistenceOutcome,
+    };
+  }
+
+  const opId =
+    params.cancellationOperationId?.trim() ||
+    createStableOperationId('CANCEL-P2');
+  const now = params.nowIso ?? new Date().toISOString();
+  const actor = resolveActorIdentity(params.actor);
+
+  const preSnap = repository.getSnapshot();
+  const preDoc = findTransferInDataset(preSnap, params.transferId).doc;
+  const existingReplay = preDoc?.cancelledReceivingAttempts?.find(
+    (att) => att.cancellationOperationId === opId
+  );
+  if (preDoc && existingReplay) {
+    return {
+      success: true,
+      idempotentReplay: true,
+      document: preDoc,
+      cancelledAttempt: existingReplay,
+      snapshot: existingReplay.snapshot,
+      cancellationOperationId: opId,
+      message: `Lần nhận hàng nháp ${existingReplay.receiptCode} đã được hủy trước đó.`,
+    };
+  }
+
+  let updatedDoc: TransferDocument | undefined;
+  let archivedAttempt: CancelledReceivingAttemptRecord | undefined;
+  let failCode: DraftCancellationBaseResult['errorCode'];
+  let failMsg: string | undefined;
+
+  const commitRes = repository.commitDomainUpdateWithResult(
+    (dataset) => {
+      const { index, doc } = findTransferInDataset(dataset, params.transferId);
+      if (!doc || index < 0) {
+        failCode = 'NOT_FOUND';
+        failMsg = 'Không tìm thấy phiếu chuyển cần hủy bản nháp nhận hàng.';
+        throw new Error(failMsg);
+      }
+
+      if (doc.destinationWarehouseId !== params.activeWarehouseId) {
+        failCode = 'PERMISSION_DENIED';
+        failMsg = 'Kho hiện tại không khớp với kho đích của phiếu chuyển.';
+        throw new Error(failMsg);
+      }
+
+      const replayInTx = doc.cancelledReceivingAttempts?.find(
+        (att) => att.cancellationOperationId === opId
+      );
+      if (replayInTx) {
+        updatedDoc = doc;
+        archivedAttempt = replayInTx;
+        return dataset;
+      }
+
+      if (
+        doc.status !== TransferStatus.IN_TRANSIT ||
+        !doc.handoff?.pendingReceipt
+      ) {
+        failCode = 'INVALID_STATUS';
+        failMsg =
+          'Chỉ có thể hủy bản nháp nhận hàng khi phiếu chuyển đang ở trạng thái Đang đi.';
+        throw new Error(failMsg);
+      }
+
+      if (
+        !doc.receipt ||
+        doc.receipt.progressStatus ===
+          TransferReceivingProgressStatus.NOT_STARTED ||
+        doc.receipt.progressStatus === TransferReceivingProgressStatus.COMPLETED
+      ) {
+        failCode = 'INVALID_STATUS';
+        failMsg =
+          doc.receipt?.progressStatus ===
+          TransferReceivingProgressStatus.COMPLETED
+            ? 'Phiếu nhận hàng đã hoàn thành và không thể hủy.'
+            : 'Chưa có bản nháp nhận hàng được lưu tạm để hủy.';
+        throw new Error(failMsg);
+      }
+
+      const receipt = doc.receipt;
+      if (
+        params.workingPayload?.expectedBaseUpdatedAt &&
+        receipt.updatedAt !== params.workingPayload.expectedBaseUpdatedAt
+      ) {
+        failCode = 'STALE_CONFIRMATION';
+        failMsg =
+          'Phiếu nhận tạm đã được cập nhật từ một phiên khác trước khi hủy. Vui lòng kiểm tra lại.';
+        throw new Error(failMsg);
+      }
+
+      const attemptSequence =
+        receipt.attemptSequence ??
+        (doc.cancelledReceivingAttempts?.length ?? 0) + 1;
+
+      // R26-F01: Resolve latest working recorded data cleanly (never raw unrecorded scanner captures)
+      const effectiveValidEpcs: P2RecordedEpc[] =
+        params.workingPayload?.recordedValidEpcs !== undefined
+          ? JSON.parse(JSON.stringify(params.workingPayload.recordedValidEpcs))
+          : JSON.parse(JSON.stringify(receipt.recordedValidEpcs));
+      const effectiveUnexpectedEpcs: P2RecordedEpc[] =
+        params.workingPayload?.recordedUnexpectedEligibleEpcs !== undefined
+          ? JSON.parse(
+              JSON.stringify(params.workingPayload.recordedUnexpectedEligibleEpcs)
+            )
+          : JSON.parse(
+              JSON.stringify(receipt.recordedUnexpectedEligibleEpcs ?? [])
+            );
+      const effectiveInvalidEpcs: P2RecordedEpc[] =
+        params.workingPayload?.recordedInvalidEpcs !== undefined
+          ? JSON.parse(JSON.stringify(params.workingPayload.recordedInvalidEpcs))
+          : JSON.parse(JSON.stringify(receipt.recordedInvalidEpcs));
+
+      let effectiveNonRfidLines: NonRfidActualLine[] = JSON.parse(
+        JSON.stringify(receipt.nonRfidActualLines)
+      );
+      if (doc.goodsType === TransferGoodsType.NON_RFID) {
+        if (params.workingPayload?.nonRfidQuantityInputs) {
+          effectiveNonRfidLines = doc.handoff.dispatchedNonRfidLines.map(
+            (dispatched) => {
+              const raw =
+                params.workingPayload!.nonRfidQuantityInputs![dispatched.skuId];
+              const isUnset =
+                raw === undefined ||
+                raw === null ||
+                (typeof raw === 'string' && raw.trim() === '');
+              if (isUnset) {
+                return {
+                  skuId: dispatched.skuId,
+                  skuCode: dispatched.skuCode,
+                  skuName: dispatched.skuName,
+                  expectedQuantity: dispatched.dispatchedQuantity,
+                  actualQuantity: 0,
+                  explicitlyEntered: false,
+                  actualQuantityValue: null,
+                };
+              }
+              const parsed = validateNonRfidActualQuantityInput(raw);
+              if (!parsed.valid || parsed.parsedValue === null) {
+                failCode = 'VALIDATION_FAILED';
+                failMsg = `Số lượng thực nhận không hợp lệ tại SKU ${dispatched.skuCode} khi hủy phiếu.`;
+                throw new Error(failMsg);
+              }
+              return {
+                skuId: dispatched.skuId,
+                skuCode: dispatched.skuCode,
+                skuName: dispatched.skuName,
+                expectedQuantity: dispatched.dispatchedQuantity,
+                actualQuantity: parsed.parsedValue,
+                explicitlyEntered: true,
+                actualQuantityValue: parsed.parsedValue,
+              };
+            }
+          );
+        } else if (params.workingPayload?.nonRfidActualLines) {
+          effectiveNonRfidLines = JSON.parse(
+            JSON.stringify(params.workingPayload.nonRfidActualLines)
+          );
+        }
+      }
+
+      if (params.reviewedPayloadSignature) {
+        const expectedSig = buildP2CancellationReviewSignature({
+          transferId: doc.id,
+          receiptId: receipt.receiptId,
+          baseUpdatedAt:
+            params.workingPayload?.expectedBaseUpdatedAt ?? receipt.updatedAt,
+          recordedValidEpcs: effectiveValidEpcs,
+          recordedUnexpectedEligibleEpcs: effectiveUnexpectedEpcs,
+          recordedInvalidEpcs: effectiveInvalidEpcs,
+          nonRfidActualLines: effectiveNonRfidLines,
+        });
+        if (expectedSig !== params.reviewedPayloadSignature) {
+          failCode = 'STALE_CONFIRMATION';
+          failMsg =
+            'Dữ liệu làm việc của phiếu nhận đã thay đổi sau khi mở xác nhận hủy. Vui lòng xem lại và xác nhận lại.';
+          throw new Error(failMsg);
+        }
+      }
+
+      // Recompute discrepancies & unscanned snapshot from latest working state (R26-F03)
+      const validCodeSet = new Set(
+        effectiveValidEpcs.map((e) => e.epcCode.trim().toUpperCase())
+      );
+      const unscannedExpectedEpcsSnapshot =
+        doc.goodsType === TransferGoodsType.RFID
+          ? doc.handoff.dispatchedEpcs.filter(
+              (item) => !validCodeSet.has(item.epcCode.trim().toUpperCase())
+            )
+          : [];
+
+      const effectiveDiscrepancies: TransferReceiptDiscrepancy[] =
+        doc.goodsType === TransferGoodsType.NON_RFID
+          ? effectiveNonRfidLines
+              .filter(
+                (l) =>
+                  l.explicitlyEntered !== false &&
+                  (l.actualQuantityValue ?? l.actualQuantity) !==
+                    l.expectedQuantity
+              )
+              .map((l) => {
+                const actualVal = l.actualQuantityValue ?? l.actualQuantity;
+                return {
+                  transferId: doc.id,
+                  receiptId: receipt.receiptId,
+                  skuId: l.skuId,
+                  skuCode: l.skuCode,
+                  skuName: l.skuName,
+                  expectedQuantity: l.expectedQuantity,
+                  actualQuantity: actualVal,
+                  differenceQuantity: Math.abs(actualVal - l.expectedQuantity),
+                  discrepancyType:
+                    actualVal < l.expectedQuantity
+                      ? TransferReceiptDiscrepancyType.SHORTAGE
+                      : TransferReceiptDiscrepancyType.EXCESS,
+                  recordedAt: now,
+                };
+              })
+          : JSON.parse(JSON.stringify(receipt.discrepancies));
+
+      const sourceWarehouseName =
+        dataset.warehouses.find((w) => w.id === doc.sourceWarehouseId)?.name ??
+        doc.sourceWarehouseId;
+      const destinationWarehouseName =
+        dataset.warehouses.find((w) => w.id === doc.destinationWarehouseId)
+          ?.name ?? doc.destinationWarehouseId;
+
+      const preservedAutoFixIds = (dataset.autoFixOperations ?? [])
+        .filter((op) => op.relatedDocumentId === doc.id)
+        .map((op) => op.autoFixId);
+
+      const snapshot: DocumentCancellationSnapshot<TransferReceivingAttemptCancellationData> =
+        {
+          cancellationOperationId: opId,
+          documentId: receipt.receiptId,
+          documentCode: receipt.receiptCode,
+          documentType: 'TRANSFER_RECEIVING_ATTEMPT',
+          warehouseId: doc.destinationWarehouseId,
+          previousStatus: receipt.progressStatus,
+          resultingStatus: 'CANCELLED',
+          cancelledAt: now,
+          cancelledById: actor.id,
+          cancelledByName: actor.name,
+          sourceDocumentReferences: {
+            transferId: doc.id,
+            transferCode: doc.documentCode,
+            sourceWarehouseId: doc.sourceWarehouseId,
+            destinationWarehouseId: doc.destinationWarehouseId,
+          },
+          preservedAutoFixIds,
+          nonCompletionDisclaimer: CANCELLATION_NON_COMPLETION_DISCLAIMER,
+          frozenData: {
+            transferId: doc.id,
+            transferCode: doc.documentCode,
+            sourceTransferId: doc.id,
+            sourceTransferCode: doc.documentCode,
+            sourceTransferStatusAtCancellation: doc.status,
+            receiptId: receipt.receiptId,
+            receiptCode: receipt.receiptCode,
+            attemptSequence,
+            goodsType: doc.goodsType,
+            sourceWarehouseId: doc.sourceWarehouseId,
+            sourceWarehouseName,
+            destinationWarehouseId: doc.destinationWarehouseId,
+            destinationWarehouseName,
+            recordedValidEpcs: effectiveValidEpcs,
+            recordedUnexpectedEligibleEpcs: effectiveUnexpectedEpcs,
+            recordedInvalidEpcs: effectiveInvalidEpcs,
+            nonRfidActualLines: effectiveNonRfidLines,
+            discrepancies: effectiveDiscrepancies,
+            dispatchedEpcCount: doc.handoff.dispatchedEpcs.length,
+            dispatchedEpcsSnapshot: JSON.parse(
+              JSON.stringify(doc.handoff.dispatchedEpcs)
+            ),
+            unscannedExpectedEpcsSnapshot: JSON.parse(
+              JSON.stringify(unscannedExpectedEpcsSnapshot)
+            ),
+            dispatchedNonRfidLinesSnapshot: JSON.parse(
+              JSON.stringify(doc.handoff.dispatchedNonRfidLines)
+            ),
+            baseDocumentUpdatedAt: receipt.updatedAt,
+          },
+        };
+
+      const record: CancelledReceivingAttemptRecord = {
+        attemptId: `ATT-CANCEL-${doc.id}-${attemptSequence}-${opId}`,
+        transferId: doc.id,
+        transferCode: doc.documentCode,
+        receiptId: receipt.receiptId,
+        receiptCode: receipt.receiptCode,
+        attemptSequence,
+        goodsType: doc.goodsType,
+        sourceWarehouseId: doc.sourceWarehouseId,
+        destinationWarehouseId: doc.destinationWarehouseId,
+        status: TransferReceivingProgressStatus.CANCELLED,
+        createdAt: receipt.updatedAt ?? now,
+        cancelledAt: now,
+        cancelledById: actor.id,
+        cancelledByName: actor.name,
+        cancellationOperationId: opId,
+        snapshot,
+      };
+
+      const nextDoc: TransferDocument = {
+        ...doc,
+        status: TransferStatus.IN_TRANSIT,
+        updatedAt: now,
+        receipt: null,
+        cancelledReceivingAttempts: [
+          ...(doc.cancelledReceivingAttempts ?? []),
+          record,
+        ],
+      };
+
+      dataset.transferDocuments[index] = nextDoc;
+
+      appendAuditEvent(dataset, {
+        eventId: `AUD-P2-CANCEL-${opId}`,
+        eventType: 'TRANSFER_RECEIVING_ATTEMPT_CANCELLED',
+        moduleId: 'P2',
+        warehouseId: doc.destinationWarehouseId,
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role ?? perm.resolvedRole,
+        entityType: 'TRANSFER_RECEIPT',
+        entityId: receipt.receiptId,
+        documentCode: receipt.receiptCode,
+        beforeState: {
+          transferStatus: doc.status,
+          receiptProgressStatus: receipt.progressStatus,
+          attemptSequence,
+        },
+        afterState: {
+          transferStatus: TransferStatus.IN_TRANSIT,
+          archivedAttemptId: record.attemptId,
+          policy: R25_SOURCE_AUTHORITIES.P2_RECEIVING_ATTEMPT_ARCHIVE_POLICY,
+          authority: R26_SOURCE_AUTHORITIES.CANCELLATION_INTEGRITY,
+          preservedAutoFixCount: preservedAutoFixIds.length,
+          frozenValidCount: effectiveValidEpcs.length,
+          frozenUnexpectedCount: effectiveUnexpectedEpcs.length,
+          frozenInvalidCount: effectiveInvalidEpcs.length,
+          frozenUnscannedCount: unscannedExpectedEpcsSnapshot.length,
+        },
+        summary: `Hủy bản nháp nhận hàng lần ${attemptSequence} (${receipt.receiptCode}) — phiếu chuyển ${doc.documentCode} giữ nguyên trạng thái Đang đi để tạo lần nhận mới.`,
+        occurredAt: now,
+      });
+
+      updatedDoc = nextDoc;
+      archivedAttempt = record;
+      return dataset;
+    },
+    { requireDurablePersistence: true }
+  );
+
+  if (!commitRes.committed || !updatedDoc || !archivedAttempt) {
+    const isPersistFail =
+      !failCode && commitRes.rejectionCode === 'PERSISTENCE_FAILED';
+    return {
+      success: false,
+      errorCode: isPersistFail
+        ? 'PERSISTENCE_FAILED'
+        : failCode ?? 'VALIDATION_FAILED',
+      message: isPersistFail
+        ? 'Không thể lưu bền vững thao tác hủy bản nháp nhận hàng.'
+        : failMsg ??
+          commitRes.updaterError ??
+          'Không thể hủy bản nháp nhận hàng.',
+      cancellationOperationId: opId,
+      persistenceOutcome: commitRes.persistenceOutcome,
+    };
+  }
+
+  return {
+    success: true,
+    idempotentReplay: false,
+    document: updatedDoc,
+    cancelledAttempt: archivedAttempt,
+    snapshot: archivedAttempt.snapshot,
+    cancellationOperationId: opId,
+    message: `Đã hủy bản nháp nhận hàng ${archivedAttempt.receiptCode}. Phiếu chuyển ${updatedDoc.documentCode} vẫn ở trạng thái Đang đi để bắt đầu lần nhận mới.`,
+    persistenceOutcome: commitRes.persistenceOutcome,
+  };
+}
+

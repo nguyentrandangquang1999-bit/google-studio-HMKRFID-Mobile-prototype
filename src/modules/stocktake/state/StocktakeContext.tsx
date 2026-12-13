@@ -19,6 +19,16 @@ import {
   StocktakeSummaryTabKey,
 } from '../../../domain/models/stocktake';
 import { SharedDomainDataset } from '../../../domain/models/types';
+import {
+  clearRecoveryCheckpoint,
+  clearRecoveryCheckpointByKey,
+  DraftRecoveryCheckpoint,
+  DraftSaveIndicatorStatus,
+  evaluateRecoveryCompatibility,
+  loadRecoveryCheckpoint,
+  RecoveryCompatibilityResult,
+  saveRecoveryCheckpoint,
+} from '../../../services/recovery/draftRecoveryService';
 import { mockDomainRepository } from '../../../services/repositories/mockRepository';
 import { useActorPermission } from '../../../state/auth/ActorPermissionContext';
 import { useWarehouseContext } from '../../../state/warehouse/WarehouseContext';
@@ -29,23 +39,38 @@ import {
   StocktakeNavigationBlockReason,
 } from '../services/stocktakeNavigationGuard';
 import {
+  cancelStocktakeDocument,
   completeStocktakeDocument,
   confirmStocktakeLocation,
   createStocktakeDocument,
+  P5DraftCancellationResult,
+  P5ValidEpcBulkRemovalResult,
   recordAndAnalyzeStocktakeLocation,
   RecordStocktakeLocationResult,
+  removeValidEpcsFromStocktakeLocation,
+  removeValidEpcsFromWorkingAnalysis,
   StocktakeDuplicateResolution,
   StocktakeMutationResult,
 } from '../services/stocktakeWorkflowService';
 
-export type StocktakeEpcDetailOrigin = 'RESULTS' | 'SUMMARY';
+import { StocktakeComparisonTabKey } from '../services/stocktakeSkuReadModel';
+
+export type StocktakeEpcDetailOrigin =
+  | 'RESULTS'
+  | 'SUMMARY'
+  | 'DETAIL'
+  | 'CREATE_PREVIEW';
 
 export interface StocktakeEpcDetailTarget {
   origin: StocktakeEpcDetailOrigin;
   stocktakeId: string;
   locationId: string;
   skuKey: string;
-  /** Default tab when opening shortage detail */
+  /** Whether the location has been scanned/confirmed (distinguishes Case E unscanned vs confirmed-0) */
+  isLocationScanned?: boolean;
+  /** Default comparison tab when opening SKU EPC detail */
+  initialTab?: StocktakeComparisonTabKey;
+  /** Backward-compatible default tab when opening shortage detail */
   initialShortageTab?: 'ACTUAL' | 'MISSING';
 }
 
@@ -85,6 +110,16 @@ export interface StocktakeContextValue {
   openStocktakeDocument: (stocktakeId: string) => StocktakeDocument | null;
   selectLocationForScan: (locationId: string) => boolean;
 
+  // Create preview & Detail 3-tab viewing state (preserved across SKU drill-down)
+  createPreviewLocationId: string | null;
+  setCreatePreviewLocationId: (locationId: string | null) => void;
+  createPreviewTab: StocktakeResultTabKey;
+  setCreatePreviewTab: (tab: StocktakeResultTabKey) => void;
+  detailViewedLocationId: string | null;
+  setDetailViewedLocationId: (locationId: string | null) => void;
+  detailResultTab: StocktakeResultTabKey;
+  setDetailResultTab: (tab: StocktakeResultTabKey) => void;
+
   // Working scan analysis state (unconfirmed candidate for activeLocationId)
   workingAnalysis: StocktakeLocationAnalysis | null;
   activeResultTab: StocktakeResultTabKey;
@@ -98,13 +133,23 @@ export interface StocktakeContextValue {
     injectFailure?: boolean;
   }) => RecordStocktakeLocationResult;
   removeWorkingInvalidEpcs: (epcCodes: string[]) => void;
+  removeWorkingValidEpcs: (epcCodes: string[]) => {
+    removedCount: number;
+    removedEpcCodes: string[];
+  };
+  removeConfirmedLocationValidEpcs: (
+    locationId: string,
+    epcCodes: string[],
+    expectedSelectionSignature?: string
+  ) => P5ValidEpcBulkRemovalResult;
   confirmWorkingLocationResult: (options?: {
     confirmEmptyAfterInvalidRemoval?: boolean;
   }) => StocktakeMutationResult;
   discardWorkingAnalysis: () => void;
 
-  // Final document completion
+  // Final document completion & Draft cancellation (R2.5)
   completeActiveDocument: () => StocktakeMutationResult;
+  cancelActiveDraftStocktake: () => P5DraftCancellationResult;
   injectNextCompletionFailure: boolean;
   setInjectNextCompletionFailure: (enabled: boolean) => void;
 
@@ -128,6 +173,25 @@ export interface StocktakeContextValue {
   toastMessage: string | null;
   showToast: (message: string) => void;
   clearToast: () => void;
+
+  // Phase 07 R2.6 (Góp ý #8) — Save Indicator & Local Recovery
+  saveIndicatorState: {
+    status: DraftSaveIndicatorStatus;
+    lastBusinessSavedAt: string | null;
+    recoverySavedAt: string | null;
+    errorMessage: string | null;
+  };
+  pendingRecovery: {
+    checkpoint: DraftRecoveryCheckpoint<{
+      locationId: string;
+      analysis: StocktakeLocationAnalysis;
+    }>;
+    compatibility: RecoveryCompatibilityResult;
+  } | null;
+  restorePendingRecovery: () => boolean;
+  discardPendingRecovery: () => void;
+  dismissRecoveryDialog: () => void;
+  retrySaveRecovery: () => void;
 }
 
 const StocktakeContext = createContext<StocktakeContextValue | undefined>(
@@ -169,6 +233,16 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
     useState<StocktakeResultTabKey>('VALID');
   const [activeSummaryTab, setActiveSummaryTab] =
     useState<StocktakeSummaryTabKey>('MATCHED');
+  const [createPreviewLocationId, setCreatePreviewLocationId] = useState<
+    string | null
+  >(null);
+  const [createPreviewTab, setCreatePreviewTab] =
+    useState<StocktakeResultTabKey>('UNSCANNED');
+  const [detailViewedLocationId, setDetailViewedLocationId] = useState<
+    string | null
+  >(null);
+  const [detailResultTab, setDetailResultTab] =
+    useState<StocktakeResultTabKey>('UNSCANNED');
   const [epcDetailTarget, setEpcDetailTarget] =
     useState<StocktakeEpcDetailTarget | null>(null);
   const [injectNextCompletionFailure, setInjectNextCompletionFailure] =
@@ -185,6 +259,19 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
   // Toast feedback
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Phase 07 R2.6 (Góp ý #8) — Recovery & Save Indicator state
+  const [recoverySavedAt, setRecoverySavedAt] = useState<string | null>(null);
+  const [recoverySaveError, setRecoverySaveError] = useState<string | null>(
+    null
+  );
+  const [pendingRecovery, setPendingRecovery] = useState<{
+    checkpoint: DraftRecoveryCheckpoint<{
+      locationId: string;
+      analysis: StocktakeLocationAnalysis;
+    }>;
+    compatibility: RecoveryCompatibilityResult;
+  } | null>(null);
 
   const showToast = useCallback((message: string) => {
     setToastMessage(message);
@@ -246,8 +333,12 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
   // Reset transient P5 selections cleanly when switching activeWarehouseId
   useEffect(() => {
     setSelectedCreateLocationIds([]);
+    setCreatePreviewLocationId(null);
+    setCreatePreviewTab('UNSCANNED');
     setActiveStocktakeId(null);
     setActiveLocationId(null);
+    setDetailViewedLocationId(null);
+    setDetailResultTab('UNSCANNED');
     setWorkingAnalysisState(null);
     hasUnconfirmedAnalysisRef.current = false;
     setHasPendingScanAttemptState(false);
@@ -256,6 +347,9 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
     setListSearchQuery('');
     setListStatusTab('ALL');
     setAppliedFilters(EMPTY_STOCKTAKE_FILTERS);
+    setRecoverySavedAt(null);
+    setRecoverySaveError(null);
+    setPendingRecovery(null);
   }, [activeWarehouseId]);
 
   const setHasPendingScanAttempt = useCallback((pending: boolean) => {
@@ -307,6 +401,83 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
     );
   }, [stocktakeDocuments, activeStocktakeId, activeWarehouseId]);
 
+  const persistWorkingAnalysisRecovery = useCallback(
+    (
+      doc: StocktakeDocument | null,
+      locId: string | null,
+      analysis: StocktakeLocationAnalysis | null
+    ) => {
+      if (!doc || !locId || !analysis || !activeWarehouseId) return;
+      const res = saveRecoveryCheckpoint({
+        moduleId: 'P5',
+        actorId: activeActor.actorId,
+        warehouseId: activeWarehouseId,
+        documentId: doc.id,
+        workingSessionId: `${doc.id}::${locId}`,
+        documentCode: doc.documentCode,
+        baseDocumentRevision: doc.updatedAt,
+        selectedLocationId: locId,
+        recordedWorkingPayload: { locationId: locId, analysis },
+        lastBusinessSavedAt: doc.updatedAt,
+      });
+      if (res.ok && res.checkpoint) {
+        setRecoverySavedAt(res.checkpoint.recoverySavedAt);
+        setRecoverySaveError(null);
+      } else {
+        setRecoverySaveError(
+          res.error ?? 'Không thể lưu dữ liệu khôi phục trên thiết bị.'
+        );
+      }
+    },
+    [activeActor.actorId, activeWarehouseId]
+  );
+
+  useEffect(() => {
+    if (activeDocument && activeLocationId && workingAnalysis) {
+      persistWorkingAnalysisRecovery(
+        activeDocument,
+        activeLocationId,
+        workingAnalysis
+      );
+    }
+  }, [
+    activeDocument,
+    activeLocationId,
+    workingAnalysis,
+    persistWorkingAnalysisRecovery,
+  ]);
+
+  useEffect(() => {
+    if (
+      typeof window === 'undefined' ||
+      !activeDocument ||
+      !activeLocationId ||
+      !workingAnalysis
+    ) {
+      return;
+    }
+    const flush = () =>
+      persistWorkingAnalysisRecovery(
+        activeDocument,
+        activeLocationId,
+        workingAnalysis
+      );
+    const onVis = () => {
+      if (document.visibilityState === 'hidden') flush();
+    };
+    window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.removeEventListener('pagehide', flush);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [
+    activeDocument,
+    activeLocationId,
+    workingAnalysis,
+    persistWorkingAnalysisRecovery,
+  ]);
+
   const clearAppliedFilters = useCallback(() => {
     setAppliedFilters(EMPTY_STOCKTAKE_FILTERS);
   }, []);
@@ -344,19 +515,34 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
           errorMessage: 'Vị trí này đã có trong danh sách cần kiểm.',
         };
       }
+      setCreatePreviewLocationId(check.hierarchy.binId);
+      setCreatePreviewTab('UNSCANNED');
       return { added: true };
     },
     [activeWarehouseId, dataset]
   );
 
   const removeCreateLocationId = useCallback((locationId: string) => {
-    setSelectedCreateLocationIds((prev) =>
-      prev.filter((id) => id !== locationId)
-    );
+    setSelectedCreateLocationIds((prev) => {
+      const next = prev.filter((id) => id !== locationId);
+      setCreatePreviewLocationId((current) => {
+        if (next.length === 0) return null;
+        if (current === locationId || !current || !next.includes(current)) {
+          return next[0];
+        }
+        return current;
+      });
+      if (next.length === 0) {
+        setCreatePreviewTab('UNSCANNED');
+      }
+      return next;
+    });
   }, []);
 
   const clearCreateSetup = useCallback(() => {
     setSelectedCreateLocationIds([]);
+    setCreatePreviewLocationId(null);
+    setCreatePreviewTab('UNSCANNED');
   }, []);
 
   const submitCreateStocktake = useCallback((): StocktakeMutationResult => {
@@ -382,8 +568,14 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
 
       if (res.success && res.document) {
         setSelectedCreateLocationIds([]);
+        setCreatePreviewLocationId(null);
+        setCreatePreviewTab('UNSCANNED');
         setActiveStocktakeId(res.document.id);
         setActiveLocationId(null);
+        setDetailViewedLocationId(
+          res.document.selectedLocations[0]?.locationId ?? null
+        );
+        setDetailResultTab('UNSCANNED');
         setWorkingAnalysis(null);
         setActiveSummaryTab('MATCHED');
       }
@@ -402,12 +594,53 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
       if (!found) return null;
       setActiveStocktakeId(found.id);
       setActiveLocationId(null);
+      const firstLoc = found.selectedLocations[0] ?? null;
+      setDetailViewedLocationId(firstLoc?.locationId ?? null);
+      if (firstLoc?.confirmedResult) {
+        if (firstLoc.confirmedResult.invalidEpcCodes.length > 0) {
+          setDetailResultTab('INVALID');
+        } else if (
+          firstLoc.confirmedResult.skuGroups.some((g) => g.primaryTab === 'VALID')
+        ) {
+          setDetailResultTab('VALID');
+        } else {
+          setDetailResultTab('UNSCANNED');
+        }
+      } else {
+        setDetailResultTab('UNSCANNED');
+      }
       setWorkingAnalysis(null);
       setEpcDetailTarget(null);
       setActiveSummaryTab('MATCHED');
+      setRecoverySavedAt(null);
+      setRecoverySaveError(null);
+
+      const loaded = loadRecoveryCheckpoint<{
+        locationId: string;
+        analysis: StocktakeLocationAnalysis;
+      }>({
+        actorId: activeActor.actorId,
+        warehouseId: activeWarehouseId,
+        moduleId: 'P5',
+        documentId: found.id,
+      });
+      if (loaded.checkpoint) {
+        const compatibility = evaluateRecoveryCompatibility(loaded.checkpoint, {
+          activeActorId: activeActor.actorId,
+          activeWarehouseId,
+          liveDocumentStatus: found.status,
+          liveBaseDocumentRevision: found.updatedAt,
+        });
+        setPendingRecovery({
+          checkpoint: loaded.checkpoint,
+          compatibility,
+        });
+      } else {
+        setPendingRecovery(null);
+      }
       return found;
     },
-    [activeWarehouseId, stocktakeDocuments, setWorkingAnalysis]
+    [activeActor.actorId, activeWarehouseId, stocktakeDocuments, setWorkingAnalysis]
   );
 
   const selectLocationForScan = useCallback(
@@ -507,6 +740,65 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
     [activeDocument, activeLocationId, workingAnalysis, setWorkingAnalysis]
   );
 
+  const removeWorkingValidEpcs = useCallback(
+    (epcCodes: string[]) => {
+      if (!activeDocument || !activeLocationId || !workingAnalysis) {
+        return { removedCount: 0, removedEpcCodes: [] };
+      }
+      const locationEntry = activeDocument.selectedLocations.find(
+        (l) => l.locationId === activeLocationId
+      );
+      if (!locationEntry) {
+        return { removedCount: 0, removedEpcCodes: [] };
+      }
+
+      const freshDataset = mockDomainRepository.getSnapshot();
+      const res = removeValidEpcsFromWorkingAnalysis(
+        freshDataset,
+        activeDocument,
+        locationEntry,
+        workingAnalysis,
+        epcCodes
+      );
+      if (res.removedCount > 0) {
+        setWorkingAnalysis(res.analysis);
+      }
+      return {
+        removedCount: res.removedCount,
+        removedEpcCodes: res.removedEpcCodes,
+      };
+    },
+    [activeDocument, activeLocationId, workingAnalysis, setWorkingAnalysis]
+  );
+
+  const removeConfirmedLocationValidEpcs = useCallback(
+    (
+      locationId: string,
+      epcCodes: string[],
+      expectedSelectionSignature?: string
+    ): P5ValidEpcBulkRemovalResult => {
+      if (!activeWarehouseId || !activeDocument) {
+        return {
+          success: false,
+          removedCount: 0,
+          removedIds: [],
+          removedEpcCodes: [],
+          errorCode: 'NOT_FOUND',
+          message: 'Không tìm thấy phiếu kiểm kê để xóa EPC.',
+        };
+      }
+      return removeValidEpcsFromStocktakeLocation(mockDomainRepository, {
+        stocktakeId: activeDocument.id,
+        warehouseId: activeWarehouseId,
+        locationId,
+        epcCodes,
+        expectedSelectionSignature,
+        actor: activeActor,
+      });
+    },
+    [activeActor, activeDocument, activeWarehouseId]
+  );
+
   const confirmWorkingLocationResult = useCallback(
     (options?: {
       confirmEmptyAfterInvalidRemoval?: boolean;
@@ -529,7 +821,22 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
       });
 
       if (res.success) {
+        clearRecoveryCheckpoint({
+          actorId: activeActor.actorId,
+          warehouseId: activeWarehouseId,
+          moduleId: 'P5',
+          documentId: activeDocument.id,
+        });
+        setRecoverySavedAt(null);
+        setRecoverySaveError(null);
+        setPendingRecovery(null);
         // Clear working analysis synchronously BEFORE navigating back to detail so no false discard dialog opens
+        setDetailViewedLocationId(activeLocationId);
+        if (workingAnalysis.skuGroups.some((g) => g.primaryTab === 'VALID')) {
+          setDetailResultTab('VALID');
+        } else {
+          setDetailResultTab('UNSCANNED');
+        }
         setWorkingAnalysis(null);
         setEpcDetailTarget(null);
       }
@@ -545,9 +852,20 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
     ]);
 
   const discardWorkingAnalysis = useCallback(() => {
+    if (activeDocument && activeWarehouseId) {
+      clearRecoveryCheckpoint({
+        actorId: activeActor.actorId,
+        warehouseId: activeWarehouseId,
+        moduleId: 'P5',
+        documentId: activeDocument.id,
+      });
+    }
+    setRecoverySavedAt(null);
+    setRecoverySaveError(null);
+    setPendingRecovery(null);
     setWorkingAnalysis(null);
     setEpcDetailTarget(null);
-  }, [setWorkingAnalysis]);
+  }, [activeActor.actorId, activeDocument, activeWarehouseId, setWorkingAnalysis]);
 
   const completeActiveDocument = useCallback((): StocktakeMutationResult => {
     if (!activeWarehouseId || !activeDocument) {
@@ -572,6 +890,15 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
     });
 
     if (res.success) {
+      clearRecoveryCheckpoint({
+        actorId: activeActor.actorId,
+        warehouseId: activeWarehouseId,
+        moduleId: 'P5',
+        documentId: activeDocument.id,
+      });
+      setRecoverySavedAt(null);
+      setRecoverySaveError(null);
+      setPendingRecovery(null);
       setWorkingAnalysis(null);
       setActiveLocationId(null);
       setEpcDetailTarget(null);
@@ -585,6 +912,111 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
     activeDocument,
     injectNextCompletionFailure,
     setWorkingAnalysis,
+  ]);
+
+  const cancelActiveDraftStocktake = useCallback((): P5DraftCancellationResult => {
+    if (!activeWarehouseId || !activeDocument) {
+      return {
+        success: false,
+        errorCode: 'NOT_FOUND',
+        message: 'Không tìm thấy phiếu kiểm kê để hủy.',
+      };
+    }
+
+    const res = cancelStocktakeDocument(mockDomainRepository, {
+      stocktakeId: activeDocument.id,
+      warehouseId: activeWarehouseId,
+      actor: activeActor,
+    });
+
+    if (res.success) {
+      clearRecoveryCheckpoint({
+        actorId: activeActor.actorId,
+        warehouseId: activeWarehouseId,
+        moduleId: 'P5',
+        documentId: activeDocument.id,
+      });
+      setRecoverySavedAt(null);
+      setRecoverySaveError(null);
+      setPendingRecovery(null);
+      setWorkingAnalysis(null);
+      setActiveLocationId(null);
+      setEpcDetailTarget(null);
+      setHasPendingScanAttempt(false);
+    }
+
+    return res;
+  }, [
+    activeActor,
+    activeDocument,
+    activeWarehouseId,
+    setHasPendingScanAttempt,
+    setWorkingAnalysis,
+  ]);
+
+  const restorePendingRecovery = useCallback((): boolean => {
+    if (!pendingRecovery || !pendingRecovery.compatibility.compatible) {
+      return false;
+    }
+    const payload = pendingRecovery.checkpoint.recordedWorkingPayload;
+    setActiveLocationId(payload.locationId);
+    setWorkingAnalysis(payload.analysis);
+    setRecoverySavedAt(pendingRecovery.checkpoint.recoverySavedAt);
+    setRecoverySaveError(null);
+    setPendingRecovery(null);
+    showToast('Đã khôi phục kết quả quét kiểm kê chưa xác nhận từ thiết bị.');
+    return true;
+  }, [pendingRecovery, setWorkingAnalysis, showToast]);
+
+  const discardPendingRecovery = useCallback(() => {
+    if (!pendingRecovery) return;
+    clearRecoveryCheckpointByKey(pendingRecovery.checkpoint.recoveryId);
+    setPendingRecovery(null);
+    setRecoverySavedAt(null);
+    setRecoverySaveError(null);
+    showToast('Đã bỏ dữ liệu khôi phục trên thiết bị.');
+  }, [pendingRecovery, showToast]);
+
+  const dismissRecoveryDialog = useCallback(() => {
+    setPendingRecovery(null);
+  }, []);
+
+  const retrySaveRecovery = useCallback(() => {
+    persistWorkingAnalysisRecovery(
+      activeDocument,
+      activeLocationId,
+      workingAnalysis
+    );
+  }, [
+    persistWorkingAnalysisRecovery,
+    activeDocument,
+    activeLocationId,
+    workingAnalysis,
+  ]);
+
+  const saveIndicatorState = useMemo(() => {
+    const lastBusinessSavedAt = activeDocument?.updatedAt ?? null;
+    let status: DraftSaveIndicatorStatus = 'SAVED_DRAFT';
+    if (recoverySaveError) {
+      status = 'RECOVERY_FAILED';
+    } else if (workingAnalysis) {
+      status = recoverySavedAt ? 'UNSAVED_WITH_RECOVERY' : 'UNSAVED';
+    } else if (lastBusinessSavedAt) {
+      status = 'SAVED_DRAFT';
+    } else {
+      status = 'UNSAVED';
+    }
+    return {
+      status,
+      lastBusinessSavedAt,
+      recoverySavedAt,
+      errorMessage: recoverySaveError,
+    };
+  }, [
+    activeDocument?.updatedAt,
+    workingAnalysis,
+    recoverySavedAt,
+    recoverySaveError,
   ]);
 
   const openEpcDetail = useCallback((target: StocktakeEpcDetailTarget) => {
@@ -616,6 +1048,14 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
       activeLocationId,
       openStocktakeDocument,
       selectLocationForScan,
+      createPreviewLocationId,
+      setCreatePreviewLocationId,
+      createPreviewTab,
+      setCreatePreviewTab,
+      detailViewedLocationId,
+      setDetailViewedLocationId,
+      detailResultTab,
+      setDetailResultTab,
       workingAnalysis,
       activeResultTab,
       setActiveResultTab,
@@ -623,9 +1063,12 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
       setActiveSummaryTab,
       analyzeCapturedBatch,
       removeWorkingInvalidEpcs,
+      removeWorkingValidEpcs,
+      removeConfirmedLocationValidEpcs,
       confirmWorkingLocationResult,
       discardWorkingAnalysis,
       completeActiveDocument,
+      cancelActiveDraftStocktake,
       injectNextCompletionFailure,
       setInjectNextCompletionFailure,
       epcDetailTarget,
@@ -640,6 +1083,12 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
       toastMessage,
       showToast,
       clearToast,
+      saveIndicatorState,
+      pendingRecovery,
+      restorePendingRecovery,
+      discardPendingRecovery,
+      dismissRecoveryDialog,
+      retrySaveRecovery,
     }),
     [
       dataset,
@@ -658,14 +1107,21 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
       activeLocationId,
       openStocktakeDocument,
       selectLocationForScan,
+      createPreviewLocationId,
+      createPreviewTab,
+      detailViewedLocationId,
+      detailResultTab,
       workingAnalysis,
       activeResultTab,
       activeSummaryTab,
       analyzeCapturedBatch,
       removeWorkingInvalidEpcs,
+      removeWorkingValidEpcs,
+      removeConfirmedLocationValidEpcs,
       confirmWorkingLocationResult,
       discardWorkingAnalysis,
       completeActiveDocument,
+      cancelActiveDraftStocktake,
       injectNextCompletionFailure,
       epcDetailTarget,
       openEpcDetail,
@@ -679,6 +1135,12 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
       toastMessage,
       showToast,
       clearToast,
+      saveIndicatorState,
+      pendingRecovery,
+      restorePendingRecovery,
+      discardPendingRecovery,
+      dismissRecoveryDialog,
+      retrySaveRecovery,
     ]
   );
 

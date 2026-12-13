@@ -1,4 +1,5 @@
 import { ScanValidationOutcome } from '../../services/scanner/scannerContracts';
+import { DocumentCancellationSnapshot } from './documentCancellation';
 import { DocumentReference } from './types';
 
 export enum TransferGoodsType {
@@ -10,6 +11,7 @@ export enum TransferStatus {
   DRAFT = 'DRAFT',
   IN_TRANSIT = 'IN_TRANSIT',
   COMPLETED = 'COMPLETED',
+  CANCELLED = 'CANCELLED',
 }
 
 export enum TransferReceivingProgressStatus {
@@ -17,6 +19,7 @@ export enum TransferReceivingProgressStatus {
   IN_PROGRESS = 'IN_PROGRESS',
   SAVED = 'SAVED',
   COMPLETED = 'COMPLETED',
+  CANCELLED = 'CANCELLED',
 }
 
 export type TransferOrigin =
@@ -127,6 +130,9 @@ export interface NonRfidActualLine {
   skuName: string;
   expectedQuantity: number;
   actualQuantity: number;
+  /** Phase 07 R2.6 (R26-F04): Distinguishes unset input (false, actualQuantityValue=null) from explicit 0 (true, actualQuantityValue=0) */
+  explicitlyEntered?: boolean;
+  actualQuantityValue?: number | null;
 }
 
 export enum TransferReceiptDiscrepancyType {
@@ -151,6 +157,8 @@ export interface TransferReceipt {
   receiptId: string;
   receiptCode: string;
   transferId: string;
+  /** Sequential attempt number (1-based) so each new receiving attempt after cancellation has a distinct stable identity */
+  attemptSequence?: number;
   operationId?: string;
   sourceWarehouseId: string;
   destinationWarehouseId: string;
@@ -169,6 +177,81 @@ export interface TransferReceipt {
   completedAt: string | null;
   receivedById: string | null;
   receivedByName: string | null;
+}
+
+/**
+ * Frozen snapshot payload for a cancelled P1 Outbound Transfer Draft (Phase 07 R2.5).
+ */
+export interface TransferDraftCancellationData {
+  sourceWarehouseId: string;
+  destinationWarehouseId: string;
+  goodsType: TransferGoodsType;
+  transferOrigin?: TransferOrigin;
+  createdById?: string;
+  createdByName?: string;
+  createdAt?: string;
+  totalValue: number;
+  rfidLines: RfidTransferLine[];
+  nonRfidLines: NonRfidTransferLine[];
+  totalRecordedValidEpcs?: number;
+  totalRecordedInvalidEpcs?: number;
+  totalValidEpcCount?: number;
+  totalInvalidEpcCount?: number;
+  totalNonRfidQuantity: number;
+  totalSkuCount?: number;
+}
+
+/**
+ * Frozen snapshot payload for a cancelled P2 Receiving Attempt (Phase 07 R2.5).
+ * Bounded Prototype Implementation Policy: preserves original IN_TRANSIT outbound transfer intact
+ * while archiving the cancelled receiving attempt permanently for read-only historical view.
+ */
+export interface TransferReceivingAttemptCancellationData {
+  receiptId: string;
+  receiptCode: string;
+  attemptSequence: number;
+  transferId?: string;
+  transferCode?: string;
+  sourceTransferId?: string;
+  sourceTransferCode?: string;
+  /** Phase 07 R2.6 (R26-F03): Authoritative source transfer status captured at exact cancellation time */
+  sourceTransferStatusAtCancellation?: TransferStatus;
+  sourceWarehouseId: string;
+  sourceWarehouseName?: string;
+  destinationWarehouseId: string;
+  destinationWarehouseName?: string;
+  goodsType: TransferGoodsType;
+  dispatchedEpcCount?: number;
+  dispatchedEpcsSnapshot?: DispatchedEpcHandoffItem[];
+  unscannedExpectedEpcsSnapshot?: DispatchedEpcHandoffItem[];
+  dispatchedNonRfidLinesSnapshot?: DispatchedNonRfidHandoffItem[];
+  expectedDispatchedEpcs?: DispatchedEpcHandoffItem[];
+  expectedDispatchedNonRfidLines?: DispatchedNonRfidHandoffItem[];
+  recordedValidEpcs: P2RecordedEpc[];
+  recordedUnexpectedEligibleEpcs: P2RecordedEpc[];
+  recordedInvalidEpcs: P2RecordedEpc[];
+  nonRfidActualLines: NonRfidActualLine[];
+  discrepancies: TransferReceiptDiscrepancy[];
+  baseDocumentUpdatedAt?: string | null;
+}
+
+export interface CancelledReceivingAttemptRecord {
+  attemptId: string;
+  receiptId: string;
+  receiptCode: string;
+  attemptSequence: number;
+  transferId: string;
+  transferCode: string;
+  sourceWarehouseId: string;
+  destinationWarehouseId: string;
+  goodsType: TransferGoodsType;
+  status: TransferReceivingProgressStatus.CANCELLED;
+  createdAt: string;
+  cancelledAt: string;
+  cancelledById: string;
+  cancelledByName: string;
+  cancellationOperationId: string;
+  snapshot: DocumentCancellationSnapshot<TransferReceivingAttemptCancellationData>;
 }
 
 export interface DispatchedEpcHandoffItem {
@@ -283,6 +366,14 @@ export interface TransferDocument extends DocumentReference<TransferStatus> {
   handoff: TransferP2Handoff | null;
   /** Canonical 1:1 P2 receiving record attached to this transfer (Phase 02B) */
   receipt?: TransferReceipt | null;
+  /** Phase 07 R2.5: P1 Outbound Draft cancellation metadata & frozen snapshot (status === CANCELLED) */
+  cancelledAt?: string | null;
+  cancelledById?: string | null;
+  cancelledByName?: string | null;
+  cancellationOperationId?: string | null;
+  cancellationSnapshot?: DocumentCancellationSnapshot<TransferDraftCancellationData> | null;
+  /** Phase 07 R2.5 (Bounded Prototype Policy): Archived cancelled P2 receiving attempts preserving IN_TRANSIT transfer */
+  cancelledReceivingAttempts?: CancelledReceivingAttemptRecord[];
 }
 
 export interface TransferWorkingDraft {

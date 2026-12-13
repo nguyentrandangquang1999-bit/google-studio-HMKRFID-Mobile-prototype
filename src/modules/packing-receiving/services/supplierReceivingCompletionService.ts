@@ -111,6 +111,7 @@ export type ReceivingCompletionBlockCode =
   | 'PACKING_LIST_NOT_FOUND'
   | 'AUTHORITATIVE_PL_INTEGRITY_ERROR'
   | 'ALREADY_COMPLETED'
+  | 'ALREADY_CANCELLED'
   | 'UNRESOLVED_INVALID_EPCS'
   | 'ZERO_TOTAL_QUANTITY'
   | 'STALE_OR_INVALID_EPC'
@@ -275,6 +276,19 @@ export function evaluateReceivingCompletionEligibility(
       allowed: false,
       blockCode: 'WAREHOUSE_MISMATCH',
       blockMessage: 'Kho đang chọn không khớp với kho của phiếu nhập hàng.',
+      totalUnits: 0,
+      positiveSkuLineCount: 0,
+      totalReceiptValue: null,
+      excessLines: [],
+      completionSignature: null,
+    };
+  }
+
+  if (workingReceipt.status === SupplierReceivingStatus.CANCELLED) {
+    return {
+      allowed: false,
+      blockCode: 'ALREADY_CANCELLED',
+      blockMessage: 'Phiếu nhập hàng này đã bị hủy và không thể hoàn thành.',
       totalUnits: 0,
       positiveSkuLineCount: 0,
       totalReceiptValue: null,
@@ -594,6 +608,14 @@ export function completeSupplierReceivingDocument(
     (d) => isSupplierReceivingDocument(d) && d.id === workingReceipt.id
   ) as SupplierReceivingDocument | undefined;
 
+  if (existingPersisted?.status === SupplierReceivingStatus.CANCELLED) {
+    return {
+      success: false,
+      errorCode: 'ALREADY_CANCELLED',
+      errorMessage: 'Phiếu nhập hàng này đã bị hủy và không thể hoàn thành.',
+    };
+  }
+
   if (existingPersisted?.status === SupplierReceivingStatus.COMPLETED) {
     if (
       opId &&
@@ -678,6 +700,11 @@ export function completeSupplierReceivingDocument(
         const current = working.receivingDocuments[
           txExistingIdx
         ] as SupplierReceivingDocument;
+        if (current.status === SupplierReceivingStatus.CANCELLED) {
+          internalAbortCode = 'ALREADY_CANCELLED';
+          internalAbortMessage = 'Phiếu nhập hàng đã bị hủy.';
+          throw new Error('TX_ABORT_ALREADY_CANCELLED');
+        }
         if (current.status === SupplierReceivingStatus.COMPLETED) {
           internalAbortCode = 'ALREADY_COMPLETED';
           internalAbortMessage = 'Phiếu nhập hàng đã hoàn thành.';

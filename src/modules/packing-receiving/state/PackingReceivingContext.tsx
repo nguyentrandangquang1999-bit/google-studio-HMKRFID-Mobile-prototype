@@ -19,11 +19,23 @@ import {
   isPackingListDocument,
   isSupplierReceivingDocument,
   PackingListDocument,
+  PackingListStatus,
   SupplierReceivingDocument,
   SupplierReceivingStatus,
   SupplierReceivingType,
 } from '../../../domain/models/packingReceiving';
 import { SharedDomainDataset } from '../../../domain/models/types';
+import {
+  clearRecoveryCheckpoint,
+  clearRecoveryCheckpointByKey,
+  DraftRecoveryCheckpoint,
+  DraftSaveIndicatorStatus,
+  evaluateRecoveryCompatibility,
+  listModuleRecoveryCheckpoints,
+  loadRecoveryCheckpoint,
+  RecoveryCompatibilityResult,
+  saveRecoveryCheckpoint,
+} from '../../../services/recovery/draftRecoveryService';
 import { mockDomainRepository } from '../../../services/repositories/mockRepository';
 import { useActorPermission } from '../../../state/auth/ActorPermissionContext';
 import { useWarehouseContext } from '../../../state/warehouse/WarehouseContext';
@@ -40,14 +52,18 @@ import {
 } from '../services/supplierReceivingCompletionService';
 import {
   applyScanCaptureToWorkingReceipt,
+  cancelSupplierReceivingDraft,
   CommitReceivingScanWithAutoFixResult,
   commitReceivingScanCaptureWithAutoFix,
   createWorkingReceivingDocument,
+  P10DraftCancellationResult,
   resolveInvalidObservationInWorkingReceipt,
+  resolveInvalidObservationsInWorkingReceipt,
   SaveSupplierReceivingDraftResult,
   saveSupplierReceivingDraft,
   setNonRfidLineQuantityInWorkingReceipt,
   unassignAcceptedEpcFromWorkingReceipt,
+  unassignAcceptedEpcsFromWorkingReceipt,
 } from '../services/supplierReceivingDraftService';
 
 export interface P10PendingNavigationGuard {
@@ -95,6 +111,7 @@ interface PackingReceivingContextValue {
   setPlDetailBackOrigin: (origin: P10PlDetailBackOrigin) => void;
   workingReceipt: SupplierReceivingDocument | null;
   workingReceiptDirty: boolean;
+  isWorkingReceiptPersistedDraft: boolean;
   activeReceiptLineId: string | null;
   receiptEntryOrigin: P10ReceiptEntryOrigin;
   epcDetailStrictEditMode: boolean;
@@ -144,18 +161,48 @@ interface PackingReceivingContextValue {
     packingListLineId: string,
     candidateId: string
   ) => void;
+  unassignEpcCandidates: (
+    packingListLineId: string,
+    candidateIds: string[]
+  ) => number;
   resolveInvalidObservation: (
     packingListLineId: string,
     observationId: string
   ) => void;
+  resolveInvalidObservations: (
+    packingListLineId: string,
+    observationIds: string[]
+  ) => number;
   restoreWorkingReceiptSnapshot: (snapshot: SupplierReceivingDocument) => void;
   setNonRfidQuantity: (packingListLineId: string, quantity: number) => void;
   saveCurrentDraft: () => SaveSupplierReceivingDraftResult;
+  cancelCurrentDraftReceipt: (options?: {
+    reviewedPayloadSignature?: string;
+    expectedBaseUpdatedAt?: string;
+  }) => P10DraftCancellationResult;
   completeCurrentReceipt: (params: {
     completionOperationId: string;
     reviewedCompletionSignature: string;
   }) => CompleteSupplierReceivingResult;
   discardWorkingEdits: () => void;
+  // Phase 07 R2.6 (Góp ý #8) — Save Indicator & Durable Draft Recovery
+  saveIndicatorState: {
+    status: DraftSaveIndicatorStatus;
+    lastBusinessSavedAt: string | null;
+    recoverySavedAt: string | null;
+    errorMessage: string | null;
+  };
+  pendingRecovery: {
+    checkpoint: DraftRecoveryCheckpoint<SupplierReceivingDocument>;
+    compatibility: RecoveryCompatibilityResult;
+  } | null;
+  unsavedNewRecoveries: DraftRecoveryCheckpoint<SupplierReceivingDocument>[];
+  restorePendingRecovery: () => boolean;
+  discardPendingRecovery: () => void;
+  dismissRecoveryDialog: () => void;
+  retrySaveRecovery: () => void;
+  resumeUnsavedNewRecovery: (recoveryId: string) => boolean;
+  discardUnsavedNewRecovery: (recoveryId: string) => void;
 }
 
 const PackingReceivingContext =
@@ -205,6 +252,15 @@ export const PackingReceivingProvider: React.FC<{
   const [toast, setToast] = useState<P10ToastMessage | null>(null);
   const [pendingNavigationGuard, setPendingNavigationGuard] =
     useState<P10PendingNavigationGuard | null>(null);
+  const [recoverySavedAt, setRecoverySavedAt] = useState<string | null>(null);
+  const [recoverySaveError, setRecoverySaveError] = useState<string | null>(
+    null
+  );
+  const [pendingRecovery, setPendingRecovery] = useState<{
+    checkpoint: DraftRecoveryCheckpoint<SupplierReceivingDocument>;
+    compatibility: RecoveryCompatibilityResult;
+  } | null>(null);
+  const [recoveryTick, setRecoveryTick] = useState(0);
 
   const dirtyRef = useRef(false);
   const pendingScanRef = useRef(false);
@@ -281,6 +337,10 @@ export const PackingReceivingProvider: React.FC<{
       setHasPendingScanAttempt(false);
       setHasPendingQuantityEdit(false);
       setPendingNavigationGuard(null);
+      setRecoverySavedAt(null);
+      setRecoverySaveError(null);
+      setPendingRecovery(null);
+      setRecoveryTick((t) => t + 1);
     }
   }, [
     activeWarehouse?.id,
@@ -298,6 +358,122 @@ export const PackingReceivingProvider: React.FC<{
     () => getSupplierReceivingDocumentsFromDataset(dataset),
     [dataset]
   );
+
+  const isWorkingReceiptPersistedDraft = useMemo(() => {
+    if (
+      !workingReceipt ||
+      workingReceipt.status !== SupplierReceivingStatus.DRAFT
+    ) {
+      return false;
+    }
+    return receivingDocuments.some(
+      (doc) =>
+        doc.id === workingReceipt.id &&
+        doc.status === SupplierReceivingStatus.DRAFT
+    );
+  }, [workingReceipt, receivingDocuments]);
+
+  const persistWorkingReceiptRecovery = useCallback(
+    (receipt: SupplierReceivingDocument | null, isPersisted: boolean) => {
+      if (
+        !receipt ||
+        receipt.status !== SupplierReceivingStatus.DRAFT ||
+        !activeWarehouse
+      ) {
+        return;
+      }
+      const persistedDoc = isPersisted
+        ? receivingDocuments.find((d) => d.id === receipt.id) ?? null
+        : null;
+      const liveSnap = mockDomainRepository.getSnapshot();
+      const autoFixIds = (liveSnap.autoFixOperations ?? [])
+        .filter((op) => op.moduleId === 'P10')
+        .map((op) => op.autoFixId);
+      const res = saveRecoveryCheckpoint<SupplierReceivingDocument>({
+        moduleId: 'P10',
+        actorId: activeActor.actorId,
+        warehouseId: activeWarehouse.id,
+        documentId: isPersisted ? receipt.id : null,
+        workingSessionId: receipt.id,
+        sourceDocumentId: receipt.packingListId,
+        documentCode: receipt.documentCode,
+        baseDocumentRevision: persistedDoc?.updatedAt ?? null,
+        receivingType: receipt.receivingType,
+        recordedWorkingPayload: receipt,
+        referencedCommittedOperationIds: autoFixIds,
+        lastBusinessSavedAt: persistedDoc?.updatedAt ?? null,
+      });
+      if (res.ok && res.checkpoint) {
+        setRecoverySavedAt(res.checkpoint.recoverySavedAt);
+        setRecoverySaveError(null);
+        setRecoveryTick((t) => t + 1);
+      } else {
+        setRecoverySaveError(
+          res.error ?? 'Không thể lưu dữ liệu khôi phục trên thiết bị.'
+        );
+      }
+    },
+    [activeActor.actorId, activeWarehouse, receivingDocuments]
+  );
+
+  useEffect(() => {
+    if (
+      workingReceipt &&
+      workingReceiptDirty &&
+      workingReceipt.status === SupplierReceivingStatus.DRAFT
+    ) {
+      persistWorkingReceiptRecovery(
+        workingReceipt,
+        isWorkingReceiptPersistedDraft
+      );
+    }
+  }, [
+    workingReceipt,
+    workingReceiptDirty,
+    isWorkingReceiptPersistedDraft,
+    persistWorkingReceiptRecovery,
+  ]);
+
+  useEffect(() => {
+    if (
+      typeof window === 'undefined' ||
+      !workingReceipt ||
+      !workingReceiptDirty ||
+      workingReceipt.status !== SupplierReceivingStatus.DRAFT
+    ) {
+      return;
+    }
+    const flush = () =>
+      persistWorkingReceiptRecovery(
+        workingReceipt,
+        isWorkingReceiptPersistedDraft
+      );
+    const onVis = () => {
+      if (document.visibilityState === 'hidden') flush();
+    };
+    window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.removeEventListener('pagehide', flush);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [
+    workingReceipt,
+    workingReceiptDirty,
+    isWorkingReceiptPersistedDraft,
+    persistWorkingReceiptRecovery,
+  ]);
+
+  const unsavedNewRecoveries = useMemo(() => {
+    if (!activeWarehouse) return [];
+    void recoveryTick;
+    return listModuleRecoveryCheckpoints<SupplierReceivingDocument>({
+      actorId: activeActor.actorId,
+      warehouseId: activeWarehouse.id,
+      moduleId: 'P10',
+      onlyUnsavedNew: true,
+    });
+  }, [activeActor.actorId, activeWarehouse, recoveryTick]);
 
   const selectedPackingList = useMemo(() => {
     if (!selectedPackingListId) return null;
@@ -390,9 +566,59 @@ export const PackingReceivingProvider: React.FC<{
       setDirtySync(false);
       setHasPendingScanAttempt(false);
       setHasPendingQuantityEdit(false);
+      setRecoverySavedAt(null);
+      setRecoverySaveError(null);
+
+      if (activeWarehouse) {
+        const loaded = loadRecoveryCheckpoint<SupplierReceivingDocument>({
+          actorId: activeActor.actorId,
+          warehouseId: activeWarehouse.id,
+          moduleId: 'P10',
+          documentId: found.id,
+        });
+        if (loaded.checkpoint) {
+          const sourcePl = latest.packingLists.find(
+            (p) => isPackingListDocument(p) && p.id === found.packingListId
+          );
+          const plEligible = Boolean(
+            sourcePl &&
+              isPackingListDocument(sourcePl) &&
+              sourcePl.status !== PackingListStatus.CLOSED &&
+              sourcePl.status !== PackingListStatus.CANCELLED
+          );
+          const committedOps = (latest.autoFixOperations ?? []).map(
+            (l) => l.autoFixId
+          );
+          const compatibility = evaluateRecoveryCompatibility(
+            loaded.checkpoint,
+            {
+              activeActorId: activeActor.actorId,
+              activeWarehouseId: activeWarehouse.id,
+              liveDocumentStatus: found.status,
+              liveBaseDocumentRevision: found.updatedAt,
+              sourceDocumentEligible: plEligible,
+              sourceConflictReason:
+                'Phiếu đóng gói nguồn đã hoàn thành hoặc đã hủy nên không thể áp dụng bản khôi phục.',
+              committedOperationIds: committedOps,
+            }
+          );
+          setPendingRecovery({
+            checkpoint: loaded.checkpoint,
+            compatibility,
+          });
+        } else {
+          setPendingRecovery(null);
+        }
+      }
       return found;
     },
-    [setDirtySync, setHasPendingScanAttempt, setHasPendingQuantityEdit]
+    [
+      activeActor.actorId,
+      activeWarehouse,
+      setDirtySync,
+      setHasPendingScanAttempt,
+      setHasPendingQuantityEdit,
+    ]
   );
 
   const applyScanToActiveLine = useCallback(
@@ -486,6 +712,28 @@ export const PackingReceivingProvider: React.FC<{
     [setDirtySync]
   );
 
+  const unassignEpcCandidates = useCallback(
+    (packingListLineId: string, candidateIds: string[]): number => {
+      if (
+        !workingReceipt ||
+        workingReceipt.status !== SupplierReceivingStatus.DRAFT
+      ) {
+        return 0;
+      }
+      const res = unassignAcceptedEpcsFromWorkingReceipt(
+        workingReceipt,
+        packingListLineId,
+        candidateIds
+      );
+      if (res.removedCount > 0) {
+        setWorkingReceipt(res.receipt);
+        setDirtySync(true);
+      }
+      return res.removedCount;
+    },
+    [workingReceipt, setDirtySync]
+  );
+
   const resolveInvalidObservation = useCallback(
     (packingListLineId: string, observationId: string) => {
       setWorkingReceipt((prev) => {
@@ -499,6 +747,28 @@ export const PackingReceivingProvider: React.FC<{
       setDirtySync(true);
     },
     [setDirtySync]
+  );
+
+  const resolveInvalidObservations = useCallback(
+    (packingListLineId: string, observationIds: string[]): number => {
+      if (
+        !workingReceipt ||
+        workingReceipt.status !== SupplierReceivingStatus.DRAFT
+      ) {
+        return 0;
+      }
+      const res = resolveInvalidObservationsInWorkingReceipt(
+        workingReceipt,
+        packingListLineId,
+        observationIds
+      );
+      if (res.resolvedCount > 0) {
+        setWorkingReceipt(res.receipt);
+        setDirtySync(true);
+      }
+      return res.resolvedCount;
+    },
+    [workingReceipt, setDirtySync]
   );
 
   const restoreWorkingReceiptSnapshot = useCallback(
@@ -540,6 +810,24 @@ export const PackingReceivingProvider: React.FC<{
     });
 
     if (res.success && res.document) {
+      clearRecoveryCheckpoint({
+        actorId: activeActor.actorId,
+        warehouseId: activeWarehouse.id,
+        moduleId: 'P10',
+        documentId: isWorkingReceiptPersistedDraft ? workingReceipt.id : null,
+        workingSessionId: workingReceipt.id,
+      });
+      clearRecoveryCheckpoint({
+        actorId: activeActor.actorId,
+        warehouseId: activeWarehouse.id,
+        moduleId: 'P10',
+        documentId: res.document.id,
+        workingSessionId: res.document.id,
+      });
+      setRecoverySavedAt(null);
+      setRecoverySaveError(null);
+      setPendingRecovery(null);
+      setRecoveryTick((t) => t + 1);
       setWorkingReceipt(res.document);
       setDirtySync(false);
       setHasPendingScanAttempt(false);
@@ -550,10 +838,66 @@ export const PackingReceivingProvider: React.FC<{
     workingReceipt,
     activeWarehouse,
     activeActor,
+    isWorkingReceiptPersistedDraft,
     setDirtySync,
     setHasPendingScanAttempt,
     setHasPendingQuantityEdit,
   ]);
+
+  const cancelCurrentDraftReceipt = useCallback(
+    (options?: {
+      reviewedPayloadSignature?: string;
+      expectedBaseUpdatedAt?: string;
+    }): P10DraftCancellationResult => {
+      if (!workingReceipt || !activeWarehouse) {
+        return {
+          success: false,
+          errorCode: 'NOT_FOUND',
+          message: 'Không có phiếu nhập tạm đang mở để hủy.',
+        };
+      }
+
+      const res = cancelSupplierReceivingDraft(mockDomainRepository, {
+        receiptId: workingReceipt.id,
+        activeWarehouseId: activeWarehouse.id,
+        actor: activeActor,
+        workingPayload: {
+          receiptLines: workingReceipt.receiptLines,
+          recordedScanEvidence: workingReceipt.recordedScanEvidence,
+        },
+        expectedBaseUpdatedAt:
+          options?.expectedBaseUpdatedAt ?? workingReceipt.updatedAt,
+        reviewedPayloadSignature: options?.reviewedPayloadSignature,
+      });
+
+      if (res.success && res.document) {
+        clearRecoveryCheckpoint({
+          actorId: activeActor.actorId,
+          warehouseId: activeWarehouse.id,
+          moduleId: 'P10',
+          documentId: workingReceipt.id,
+          workingSessionId: workingReceipt.id,
+        });
+        setRecoverySavedAt(null);
+        setRecoverySaveError(null);
+        setPendingRecovery(null);
+        setRecoveryTick((t) => t + 1);
+        setWorkingReceipt(res.document);
+        setDirtySync(false);
+        setHasPendingScanAttempt(false);
+        setHasPendingQuantityEdit(false);
+      }
+      return res;
+    },
+    [
+      workingReceipt,
+      activeWarehouse,
+      activeActor,
+      setDirtySync,
+      setHasPendingScanAttempt,
+      setHasPendingQuantityEdit,
+    ]
+  );
 
   const completeCurrentReceipt = useCallback(
     (params: {
@@ -582,6 +926,24 @@ export const PackingReceivingProvider: React.FC<{
       }
 
       if (res.success && res.document) {
+        clearRecoveryCheckpoint({
+          actorId: activeActor.actorId,
+          warehouseId: activeWarehouse.id,
+          moduleId: 'P10',
+          documentId: isWorkingReceiptPersistedDraft ? workingReceipt.id : null,
+          workingSessionId: workingReceipt.id,
+        });
+        clearRecoveryCheckpoint({
+          actorId: activeActor.actorId,
+          warehouseId: activeWarehouse.id,
+          moduleId: 'P10',
+          documentId: res.document.id,
+          workingSessionId: res.document.id,
+        });
+        setRecoverySavedAt(null);
+        setRecoverySaveError(null);
+        setPendingRecovery(null);
+        setRecoveryTick((t) => t + 1);
         setWorkingReceipt(res.document);
         setDirtySync(false);
         setHasPendingScanAttempt(false);
@@ -593,6 +955,7 @@ export const PackingReceivingProvider: React.FC<{
       workingReceipt,
       activeWarehouse,
       activeActor,
+      isWorkingReceiptPersistedDraft,
       simulateNextCommitFailure,
       setDirtySync,
       setHasPendingScanAttempt,
@@ -600,16 +963,165 @@ export const PackingReceivingProvider: React.FC<{
     ]
   );
 
-  // FINAL-F05: Discarding working edits only clears in-memory React state;
+  // FINAL-F05: Discarding working edits only clears in-memory React state & local recovery;
   // it NEVER deletes persisted DRAFT records or reverses durable Auto-Fix commits.
   const discardWorkingEdits = useCallback(() => {
+    if (workingReceipt && activeWarehouse) {
+      clearRecoveryCheckpoint({
+        actorId: activeActor.actorId,
+        warehouseId: activeWarehouse.id,
+        moduleId: 'P10',
+        documentId: isWorkingReceiptPersistedDraft ? workingReceipt.id : null,
+        workingSessionId: workingReceipt.id,
+      });
+      setRecoveryTick((t) => t + 1);
+    }
+    setRecoverySavedAt(null);
+    setRecoverySaveError(null);
+    setPendingRecovery(null);
     setDirtySync(false);
     setHasPendingScanAttempt(false);
     setHasPendingQuantityEdit(false);
     setWorkingReceipt(null);
     setActiveReceiptLineId(null);
     setEpcDetailUiState(DEFAULT_EPC_DETAIL_UI_STATE);
-  }, [setDirtySync, setHasPendingScanAttempt, setHasPendingQuantityEdit]);
+  }, [
+    workingReceipt,
+    activeWarehouse,
+    activeActor.actorId,
+    isWorkingReceiptPersistedDraft,
+    setDirtySync,
+    setHasPendingScanAttempt,
+    setHasPendingQuantityEdit,
+  ]);
+
+  const restorePendingRecovery = useCallback((): boolean => {
+    if (!pendingRecovery || !pendingRecovery.compatibility.compatible) {
+      return false;
+    }
+    const restored = pendingRecovery.checkpoint.recordedWorkingPayload;
+    setWorkingReceipt(restored);
+    setDirtySync(true);
+    setRecoverySavedAt(pendingRecovery.checkpoint.recoverySavedAt);
+    setRecoverySaveError(null);
+    setPendingRecovery(null);
+    showToast('Đã khôi phục dữ liệu phiếu nhập chưa lưu từ thiết bị.', 'info');
+    return true;
+  }, [pendingRecovery, setDirtySync, showToast]);
+
+  const discardPendingRecovery = useCallback(() => {
+    if (!pendingRecovery) return;
+    clearRecoveryCheckpointByKey(pendingRecovery.checkpoint.recoveryId);
+    setPendingRecovery(null);
+    setRecoverySavedAt(null);
+    setRecoverySaveError(null);
+    setRecoveryTick((t) => t + 1);
+    showToast('Đã bỏ dữ liệu khôi phục trên thiết bị.', 'info');
+  }, [pendingRecovery, showToast]);
+
+  const dismissRecoveryDialog = useCallback(() => {
+    setPendingRecovery(null);
+  }, []);
+
+  const retrySaveRecovery = useCallback(() => {
+    persistWorkingReceiptRecovery(
+      workingReceipt,
+      isWorkingReceiptPersistedDraft
+    );
+  }, [
+    persistWorkingReceiptRecovery,
+    workingReceipt,
+    isWorkingReceiptPersistedDraft,
+  ]);
+
+  const resumeUnsavedNewRecovery = useCallback(
+    (recoveryId: string): boolean => {
+      const target = unsavedNewRecoveries.find(
+        (c) => c.recoveryId === recoveryId
+      );
+      if (!target || !activeWarehouse) return false;
+      const latest = mockDomainRepository.getSnapshot();
+      const sourcePl = latest.packingLists.find(
+        (p) =>
+          isPackingListDocument(p) &&
+          p.id === target.recordedWorkingPayload.packingListId
+      );
+      const plEligible = Boolean(
+        sourcePl &&
+          isPackingListDocument(sourcePl) &&
+          sourcePl.status !== PackingListStatus.CLOSED &&
+          sourcePl.status !== PackingListStatus.CANCELLED
+      );
+      const compat = evaluateRecoveryCompatibility(target, {
+        activeActorId: activeActor.actorId,
+        activeWarehouseId: activeWarehouse.id,
+        sourceDocumentEligible: plEligible,
+        sourceConflictReason:
+          'Phiếu đóng gói nguồn đã hoàn thành hoặc đã hủy nên không thể tiếp tục bản khôi phục này.',
+      });
+      if (!compat.compatible) {
+        showToast(compat.message, 'error');
+        return false;
+      }
+      setSelectedPackingListId(target.recordedWorkingPayload.packingListId);
+      setReceiptEntryOrigin('RECEIVING_LIST');
+      setWorkingReceipt(target.recordedWorkingPayload);
+      setActiveReceiptLineId(null);
+      setDirtySync(true);
+      setRecoverySavedAt(target.recoverySavedAt);
+      setRecoverySaveError(null);
+      setPendingRecovery(null);
+      showToast('Đã tiếp tục phiếu nhập hàng chưa lưu.', 'info');
+      return true;
+    },
+    [
+      unsavedNewRecoveries,
+      activeWarehouse,
+      activeActor.actorId,
+      setDirtySync,
+      showToast,
+    ]
+  );
+
+  const discardUnsavedNewRecovery = useCallback(
+    (recoveryId: string) => {
+      clearRecoveryCheckpointByKey(recoveryId);
+      setRecoveryTick((t) => t + 1);
+      showToast('Đã bỏ dữ liệu khôi phục trên thiết bị.', 'info');
+    },
+    [showToast]
+  );
+
+  const saveIndicatorState = useMemo(() => {
+    const persistedDoc =
+      workingReceipt && isWorkingReceiptPersistedDraft
+        ? receivingDocuments.find((d) => d.id === workingReceipt.id) ?? null
+        : null;
+    const lastBusinessSavedAt = persistedDoc?.updatedAt ?? null;
+    let status: DraftSaveIndicatorStatus = 'UNSAVED';
+    if (recoverySaveError) {
+      status = 'RECOVERY_FAILED';
+    } else if (workingReceiptDirty) {
+      status = recoverySavedAt ? 'UNSAVED_WITH_RECOVERY' : 'UNSAVED';
+    } else if (lastBusinessSavedAt) {
+      status = 'SAVED_DRAFT';
+    } else if (recoverySavedAt) {
+      status = 'LOCAL_RECOVERY_SAVED';
+    }
+    return {
+      status,
+      lastBusinessSavedAt,
+      recoverySavedAt,
+      errorMessage: recoverySaveError,
+    };
+  }, [
+    workingReceipt,
+    isWorkingReceiptPersistedDraft,
+    receivingDocuments,
+    workingReceiptDirty,
+    recoverySavedAt,
+    recoverySaveError,
+  ]);
 
   const value = useMemo<PackingReceivingContextValue>(
     () => ({
@@ -623,6 +1135,7 @@ export const PackingReceivingProvider: React.FC<{
       setPlDetailBackOrigin,
       workingReceipt,
       workingReceiptDirty,
+      isWorkingReceiptPersistedDraft,
       activeReceiptLineId,
       receiptEntryOrigin,
       epcDetailStrictEditMode,
@@ -648,12 +1161,24 @@ export const PackingReceivingProvider: React.FC<{
       applyScanToActiveLine,
       commitScanToActiveLine,
       unassignEpcCandidate,
+      unassignEpcCandidates,
       resolveInvalidObservation,
+      resolveInvalidObservations,
       restoreWorkingReceiptSnapshot,
       setNonRfidQuantity,
       saveCurrentDraft,
+      cancelCurrentDraftReceipt,
       completeCurrentReceipt,
       discardWorkingEdits,
+      saveIndicatorState,
+      pendingRecovery,
+      unsavedNewRecoveries,
+      restorePendingRecovery,
+      discardPendingRecovery,
+      dismissRecoveryDialog,
+      retrySaveRecovery,
+      resumeUnsavedNewRecovery,
+      discardUnsavedNewRecovery,
     }),
     [
       dataset,
@@ -665,6 +1190,7 @@ export const PackingReceivingProvider: React.FC<{
       plDetailBackOrigin,
       workingReceipt,
       workingReceiptDirty,
+      isWorkingReceiptPersistedDraft,
       activeReceiptLineId,
       receiptEntryOrigin,
       epcDetailStrictEditMode,
@@ -685,12 +1211,24 @@ export const PackingReceivingProvider: React.FC<{
       applyScanToActiveLine,
       commitScanToActiveLine,
       unassignEpcCandidate,
+      unassignEpcCandidates,
       resolveInvalidObservation,
+      resolveInvalidObservations,
       restoreWorkingReceiptSnapshot,
       setNonRfidQuantity,
       saveCurrentDraft,
+      cancelCurrentDraftReceipt,
       completeCurrentReceipt,
       discardWorkingEdits,
+      saveIndicatorState,
+      pendingRecovery,
+      unsavedNewRecoveries,
+      restorePendingRecovery,
+      discardPendingRecovery,
+      dismissRecoveryDialog,
+      retrySaveRecovery,
+      resumeUnsavedNewRecovery,
+      discardUnsavedNewRecovery,
     ]
   );
 

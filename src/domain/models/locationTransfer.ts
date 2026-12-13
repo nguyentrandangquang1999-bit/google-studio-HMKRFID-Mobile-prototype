@@ -70,7 +70,13 @@ export interface P3GroupedEpcSummary {
   distinctSkuCount: number;
 }
 
-export type P3ResultTabKey = 'VALID' | 'INVALID';
+export type P3ResultTabKey = 'UNSCANNED' | 'VALID' | 'INVALID';
+
+export interface P3UnscannedLocalSkuItem {
+  skuId: string;
+  skuCode: string;
+  skuName: string;
+}
 
 export type QrLocationErrorCode =
   | 'INVALID_QR'

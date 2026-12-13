@@ -1,3 +1,4 @@
+import { DocumentCancellationSnapshot } from './documentCancellation';
 import { DocumentReference } from './types';
 
 /**
@@ -10,6 +11,7 @@ export enum StocktakeStatus {
   DRAFT = 'DRAFT',
   SUBMITTED_FOR_APPROVAL = 'SUBMITTED_FOR_APPROVAL',
   COMPLETED = 'COMPLETED',
+  CANCELLED = 'CANCELLED',
 }
 
 export function isStocktakeFinalized(
@@ -19,6 +21,12 @@ export function isStocktakeFinalized(
     status === StocktakeStatus.SUBMITTED_FOR_APPROVAL ||
     status === StocktakeStatus.COMPLETED
   );
+}
+
+export function isStocktakeReadOnly(
+  status: StocktakeStatus | string | null | undefined
+): boolean {
+  return isStocktakeFinalized(status) || status === StocktakeStatus.CANCELLED;
 }
 
 export enum StocktakeLocationProgressStatus {
@@ -52,7 +60,7 @@ export enum StocktakeCorrectionIntentDisposition {
   PENDING_BUSINESS_AUTHORITY = 'PENDING_BUSINESS_AUTHORITY',
 }
 
-export type StocktakeListStatusTab = 'ALL' | 'DRAFT' | 'CONFIRMED';
+export type StocktakeListStatusTab = 'ALL' | 'DRAFT' | 'CONFIRMED' | 'CANCELLED';
 
 export type StocktakeResultTabKey = 'UNSCANNED' | 'VALID' | 'INVALID';
 
@@ -241,6 +249,18 @@ export interface StocktakeDocumentSummary {
   locationBreakdowns: StocktakeLocationSummaryBreakdown[];
 }
 
+export interface StocktakeCancellationSnapshotData {
+  snapshotCapturedAt: string;
+  selectedLocations: StocktakeLocationEntry[];
+  correctionIntents: StocktakeCorrectionIntent[];
+  summaryAtCancellation?: StocktakeDocumentSummary | null;
+  totalLocations?: number;
+  confirmedLocations?: number;
+  totalExpectedEpcs?: number;
+  totalObservedValidEpcs?: number;
+  totalObservedInvalidEpcs?: number;
+}
+
 export interface StocktakeDocument extends DocumentReference<StocktakeStatus> {
   documentType: 'STOCKTAKE';
   snapshotCapturedAt: string;
@@ -250,6 +270,12 @@ export interface StocktakeDocument extends DocumentReference<StocktakeStatus> {
   correctionIntents: StocktakeCorrectionIntent[];
   /** Optional idempotency token preventing duplicate document creation on repeated clicks */
   creationRequestId?: string;
+  /** Phase 07 R2.5: Cancellation metadata & permanently frozen snapshot */
+  cancelledAt?: string | null;
+  cancelledById?: string | null;
+  cancelledByName?: string | null;
+  cancellationOperationId?: string | null;
+  cancellationSnapshot?: DocumentCancellationSnapshot<StocktakeCancellationSnapshotData> | null;
 }
 
 export interface StocktakeFilterCriteria {

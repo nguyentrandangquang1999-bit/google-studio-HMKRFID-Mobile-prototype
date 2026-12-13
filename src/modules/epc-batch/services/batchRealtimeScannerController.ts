@@ -39,6 +39,8 @@ import {
   ConfirmBatchTagRealtimeResult,
   finalizeRealtimeBatchScanSession,
   RecordBatchScanSessionResult,
+  revokeBatchConfirmedTags,
+  RevokeBatchConfirmedTagsResult,
 } from './batchReconciliationService';
 import {
   normalizeCanonicalBatchEpc,
@@ -218,6 +220,28 @@ export class BatchRealtimeScannerController {
   }
 
   /**
+   * Removes selected uncommitted invalid observations from the active scanner buffer
+   * without touching already-confirmed valid tags or repository state (HUMAN_BA_UX_OVERRIDE).
+   */
+  public removeUncommittedInvalidObservations(observationIds: string[]): number {
+    const targetIds = new Set(
+      observationIds.map((id) => id.trim()).filter(Boolean)
+    );
+    if (targetIds.size === 0) return 0;
+
+    const before = this.uncommittedInvalidObservations.length;
+    this.uncommittedInvalidObservations =
+      this.uncommittedInvalidObservations.filter(
+        (obs) => !targetIds.has(obs.observationId)
+      );
+    const removedCount = before - this.uncommittedInvalidObservations.length;
+    if (removedCount > 0) {
+      this.emitState();
+    }
+    return removedCount;
+  }
+
+  /**
    * Retries any scan events that failed persistence earlier once storage recovers.
    */
   public retryFailedEvents(): ConfirmBatchTagRealtimeResult[] {
@@ -282,6 +306,40 @@ export class BatchRealtimeScannerController {
     } else {
       this.pausedDueToError =
         res.errorMessage ?? 'Không thể hoàn tất ghi nhận phiên quét.';
+      this.emitState();
+    }
+
+    return res;
+  }
+
+  /**
+   * Phase 07 R2.5: Atomically revokes RECEIPT_CONFIRMED state for selected
+   * current-cycle tags confirmed in this session (or current cycle) and updates
+   * live scanner state so revoked tags immediately leave the valid list and
+   * can be re-scanned if needed.
+   */
+  public revokeConfirmedTags(
+    tagIds: string[],
+    options?: {
+      operationId?: string;
+      expectedSelectionSignature?: string;
+    }
+  ): RevokeBatchConfirmedTagsResult {
+    const res = revokeBatchConfirmedTags(this.repo, {
+      batchId: this.batchId,
+      activeWarehouseId: this.activeWarehouseId,
+      tagIds,
+      operationId: options?.operationId,
+      expectedReconciliationRevision: this.expectedReconciliationRevision,
+      expectedSelectionSignature: options?.expectedSelectionSignature,
+      actor: this.actor,
+    });
+
+    if (res.success && res.revokedTagIds.length > 0) {
+      const revokedSet = new Set(res.revokedTagIds);
+      this.confirmedValidResults = this.confirmedValidResults.filter(
+        (r) => !revokedSet.has(r.tagId)
+      );
       this.emitState();
     }
 

@@ -11,12 +11,32 @@ import {
 import React, { useEffect, useMemo, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import {
+  CompactSaveIndicator,
+  DraftRecoveryDialog,
+} from '../../../components/shared/DraftRecoveryControls';
+import {
+  DraftCancellationConfirmationDialog,
+  EpcSearchEmptyState,
+} from '../../../components/shared/EpcListStandardControls';
+import {
+  SkuListSearchFilterBar,
+  SkuSortFilterSheet,
+  useScopedSkuPresentation,
+} from '../../../components/shared/EpcSortFilterControls';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
 import {
   TransferGoodsType,
   TransferStatus,
 } from '../../../domain/models/transfer';
 import { mockDomainRepository } from '../../../services/repositories/mockRepository';
+import {
+  buildPresentationScopeKey,
+  processSkuListPresentation,
+  SKU_SORT_LABELS,
+  SkuFilterTag,
+  SkuSortKey,
+} from '../../../services/utils/epcSortFilterUtils';
 import { GroupedEpcResultCard } from '../components/GroupedEpcResultCard';
 import { TransferActionFooter } from '../components/TransferActionFooter';
 import { TransferConfirmationDialog } from '../components/TransferConfirmationDialog';
@@ -27,7 +47,11 @@ import {
 } from '../components/TransferEpcResultTabs';
 import { TransferGoodsTypePanel } from '../components/TransferGoodsTypePanel';
 import { P1_ROUTE_PATHS } from '../p1Routes';
-import { evaluateCompletionEligibility } from '../services/transferOutboundService';
+import {
+  buildP1CancellationReviewSignature,
+  evaluateCompletionEligibility,
+  getTransferDocumentById,
+} from '../services/transferOutboundService';
 import {
   computeTransferTotals,
   getAvailableStockForSku,
@@ -56,15 +80,29 @@ export const TransferEditorScreen: React.FC<ModuleRouteRendererProps> = ({
     removeNonRfidLine,
     saveDraft,
     completeOutbound,
+    cancelCurrentDraft,
     discardWorkingDraft,
     openEpcDetail,
     toastMessage,
     showToast,
     clearToast,
+    saveIndicatorState,
+    pendingRecovery,
+    restorePendingRecovery,
+    discardPendingRecovery,
+    dismissRecoveryDialog,
+    retrySaveRecovery,
   } = useTransferWorkflow();
 
   const [activeTab, setActiveTab] = useState<EpcResultTabKey>('VALID');
   const [confirmCompleteOpen, setConfirmCompleteOpen] = useState(false);
+  const [confirmCancelDraftOpen, setConfirmCancelDraftOpen] = useState(false);
+  const [cancelReviewSignature, setCancelReviewSignature] = useState<
+    string | null
+  >(null);
+  const [cancelExpectedUpdatedAt, setCancelExpectedUpdatedAt] = useState<
+    string | null
+  >(null);
   const [unsavedBackOpen, setUnsavedBackOpen] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -87,6 +125,18 @@ export const TransferEditorScreen: React.FC<ModuleRouteRendererProps> = ({
       setActiveTab('VALID');
     }
   }, [grouped, activeTab]);
+
+  const skuScopeKey = buildPresentationScopeKey({
+    moduleId: 'P1_EDITOR_SKU',
+    warehouseId: workingDraft?.sourceWarehouseId,
+    documentId: workingDraft?.documentId ?? 'NEW_TRANSFER',
+    tabId:
+      workingDraft?.goodsType === TransferGoodsType.RFID
+        ? `RFID_${activeTab}`
+        : 'NON_RFID',
+  });
+  const skuPresentation = useScopedSkuPresentation(skuScopeKey);
+  const [skuFilterSheetOpen, setSkuFilterSheetOpen] = useState(false);
 
   if (!workingDraft) {
     return (
@@ -212,6 +262,52 @@ export const TransferEditorScreen: React.FC<ModuleRouteRendererProps> = ({
     onNavigate(P1_ROUTE_PATHS.LIST);
   };
 
+  const handleOpenCancelDraftDialog = () => {
+    if (!workingDraft?.documentId) return;
+    setActionError(null);
+    const persisted = getTransferDocumentById(
+      mockDomainRepository,
+      workingDraft.documentId
+    );
+    const baseUpdatedAt = persisted?.updatedAt ?? '';
+    const sig = buildP1CancellationReviewSignature({
+      documentId: workingDraft.documentId,
+      baseUpdatedAt,
+      destinationWarehouseId: workingDraft.destinationWarehouseId,
+      recordedEpcs:
+        workingDraft.goodsType === TransferGoodsType.RFID
+          ? workingDraft.recordedEpcs
+          : undefined,
+      nonRfidLines:
+        workingDraft.goodsType === TransferGoodsType.NON_RFID
+          ? workingDraft.nonRfidLines
+          : undefined,
+    });
+    setCancelReviewSignature(sig);
+    setCancelExpectedUpdatedAt(baseUpdatedAt || null);
+    setConfirmCancelDraftOpen(true);
+  };
+
+  const handleConfirmCancelDraft = () => {
+    if (isMutating) return;
+    setConfirmCancelDraftOpen(false);
+    setActionError(null);
+    const result = cancelCurrentDraft({
+      reviewedPayloadSignature: cancelReviewSignature ?? undefined,
+      expectedBaseUpdatedAt: cancelExpectedUpdatedAt ?? undefined,
+    });
+    if (!result.success) {
+      setActionError(
+        result.message ?? 'Không thể hủy phiếu chuyển hàng.'
+      );
+      return;
+    }
+    showToast(
+      `Đã hủy phiếu chuyển ${result.document?.documentCode ?? ''}`
+    );
+    onNavigate(P1_ROUTE_PATHS.READONLY_DETAIL);
+  };
+
   return (
     <MobileAppShell
       screenId={
@@ -296,6 +392,15 @@ export const TransferEditorScreen: React.FC<ModuleRouteRendererProps> = ({
       )}
 
       <main className="flex-1 px-[16px] py-[14px] space-y-[16px]">
+        {/* Góp ý #8 Compact Save Indicator (inline under header, no sticky footer) */}
+        <CompactSaveIndicator
+          status={saveIndicatorState.status}
+          lastBusinessSavedAt={saveIndicatorState.lastBusinessSavedAt}
+          recoverySavedAt={saveIndicatorState.recoverySavedAt}
+          errorMessage={saveIndicatorState.errorMessage}
+          onRetryRecoverySave={retrySaveRecovery}
+        />
+
         {/* Full Draft Metadata ONLY when editing an existing saved draft (192:552 / 192:713) */}
         {isEditingExistingDraft && (
           <TransferDocumentMetadata
@@ -370,22 +475,62 @@ export const TransferEditorScreen: React.FC<ModuleRouteRendererProps> = ({
               <div className="p-[14px] space-y-[12px] bg-[#F9FAFB]/60">
                 {activeTab === 'VALID' ? (
                   grouped && grouped.validGroups.length > 0 ? (
-                    grouped.validGroups.map((group) => (
-                      <GroupedEpcResultCard
-                        key={group.skuKey}
-                        group={group}
-                        variant="VALID"
-                        sourceNodeId="2468:3"
-                        onClick={() => {
-                          openEpcDetail({
-                            mode: 'VALID',
-                            skuKey: group.skuKey,
-                            origin: 'EDITOR',
-                          });
-                          onNavigate(P1_ROUTE_PATHS.EPC_DETAIL);
-                        }}
-                      />
-                    ))
+                    (() => {
+                      const presented = processSkuListPresentation({
+                        items: grouped.validGroups,
+                        descriptor: {
+                          getId: (g) => g.skuKey,
+                          getSkuCode: (g) => g.skuCode,
+                          getProductName: (g) => g.skuName,
+                          getValidCount: (g) => g.validCount,
+                          getInvalidCount: (g) => g.invalidCount,
+                        },
+                        searchQuery: skuPresentation.searchQuery,
+                        sortKey: skuPresentation.sortKey,
+                        filters: skuPresentation.filters,
+                      });
+                      return (
+                        <>
+                          <SkuListSearchFilterBar
+                            value={skuPresentation.searchQuery}
+                            onChange={skuPresentation.setSearchQuery}
+                            totalCount={presented.totalCount}
+                            visibleCount={presented.visibleCount}
+                            activeSortFilterCount={
+                              skuPresentation.activeSortFilterCount
+                            }
+                            activeSortKey={skuPresentation.sortKey}
+                            onOpenSortFilter={() => setSkuFilterSheetOpen(true)}
+                            onResetSortFilter={skuPresentation.resetSortAndFilters}
+                          />
+                          {presented.visibleItems.length === 0 ? (
+                            <EpcSearchEmptyState
+                              onClearSearch={() => {
+                                skuPresentation.clearSearch();
+                                skuPresentation.resetSortAndFilters();
+                              }}
+                            />
+                          ) : (
+                            presented.visibleItems.map((group) => (
+                              <GroupedEpcResultCard
+                                key={group.skuKey}
+                                group={group}
+                                variant="VALID"
+                                sourceNodeId="2468:3"
+                                onClick={() => {
+                                  openEpcDetail({
+                                    mode: 'VALID',
+                                    skuKey: group.skuKey,
+                                    origin: 'EDITOR',
+                                  });
+                                  onNavigate(P1_ROUTE_PATHS.EPC_DETAIL);
+                                }}
+                              />
+                            ))
+                          )}
+                        </>
+                      );
+                    })()
                   ) : isEmpty ? (
                     <div
                       data-source-node-id="192:1009"
@@ -401,42 +546,81 @@ export const TransferEditorScreen: React.FC<ModuleRouteRendererProps> = ({
                   ) : (
                     <div className="py-[24px] text-center text-[13px] text-[#6A7282]">
                       Chưa có SKU nào hợp lệ hoàn toàn. Vui lòng kiểm tra tab{' '}
-                      <strong>Quét không hợp lệ</strong>.
+                      <strong>Không hợp lệ</strong>.
                     </div>
                   )
                 ) : grouped && grouped.invalidGroups.length > 0 ? (
-                  <>
-                    {/* P1-F01 G: Source warning banner above invalid cards, hidden when 0 invalid */}
-                    <div
-                      data-source-node-id="2468:118"
-                      className="rounded-[12px] bg-[#FEF2F2] border border-[#FFC9C9] px-[12px] py-[10px] flex items-start gap-[8px] text-[13px] font-medium text-[#C10007]"
-                    >
-                      <AlertTriangle
-                        size={18}
-                        className="text-[#E7000B] shrink-0 mt-[1px]"
-                      />
-                      <span>
-                        Phải xử lý tất cả EPC 'Không hợp lệ' trước khi Hoàn thành
-                      </span>
-                    </div>
+                  (() => {
+                    const presented = processSkuListPresentation({
+                      items: grouped.invalidGroups,
+                      descriptor: {
+                        getId: (g) => g.skuKey,
+                        getSkuCode: (g) => g.skuCode,
+                        getProductName: (g) => g.skuName,
+                        getValidCount: (g) => g.validCount,
+                        getInvalidCount: (g) => g.invalidCount,
+                      },
+                      searchQuery: skuPresentation.searchQuery,
+                      sortKey: skuPresentation.sortKey,
+                      filters: skuPresentation.filters,
+                    });
+                    return (
+                      <>
+                        {/* P1-F01 G: Source warning banner above invalid cards, hidden when 0 invalid */}
+                        <div
+                          data-source-node-id="2468:118"
+                          className="rounded-[12px] bg-[#FEF2F2] border border-[#FFC9C9] px-[12px] py-[10px] flex items-start gap-[8px] text-[13px] font-medium text-[#C10007]"
+                        >
+                          <AlertTriangle
+                            size={18}
+                            className="text-[#E7000B] shrink-0 mt-[1px]"
+                          />
+                          <span>
+                            Phải xử lý tất cả EPC 'Không hợp lệ' trước khi Hoàn thành
+                          </span>
+                        </div>
 
-                    {grouped.invalidGroups.map((group) => (
-                      <GroupedEpcResultCard
-                        key={group.skuKey}
-                        group={group}
-                        variant="INVALID_OR_MIXED"
-                        sourceNodeId="2468:118"
-                        onClick={() => {
-                          openEpcDetail({
-                            mode: 'INVALID',
-                            skuKey: group.skuKey,
-                            origin: 'EDITOR',
-                          });
-                          onNavigate(P1_ROUTE_PATHS.EPC_DETAIL);
-                        }}
-                      />
-                    ))}
-                  </>
+                        <SkuListSearchFilterBar
+                          value={skuPresentation.searchQuery}
+                          onChange={skuPresentation.setSearchQuery}
+                          totalCount={presented.totalCount}
+                          visibleCount={presented.visibleCount}
+                          activeSortFilterCount={
+                            skuPresentation.activeSortFilterCount
+                          }
+                          activeSortKey={skuPresentation.sortKey}
+                          onOpenSortFilter={() => setSkuFilterSheetOpen(true)}
+                          onResetSortFilter={skuPresentation.resetSortAndFilters}
+                        />
+
+                        {presented.visibleItems.length === 0 ? (
+                          <EpcSearchEmptyState
+                            onClearSearch={() => {
+                              skuPresentation.clearSearch();
+                              skuPresentation.resetSortAndFilters();
+                            }}
+                          />
+                        ) : (
+                          presented.visibleItems.map((group) => (
+                            <GroupedEpcResultCard
+                              key={group.skuKey}
+                              group={group}
+                              variant="INVALID_OR_MIXED"
+                              sourceNodeId="2468:118"
+                              onClick={() => {
+                                openEpcDetail({
+                                  mode: 'INVALID',
+                                  skuKey: group.skuKey,
+                                  origin: 'EDITOR',
+                                });
+                                onNavigate(P1_ROUTE_PATHS.EPC_DETAIL);
+                              }}
+                            />
+                          ))
+                        )}
+                      </>
+                    );
+                  })()
                 ) : (
                   <div
                     data-source-node-id="192:1064"
@@ -476,71 +660,114 @@ export const TransferEditorScreen: React.FC<ModuleRouteRendererProps> = ({
                 </p>
               </div>
             ) : (
-              <div className="space-y-[10px]">
-                {workingDraft.nonRfidLines.map((line) => {
-                  const liveStock = getAvailableStockForSku(
-                    dataset,
-                    workingDraft.sourceWarehouseId,
-                    line.skuId
-                  );
-                  const stockExceeded = line.requestedQuantity > liveStock;
+              (() => {
+                const presentedNonRfid = processSkuListPresentation({
+                  items: workingDraft.nonRfidLines,
+                  descriptor: {
+                    getId: (line) => line.skuId,
+                    getSkuCode: (line) => line.skuCode,
+                    getProductName: (line) => line.skuName,
+                    getActualCount: (line) => line.requestedQuantity,
+                    getHasConflict: (line) =>
+                      line.requestedQuantity >
+                      getAvailableStockForSku(
+                        dataset,
+                        workingDraft.sourceWarehouseId,
+                        line.skuId
+                      ),
+                  },
+                  searchQuery: skuPresentation.searchQuery,
+                  sortKey: skuPresentation.sortKey,
+                  filters: skuPresentation.filters,
+                });
+                return (
+                  <div className="space-y-[10px]">
+                    <SkuListSearchFilterBar
+                      value={skuPresentation.searchQuery}
+                      onChange={skuPresentation.setSearchQuery}
+                      totalCount={presentedNonRfid.totalCount}
+                      visibleCount={presentedNonRfid.visibleCount}
+                      activeSortFilterCount={skuPresentation.activeSortFilterCount}
+                      activeSortKey={skuPresentation.sortKey}
+                      onOpenSortFilter={() => setSkuFilterSheetOpen(true)}
+                      onResetSortFilter={skuPresentation.resetSortAndFilters}
+                    />
+                    {presentedNonRfid.visibleItems.length === 0 ? (
+                      <EpcSearchEmptyState
+                        onClearSearch={() => {
+                          skuPresentation.clearSearch();
+                          skuPresentation.resetSortAndFilters();
+                        }}
+                      />
+                    ) : (
+                      presentedNonRfid.visibleItems.map((line) => {
+                        const liveStock = getAvailableStockForSku(
+                          dataset,
+                          workingDraft.sourceWarehouseId,
+                          line.skuId
+                        );
+                        const stockExceeded = line.requestedQuantity > liveStock;
 
-                  return (
-                    <div
-                      key={line.skuId}
-                      className={`bg-white border rounded-[12px] p-[14px] ${
-                        stockExceeded
-                          ? 'border-[#FFC9C9] bg-[#FEF2F2]/40'
-                          : 'border-[#E5E7EB]'
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-[10px]">
-                        <div className="min-w-0 flex-1">
-                          <p className="text-[15px] font-semibold text-[#101828] break-words">
-                            {line.skuCode}
-                          </p>
-                          <p className="mt-[2px] text-[13px] text-[#4A5565] break-words">
-                            {line.skuName}
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => removeNonRfidLine(line.skuId)}
-                          aria-label={`Xóa ${line.skuCode}`}
-                          className="w-[36px] h-[36px] rounded-[8px] flex items-center justify-center text-[#E7000B] hover:bg-[#FEF2F2] cursor-pointer shrink-0"
-                        >
-                          <Trash2 size={18} />
-                        </button>
-                      </div>
+                        return (
+                          <div
+                            key={line.skuId}
+                            className={`bg-white border rounded-[12px] p-[14px] ${
+                              stockExceeded
+                                ? 'border-[#FFC9C9] bg-[#FEF2F2]/40'
+                                : 'border-[#E5E7EB]'
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-[10px]">
+                              <div className="min-w-0 flex-1">
+                                <p className="text-[15px] font-semibold text-[#101828] break-words">
+                                  {line.skuCode}
+                                </p>
+                                <p className="mt-[2px] text-[13px] text-[#4A5565] break-words">
+                                  {line.skuName}
+                                </p>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => removeNonRfidLine(line.skuId)}
+                                aria-label={`Xóa ${line.skuCode}`}
+                                className="w-[36px] h-[36px] rounded-[8px] flex items-center justify-center text-[#E7000B] hover:bg-[#FEF2F2] cursor-pointer shrink-0"
+                              >
+                                <Trash2 size={18} />
+                              </button>
+                            </div>
 
-                      <div className="mt-[10px] pt-[10px] border-t border-[#F3F4F6] flex items-center justify-between text-[13px]">
-                        <span className="text-[#4A5565]">
-                          Số lượng:{' '}
-                          <strong className="text-[#101828] tabular-nums">
-                            {line.requestedQuantity} sản phẩm
-                          </strong>
-                        </span>
-                        <span
-                          className={
-                            stockExceeded
-                              ? 'text-[12px] font-medium text-[#C10007]'
-                              : 'text-[12px] text-[#6A7282] tabular-nums'
-                          }
-                        >
-                          Tồn: {liveStock}
-                          {stockExceeded ? ' (Không đủ tồn)' : ''}
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+                            <div className="mt-[10px] pt-[10px] border-t border-[#F3F4F6] flex items-center justify-between text-[13px]">
+                              <span className="text-[#4A5565]">
+                                Số lượng:{' '}
+                                <strong className="text-[#101828] tabular-nums">
+                                  {line.requestedQuantity} sản phẩm
+                                </strong>
+                              </span>
+                              <span
+                                className={
+                                  stockExceeded
+                                    ? 'text-[12px] font-medium text-[#C10007]'
+                                    : 'text-[12px] text-[#6A7282] tabular-nums'
+                                }
+                              >
+                                Tồn: {liveStock}
+                                {stockExceeded ? ' (Không đủ tồn)' : ''}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                );
+              })()
             )}
           </section>
         )}
+        <div className="h-[72px]" aria-hidden="true" />
       </main>
 
-      {/* Sticky Action Footer */}
+      {/* R2.4 & R2.5 Global Floating Action Menu */}
       <TransferActionFooter
         isEmpty={isEmpty}
         canComplete={eligibility.eligible}
@@ -550,8 +777,69 @@ export const TransferEditorScreen: React.FC<ModuleRouteRendererProps> = ({
           setActionError(null);
           setConfirmCompleteOpen(true);
         }}
+        canCancelDraft={isEditingExistingDraft}
+        onCancelDraft={handleOpenCancelDraftDialog}
         updatedGeometry={isRfid}
         isBusy={isMutating}
+        hidden={
+          confirmCompleteOpen ||
+          confirmCancelDraftOpen ||
+          unsavedBackOpen ||
+          skuFilterSheetOpen ||
+          Boolean(pendingRecovery)
+        }
+      />
+
+      <DraftRecoveryDialog
+        open={Boolean(pendingRecovery)}
+        checkpoint={pendingRecovery?.checkpoint ?? null}
+        compatibility={pendingRecovery?.compatibility ?? null}
+        onRestore={restorePendingRecovery}
+        onConfirmDiscard={discardPendingRecovery}
+        onCloseKeepRecovery={dismissRecoveryDialog}
+      />
+
+      <SkuSortFilterSheet
+        open={skuFilterSheetOpen}
+        onClose={() => setSkuFilterSheetOpen(false)}
+        sortOptions={
+          isRfid
+            ? [
+                { key: 'DEFAULT', label: SKU_SORT_LABELS.DEFAULT },
+                { key: 'SKU_ASC', label: SKU_SORT_LABELS.SKU_ASC },
+                { key: 'SKU_DESC', label: SKU_SORT_LABELS.SKU_DESC },
+                { key: 'NAME_ASC', label: SKU_SORT_LABELS.NAME_ASC },
+                { key: 'VALID_DESC', label: SKU_SORT_LABELS.VALID_DESC },
+                { key: 'INVALID_DESC', label: SKU_SORT_LABELS.INVALID_DESC },
+              ]
+            : [
+                { key: 'DEFAULT', label: SKU_SORT_LABELS.DEFAULT },
+                { key: 'SKU_ASC', label: SKU_SORT_LABELS.SKU_ASC },
+                { key: 'SKU_DESC', label: SKU_SORT_LABELS.SKU_DESC },
+                { key: 'NAME_ASC', label: SKU_SORT_LABELS.NAME_ASC },
+                { key: 'ACTUAL_DESC', label: SKU_SORT_LABELS.ACTUAL_DESC },
+              ]
+        }
+        availableFilterTags={
+          isRfid
+            ? activeTab === 'INVALID'
+              ? (['HAS_INVALID'] as SkuFilterTag[])
+              : []
+            : (['HAS_CONFLICT'] as SkuFilterTag[])
+        }
+        appliedSortKey={skuPresentation.sortKey}
+        appliedFilters={skuPresentation.filters}
+        onApply={skuPresentation.applySortAndFilters}
+      />
+
+      <DraftCancellationConfirmationDialog
+        open={confirmCancelDraftOpen}
+        documentCode={workingDraft.documentCode ?? ''}
+        documentLabel="phiếu chuyển hàng"
+        impactDescription="Phiếu chuyển tạm sẽ được đóng băng. Không trừ tồn kho, không chuyển trạng thái EPC sang Đang vận chuyển và không tạo phiếu nhận tại kho đích."
+        onCancel={() => setConfirmCancelDraftOpen(false)}
+        onConfirm={handleConfirmCancelDraft}
+        isSubmitting={isMutating}
       />
 
       {/* Completion Confirmation Dialog (P1-F08 F: 192:324 RFID / 192:346 Non-RFID) */}

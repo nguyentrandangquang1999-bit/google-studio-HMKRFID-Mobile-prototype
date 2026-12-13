@@ -11,10 +11,17 @@
  * - Strictly read-only when viewing a COMPLETED receipt.
  */
 
-import { AlertTriangle, RotateCcw } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  CheckCircle2,
+  RotateCcw,
+  X,
+} from 'lucide-react';
 import React, { useEffect, useMemo, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
 import {
   isPackingListDocument,
@@ -43,14 +50,31 @@ export const ReceivingQuantityScreen: React.FC<ModuleRouteRendererProps> = ({
 
   const isCompleted =
     workingReceipt?.status === SupplierReceivingStatus.COMPLETED;
+  const isCancelled =
+    workingReceipt?.status === SupplierReceivingStatus.CANCELLED;
+  const isReadOnly = isCompleted || isCancelled;
 
-  const line = useMemo(
-    () =>
-      workingReceipt?.receiptLines.find(
-        (l) => l.packingListLineId === activeReceiptLineId
-      ) ?? null,
-    [workingReceipt, activeReceiptLineId]
-  );
+  const frozenSkuLine = useMemo(() => {
+    if (!workingReceipt || !isCancelled) return null;
+    const lines =
+      workingReceipt.cancellationSnapshot?.frozenData?.frozenSkuLines;
+    if (!lines) return null;
+    return (
+      lines.find((l) => l.packingListLineId === activeReceiptLineId) ?? null
+    );
+  }, [workingReceipt, isCancelled, activeReceiptLineId]);
+
+  const line = useMemo(() => {
+    if (!workingReceipt) return null;
+    const sourceLines =
+      isCancelled && workingReceipt.cancellationSnapshot?.frozenData
+        ? workingReceipt.cancellationSnapshot.frozenData.receiptLines
+        : workingReceipt.receiptLines;
+    return (
+      sourceLines.find((l) => l.packingListLineId === activeReceiptLineId) ??
+      null
+    );
+  }, [workingReceipt, activeReceiptLineId, isCancelled]);
 
   const sourcePl = useMemo(() => {
     if (!workingReceipt) return null;
@@ -74,7 +98,7 @@ export const ReceivingQuantityScreen: React.FC<ModuleRouteRendererProps> = ({
   }, [workingReceipt, isCompleted, plSummary, activeReceiptLineId]);
 
   const initialValue =
-    !isCompleted && line && line.sessionQuantity > 0
+    !isReadOnly && line && line.sessionQuantity > 0
       ? String(line.sessionQuantity)
       : '';
   const [rawInput, setRawInput] = useState(initialValue);
@@ -82,8 +106,8 @@ export const ReceivingQuantityScreen: React.FC<ModuleRouteRendererProps> = ({
 
   // FINAL-F05: Sync pending quantity edit flag with navigation guard
   useEffect(() => {
-    setHasPendingQuantityEdit(!isCompleted && rawInput !== initialValue);
-  }, [isCompleted, rawInput, initialValue, setHasPendingQuantityEdit]);
+    setHasPendingQuantityEdit(!isReadOnly && rawInput !== initialValue);
+  }, [isReadOnly, rawInput, initialValue, setHasPendingQuantityEdit]);
 
   useEffect(() => {
     return () => {
@@ -114,18 +138,31 @@ export const ReceivingQuantityScreen: React.FC<ModuleRouteRendererProps> = ({
     );
   }
 
-  const plType = sourcePl?.packingListType ?? 'NEW_GOODS';
-  const skuCode = committedLine?.skuCode ?? line!.skuCode;
-  const productName = committedLine?.productName ?? line!.productName;
-  const plTotals = plSummary?.lineTotalsById.get(activeReceiptLineId ?? '');
-  const expectedQty =
-    committedLine?.expectedQuantity ?? plTotals?.expectedQuantity ?? 0;
-  const receivedQty =
-    committedLine?.resultingCumulativeReceived ??
-    plTotals?.receivedQuantity ??
-    0;
-  const remainingQty =
-    committedLine?.remainingQuantity ?? plTotals?.remainingQuantity ?? 0;
+  const plType = isCancelled
+    ? (workingReceipt.cancellationSnapshot?.frozenData?.packingListType ??
+      'NEW_GOODS')
+    : (sourcePl?.packingListType ?? 'NEW_GOODS');
+  const skuCode =
+    committedLine?.skuCode ?? frozenSkuLine?.skuCode ?? line!.skuCode;
+  const productName =
+    committedLine?.productName ??
+    frozenSkuLine?.productName ??
+    line!.productName;
+  const plTotals = isCancelled
+    ? undefined
+    : plSummary?.lineTotalsById.get(activeReceiptLineId ?? '');
+  const expectedQtyDisplay: number | null = isCancelled
+    ? (frozenSkuLine?.expectedQuantity ?? null)
+    : (committedLine?.expectedQuantity ?? plTotals?.expectedQuantity ?? 0);
+  const receivedQtyDisplay: number | null = isCancelled
+    ? (frozenSkuLine?.cumulativeReceivedAtCancellation ?? null)
+    : (committedLine?.resultingCumulativeReceived ??
+      plTotals?.receivedQuantity ??
+      0);
+  const remainingQtyDisplay: number | null = isCancelled
+    ? (frozenSkuLine?.remainingAtCancellation ?? null)
+    : (committedLine?.remainingQuantity ?? plTotals?.remainingQuantity ?? 0);
+  const remainingQty = remainingQtyDisplay ?? 0;
 
   const validation = validateNonRfidQuantityInput(rawInput);
   const showError = touched && !validation.valid;
@@ -180,29 +217,48 @@ export const ReceivingQuantityScreen: React.FC<ModuleRouteRendererProps> = ({
           <div className="grid grid-cols-3 gap-[8px] pt-[6px] border-t border-[#BEDBFF]/80 text-[12px] text-center">
             <div>
               <span className="text-[#1447E6] block">Dự kiến</span>
-              <span className="font-bold text-[#101828]">{expectedQty}</span>
+              <span className="font-bold text-[#101828]">
+                {expectedQtyDisplay === null ? '—' : expectedQtyDisplay}
+              </span>
             </div>
             <div>
-              <span className="text-[#1447E6] block">Đã nhận</span>
-              <span className="font-bold text-[#008236]">{receivedQty}</span>
+              <span className="text-[#1447E6] block">
+                {isCancelled ? 'Lũy kế lúc hủy' : 'Đã nhận'}
+              </span>
+              <span className="font-bold text-[#008236]">
+                {receivedQtyDisplay === null ? '—' : receivedQtyDisplay}
+              </span>
             </div>
             <div>
-              <span className="text-[#1447E6] block">Còn lại</span>
-              <span className="font-bold text-[#1447E6]">{remainingQty}</span>
+              <span className="text-[#1447E6] block">
+                {isCancelled ? 'Còn lại lúc hủy' : 'Còn lại'}
+              </span>
+              <span className="font-bold text-[#1447E6]">
+                {remainingQtyDisplay === null ? '—' : remainingQtyDisplay}
+              </span>
             </div>
           </div>
+          {isCancelled && expectedQtyDisplay === null && (
+            <p className="text-[11px] text-[#9A3412] pt-[2px]">
+              Không có dữ liệu tại thời điểm hủy cho chỉ số lũy kế Packing List.
+            </p>
+          )}
         </section>
 
-        {isCompleted ? (
+        {isReadOnly ? (
           <section className="rounded-[12px] border border-[#E5E7EB] bg-white p-[16px] space-y-[10px]">
             <p className="text-[13px] font-medium text-[#4A5565]">
-              Số lượng đã ghi nhận trong phiếu hoàn thành (chỉ xem)
+              {isCancelled
+                ? 'Số lượng tạm đã đóng băng trước khi hủy (chỉ xem)'
+                : 'Số lượng đã ghi nhận trong phiếu hoàn thành (chỉ xem)'}
             </p>
             <p className="text-[28px] font-bold text-[#101828]">
-              {committedLine?.committedQuantity ?? 0}{' '}
+              {isCancelled
+                ? (frozenSkuLine?.sessionQuantity ?? line?.sessionQuantity ?? 0)
+                : (committedLine?.committedQuantity ?? 0)}{' '}
               <span className="text-[14px] font-medium text-[#6A7282]">SP</span>
             </p>
-            {(committedLine?.excessQuantity ?? 0) > 0 && (
+            {!isCancelled && (committedLine?.excessQuantity ?? 0) > 0 && (
               <div className="rounded-[10px] border border-[#FFD6A7] bg-[#FFF7ED] p-[10px] text-[12px] font-medium text-[#CA3500]">
                 Nhận dư +{committedLine!.excessQuantity} so với dự kiến.
               </div>
@@ -294,40 +350,44 @@ export const ReceivingQuantityScreen: React.FC<ModuleRouteRendererProps> = ({
         )}
       </main>
 
-      {/* Sticky Footer */}
-      <footer className="sticky bottom-0 left-0 right-0 bg-white border-t border-[#E5E7EB] p-[12px] px-[16px]">
-        {isCompleted ? (
-          <button
-            type="button"
-            onClick={() => onNavigate(P10_ROUTE_PATHS.RECEIPT_DETAIL)}
-            className="w-full min-h-[42px] rounded-[8px] border border-[#D1D5DC] bg-white hover:bg-[#F9FAFB] text-[14px] font-semibold text-[#101828] cursor-pointer"
-          >
-            Quay lại
-          </button>
-        ) : (
-          <div className="grid grid-cols-5 gap-[10px]">
-            <button
-              type="button"
-              onClick={handleCancelEdit}
-              className="col-span-2 min-h-[42px] rounded-[8px] border border-[#D1D5DC] bg-white hover:bg-[#F9FAFB] text-[14px] font-medium text-[#364153] cursor-pointer"
-            >
-              Hủy
-            </button>
-            <button
-              type="button"
-              disabled={!canConfirm}
-              onClick={handleConfirm}
-              className={`col-span-3 min-h-[42px] rounded-[8px] text-[14px] font-semibold ${
-                canConfirm
-                  ? 'bg-[#030213] hover:bg-[#1E1E2E] text-white cursor-pointer'
-                  : 'bg-[#E5E7EB] text-[#99A1AF] cursor-not-allowed'
-              }`}
-            >
-              Ghi nhận
-            </button>
-          </div>
-        )}
-      </footer>
+      {/* Global Floating Action Menu */}
+      <GlobalFloatingActionMenu
+        actions={
+          isReadOnly
+            ? [
+                {
+                  id: 'back-to-receipt',
+                  label: 'Quay lại',
+                  tone: 'neutral',
+                  icon: <ArrowLeft size={17} aria-hidden="true" />,
+                  onClick: () => onNavigate(P10_ROUTE_PATHS.RECEIPT_DETAIL),
+                },
+              ]
+            : [
+                {
+                  id: 'confirm-quantity',
+                  label: 'Ghi nhận',
+                  tone: 'primary',
+                  icon: <CheckCircle2 size={17} aria-hidden="true" />,
+                  disabled: !canConfirm,
+                  disabledReason: returnRetaggingBlocked
+                    ? RETURN_RETAGGING_EXCESS_BLOCK_MESSAGE
+                    : !validation.valid
+                      ? (validation.errorMessage ??
+                        'Số lượng phải là số nguyên dương.')
+                      : undefined,
+                  onClick: handleConfirm,
+                },
+                {
+                  id: 'cancel-edit',
+                  label: 'Hủy',
+                  tone: 'neutral',
+                  icon: <X size={17} aria-hidden="true" />,
+                  onClick: handleCancelEdit,
+                },
+              ]
+        }
+      />
     </MobileAppShell>
   );
 };

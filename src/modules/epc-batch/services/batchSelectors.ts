@@ -122,11 +122,12 @@ export function filterCompletedValidEvidence(
   evidence: readonly RecordedBatchValidResult[],
   rawQuery: string
 ): RecordedBatchValidResult[] {
+  const activeEvidence = evidence.filter((item) => !item.revokedByOperationId);
   const normalized = normalizeVietnameseSearchText(rawQuery);
   if (!normalized) {
-    return [...evidence];
+    return [...activeEvidence];
   }
-  return evidence.filter((item) =>
+  return activeEvidence.filter((item) =>
     normalizeVietnameseSearchText(item.canonicalEpcCode).includes(normalized)
   );
 }

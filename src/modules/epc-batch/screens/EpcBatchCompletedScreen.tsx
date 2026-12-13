@@ -1,11 +1,35 @@
-import { AlertTriangle, Search, SlidersHorizontal, Wrench, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  SlidersHorizontal,
+  Wrench,
+} from 'lucide-react';
 import React, { useMemo, useRef, useState } from 'react';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import {
+  EpcInlineFeedbackToast,
+  EpcListSearchBar,
+  EpcSearchEmptyState,
+  useEpcFeedbackToast,
+} from '../../../components/shared/EpcListStandardControls';
+import {
+  EpcSortFilterSheet,
+  formatActiveEpcSortLabel,
+  useScopedEpcPresentation,
+} from '../../../components/shared/EpcSortFilterControls';
+import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
 import {
   EpcBatchDocument,
   RecordedBatchValidResult,
 } from '../../../domain/models/epcBatch';
+import {
+  buildPresentationScopeKey,
+  EpcSortableDescriptor,
+  getAvailableEpcFilterGroups,
+  getAvailableEpcSortOptions,
+  processEpcListPresentation,
+} from '../../../services/utils/epcSortFilterUtils';
 import { useActorPermission } from '../../../state/auth/ActorPermissionContext';
 import {
   EpcBatchLoadingDialog,
@@ -16,7 +40,6 @@ import { EpcBatchProgressPanel } from '../components/EpcBatchProgressPanel';
 import { EpcBatchTagCard } from '../components/EpcBatchTagCard';
 import { calculateBatchPersistedCounters } from '../services/batchCounterCalculator';
 import { evaluateBatchReopenEligibility } from '../services/batchReopenService';
-import { filterCompletedValidEvidence } from '../services/batchSelectors';
 import { evaluateBatchMembershipIntegrity } from '../services/batchTagEligibilityPolicy';
 import { useEpcBatch } from '../state/EpcBatchContext';
 
@@ -29,16 +52,10 @@ interface EpcBatchCompletedScreenProps {
 /**
  * Phase 05C — P9 Updated Completed Batch Detail Screen
  * Master visual authority: 452:1625 (superseding P8 1251:1411 presentation).
- * Variants: 452:1725 (after confirmation cancel), 452:1825 (after failure retry).
- *
- * Exact P9 Layout Order (Section XIII):
- * 1. Header ("Chi tiết {batchCode}")
- * 2. Progress Panel (actual confirmedCount / expectedCount — never forced 100%)
- * 3. Completed Warning + Orange "Mở lại Lô (Gỡ lỗi)" action (NO standalone Metadata Card)
- * 4. Searchable Frozen Valid EPC List ("Danh sách EPC hợp lệ ({confirmedCount})")
- * 5. Sticky Footer ("Quay lại" ONLY)
- *
- * No direct scan, no Hoàn thành Lô, no Trash on accepted EPCs, no receipt-state editing while COMPLETED.
+ * Enhanced with HUMAN_BA_GLOBAL_EPC_LIST_OVERRIDE_V1.0 controls (HUMAN_BA_UX_OVERRIDE):
+ * - Unified EpcListSearchBar & EpcSearchEmptyState preserving original #01 sequence numbers.
+ * - EpcCopyButton on every frozen confirmed EPC row.
+ * - STRICTLY READ-ONLY: ZERO Checkboxes, ZERO Bulk Delete, ZERO Trash on accepted EPCs.
  */
 export const EpcBatchCompletedScreen: React.FC<
   EpcBatchCompletedScreenProps
@@ -52,11 +69,32 @@ export const EpcBatchCompletedScreen: React.FC<
   } = useEpcBatch();
   const { activeActor } = useActorPermission();
 
-  const [searchQuery, setSearchQuery] = useState('');
+  const scopeKey = buildPresentationScopeKey({
+    moduleId: 'P9_COMPLETED',
+    warehouseId: activeWarehouseId,
+    documentId: batch.id,
+  });
+  const {
+    searchQuery,
+    searchMode,
+    sortKey,
+    filters,
+    activeSortFilterCount,
+    setManualSearchQuery,
+    applyQrSearchResult,
+    clearSearch,
+    applySortAndFilters,
+    resetSortAndFilters,
+    qrOpenToken,
+    requestOpenQrScanner,
+  } = useScopedEpcPresentation(scopeKey);
+  const [qrModalOpen, setQrModalOpen] = useState(false);
+  const [sortFilterSheetOpen, setSortFilterSheetOpen] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [reopeningLoading, setReopeningLoading] = useState(false);
   const [failureError, setFailureError] = useState<string | null>(null);
   const [showPrototypeTools, setShowPrototypeTools] = useState(false);
+  const { toast, showFeedback } = useEpcFeedbackToast();
 
   const pendingReopenSignatureRef = useRef<string | undefined>(undefined);
   const pendingReopenRequestIdRef = useRef<string>('');
@@ -94,9 +132,43 @@ export const EpcBatchCompletedScreen: React.FC<
   const expectedCount =
     batch.finalCompletionEvidence?.expectedCount ?? counters.expectedCount;
 
-  const filteredEvidence = useMemo(
-    () => filterCompletedValidEvidence(frozenValidEvidence, searchQuery),
-    [frozenValidEvidence, searchQuery]
+  const evidenceDescriptor = useMemo<
+    EpcSortableDescriptor<RecordedBatchValidResult>
+  >(
+    () => ({
+      getId: (item) => item.recordId,
+      getEpcCode: (item) => item.canonicalEpcCode,
+      getScannedAt: (item) => item.recordedAt,
+      getLifecycleState: (item) => item.previousReceiptState,
+    }),
+    []
+  );
+
+  const filteredEvidenceRows = useMemo(
+    () =>
+      processEpcListPresentation({
+        items: frozenValidEvidence,
+        descriptor: evidenceDescriptor,
+        searchQuery,
+        searchMode,
+        sortKey,
+        filters,
+      }).visibleRows,
+    [frozenValidEvidence, evidenceDescriptor, searchQuery, searchMode, sortKey, filters]
+  );
+
+  const sortOptions = useMemo(
+    () => getAvailableEpcSortOptions(frozenValidEvidence, evidenceDescriptor),
+    [frozenValidEvidence, evidenceDescriptor]
+  );
+  const filterGroups = useMemo(
+    () => getAvailableEpcFilterGroups(frozenValidEvidence, evidenceDescriptor),
+    [frozenValidEvidence, evidenceDescriptor]
+  );
+
+  const qrCandidates = useMemo(
+    () => frozenValidEvidence.map((item) => item.canonicalEpcCode),
+    [frozenValidEvidence]
   );
 
   const handleOpenReopenConfirm = () => {
@@ -167,7 +239,7 @@ export const EpcBatchCompletedScreen: React.FC<
       />
 
       {/* Scrollable Body */}
-      <div className="flex-1 bg-[#F9FAFB] pb-[84px]">
+      <div className="flex-1 bg-[#F9FAFB] pb-[96px]">
         {/* Section 01 — Progress Panel (actual ratio, never artificially 100%) */}
         <EpcBatchProgressPanel
           confirmedCount={confirmedCount}
@@ -263,7 +335,7 @@ export const EpcBatchCompletedScreen: React.FC<
           </div>
         </section>
 
-        {/* Section 03 — Searchable Frozen Valid EPC List */}
+        {/* Section 03 — Searchable Frozen Valid EPC List (Read-Only) */}
         <section className="px-[16px] pt-[16px] pb-[16px] space-y-[12px]">
           <div className="flex items-center justify-between gap-[8px]">
             <h3 className="text-[15px] font-bold text-[#101828]">
@@ -271,46 +343,49 @@ export const EpcBatchCompletedScreen: React.FC<
             </h3>
           </div>
 
-          <div className="relative">
-            <Search
-              size={17}
-              className="pointer-events-none absolute left-[14px] top-1/2 -translate-y-1/2 text-[#99A1AF]"
-              aria-hidden="true"
-            />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Tìm kiếm EPC"
-              aria-label="Tìm kiếm EPC hợp lệ"
-              className="w-full h-[42px] pl-[40px] pr-[36px] rounded-[10px] border border-[#E5E7EB] bg-white focus:border-[#155DFC] focus:outline-none text-[14px] text-[#101828] placeholder:text-[#99A1AF]"
-            />
-            {searchQuery.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setSearchQuery('')}
-                aria-label="Xóa từ khóa tìm kiếm EPC"
-                className="absolute right-[8px] top-1/2 -translate-y-1/2 w-[28px] h-[28px] rounded-full flex items-center justify-center text-[#6A7282] hover:bg-[#F3F4F6] cursor-pointer"
-              >
-                <X size={15} aria-hidden="true" />
-              </button>
-            )}
-          </div>
+          <EpcInlineFeedbackToast toast={toast} />
 
-          {filteredEvidence.length === 0 ? (
+          {frozenValidEvidence.length > 0 && (
+            <EpcListSearchBar
+              value={searchQuery}
+              onChange={setManualSearchQuery}
+              searchMode={searchMode}
+              onQrScanResult={applyQrSearchResult}
+              qrCandidates={qrCandidates}
+              qrContextLabel={`${batch.documentCode} (Đã hoàn thành)`}
+              onQrScannerOpenChange={setQrModalOpen}
+              openQrTrigger={qrOpenToken}
+              visibleCount={filteredEvidenceRows.length}
+              totalCount={frozenValidEvidence.length}
+              onOpenSortFilter={() => setSortFilterSheetOpen(true)}
+              activeSortFilterCount={activeSortFilterCount}
+              sortFilterActiveLabel={formatActiveEpcSortLabel(sortKey)}
+              onResetSortFilter={resetSortAndFilters}
+            />
+          )}
+
+          {frozenValidEvidence.length === 0 ? (
             <div className="bg-white border border-[#E5E7EB] rounded-[12px] py-[28px] px-[16px] text-center text-[13px] text-[#6A7282]">
-              {searchQuery.trim().length > 0
-                ? 'Không tìm thấy mã EPC khớp với từ khóa.'
-                : 'Không có dữ liệu EPC hợp lệ trong bản ghi hoàn thành.'}
+              Không có dữ liệu EPC hợp lệ trong bản ghi hoàn thành.
             </div>
+          ) : filteredEvidenceRows.length === 0 ? (
+            <EpcSearchEmptyState
+              onClearSearch={() => {
+                clearSearch();
+                resetSortAndFilters();
+              }}
+              onRescanQr={requestOpenQrScanner}
+            />
           ) : (
             <div className="space-y-[10px]">
-              {filteredEvidence.map((item) => (
+              {filteredEvidenceRows.map(({ item, sequenceLabel }) => (
                 <EpcBatchTagCard
                   key={item.recordId}
                   variant="COMPLETED_VALID"
+                  sequenceLabel={sequenceLabel}
                   epcCode={item.canonicalEpcCode}
                   previousReceiptState={item.previousReceiptState}
+                  onCopyFeedback={showFeedback}
                 />
               ))}
             </div>
@@ -318,16 +393,35 @@ export const EpcBatchCompletedScreen: React.FC<
         </section>
       </div>
 
-      {/* Section 04 — Read-Only Footer ("Quay lại" ONLY) */}
-      <footer className="sticky bottom-0 z-20 bg-white border-t border-[#E5E7EB] px-[16px] py-[12px]">
-        <button
-          type="button"
-          onClick={onBackToList}
-          className="w-full h-[48px] rounded-[10px] bg-[#E5E7EB] hover:bg-[#D1D5DC] text-[#101828] text-[15px] font-semibold transition-colors cursor-pointer"
-        >
-          Quay lại
-        </button>
-      </footer>
+      {/* Section 04 — Read-Only Global Floating Action Menu ("Quay lại" ONLY; direct Reopen stays in warning section) */}
+      <GlobalFloatingActionMenu
+        actions={[
+          {
+            id: 'back-to-list',
+            label: 'Quay lại',
+            tone: 'neutral',
+            icon: <ArrowLeft size={17} aria-hidden="true" />,
+            onClick: onBackToList,
+          },
+        ]}
+        hidden={
+          confirmOpen ||
+          reopeningLoading ||
+          failureError !== null ||
+          qrModalOpen ||
+          sortFilterSheetOpen
+        }
+      />
+
+      <EpcSortFilterSheet
+        open={sortFilterSheetOpen}
+        onClose={() => setSortFilterSheetOpen(false)}
+        sortOptions={sortOptions}
+        filterGroups={filterGroups}
+        appliedSortKey={sortKey}
+        appliedFilters={filters}
+        onApply={applySortAndFilters}
+      />
 
       {/* Modal 1: P9 Reopen Confirmation Dialog (452:1925) */}
       <EpcBatchReopenConfirmDialog

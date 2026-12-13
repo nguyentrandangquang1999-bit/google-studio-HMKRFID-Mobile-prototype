@@ -2,6 +2,7 @@ import React from 'react';
 import {
   isStocktakeFinalized,
   StocktakeDocument,
+  StocktakeStatus,
 } from '../../../domain/models/stocktake';
 import { SharedDomainDataset } from '../../../domain/models/types';
 import {
@@ -18,8 +19,8 @@ interface StocktakeDocumentCardProps {
 
 /**
  * Stocktake List Document Card (Sections XII & XLII — Sources 2459:84, 2459:1537, 2459:1643).
- * Displays canonical documentCode, DRAFT/COMPLETED badge, createdAt, location progress,
- * and SKU-group counts (SKU Đủ & SKU Chênh lệch Dư/Thiếu).
+ * Displays canonical documentCode, DRAFT/COMPLETED/CANCELLED badge, createdAt/cancelledAt,
+ * location progress, and SKU-group counts (SKU Đủ & SKU Chênh lệch Dư/Thiếu).
  */
 export const StocktakeDocumentCard: React.FC<StocktakeDocumentCardProps> = ({
   document,
@@ -28,6 +29,7 @@ export const StocktakeDocumentCard: React.FC<StocktakeDocumentCardProps> = ({
 }) => {
   const metrics = getStocktakeListCardMetrics(dataset, document);
   const isCompleted = isStocktakeFinalized(document.status);
+  const isCancelled = document.status === StocktakeStatus.CANCELLED;
   const hasDiscrepancySku =
     metrics.excessSkuCount > 0 || metrics.shortageSkuCount > 0;
 
@@ -43,7 +45,11 @@ export const StocktakeDocumentCard: React.FC<StocktakeDocumentCardProps> = ({
         <span className="text-[18px] font-bold leading-[24px] text-[#101828] truncate">
           {document.documentCode}
         </span>
-        {isCompleted ? (
+        {isCancelled ? (
+          <span className="shrink-0 inline-flex items-center px-[10px] py-[4px] rounded-[8px] bg-[#FEF2F2] border border-[#FFC9C9] text-[12px] font-semibold text-[#C10007] whitespace-nowrap">
+            Đã hủy
+          </span>
+        ) : isCompleted ? (
           <span className="shrink-0 inline-flex items-center px-[10px] py-[4px] rounded-[8px] bg-[#EFF6FF] border border-[#BEDBFF] text-[12px] font-semibold text-[#1447E6] whitespace-nowrap">
             Đã hoàn thành
           </span>
@@ -54,13 +60,24 @@ export const StocktakeDocumentCard: React.FC<StocktakeDocumentCardProps> = ({
         )}
       </div>
 
-      {/* Created At & Location Progress */}
+      {/* Created At / Cancelled At & Location Progress */}
       <div className="mt-[8px] flex items-center justify-between gap-[8px] text-[13px] text-[#6A7282]">
         <span>
-          Ngày tạo:{' '}
-          <span className="text-[#364153] font-medium tabular-nums">
-            {formatStocktakeDateTime(document.createdAt)}
-          </span>
+          {isCancelled && document.cancelledAt ? (
+            <>
+              Ngày hủy:{' '}
+              <span className="text-[#C10007] font-medium tabular-nums">
+                {formatStocktakeDateTime(document.cancelledAt)}
+              </span>
+            </>
+          ) : (
+            <>
+              Ngày tạo:{' '}
+              <span className="text-[#364153] font-medium tabular-nums">
+                {formatStocktakeDateTime(document.createdAt)}
+              </span>
+            </>
+          )}
         </span>
         <span className="shrink-0 text-[12px] text-[#4A5565] tabular-nums">
           Vị trí:{' '}

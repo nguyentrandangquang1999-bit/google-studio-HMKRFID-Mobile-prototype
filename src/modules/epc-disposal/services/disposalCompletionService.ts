@@ -73,10 +73,14 @@ export function evaluateDisposalCompletionEligibility(
   }
 
   if (doc.status !== EpcDisposalStatus.DRAFT) {
+    const msg =
+      doc.status === EpcDisposalStatus.CANCELLED
+        ? 'Phiếu xuất hủy đã bị hủy và không thể hoàn thành.'
+        : 'Phiếu xuất hủy đã hoàn thành.';
     return {
       allowed: false,
-      reason: 'Phiếu xuất hủy đã hoàn thành.',
-      blockingReasons: ['Phiếu xuất hủy đã hoàn thành.'],
+      reason: msg,
+      blockingReasons: [msg],
       materialChangeWarnings: [],
       requiresFreshReview: false,
     };

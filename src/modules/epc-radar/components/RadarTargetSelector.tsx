@@ -1,10 +1,17 @@
 import { CheckCircle2, ChevronDown, UserRound, X } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  EpcCopyButton,
+  EpcInlineFeedbackToast,
+  EpcSequenceBadge,
+  useEpcFeedbackToast,
+} from '../../../components/shared/EpcListStandardControls';
+import {
   RadarTargetSelectionState,
   ResolvedRadarTarget,
 } from '../../../domain/models/epcRadar';
 import { SharedDomainDataset } from '../../../domain/models/types';
+import { formatEpcSequenceNumber } from '../../../services/utils/epcListUtils';
 import { formatUnknownEpcErrorMessage } from '../services/radarEligibilityPolicy';
 import { searchSelectableRadarEpcs } from '../services/radarTargetResolver';
 
@@ -40,6 +47,7 @@ export const RadarTargetSelector: React.FC<RadarTargetSelectorProps> = ({
 }) => {
   const [dropdownOpen, setDropdownOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const { feedback, showFeedback } = useEpcFeedbackToast();
 
   const matchingEpcs = useMemo(
     () => searchSelectableRadarEpcs(dataset, inputText, activeWarehouseId),
@@ -205,37 +213,50 @@ export const RadarTargetSelector: React.FC<RadarTargetSelectorProps> = ({
                 Không tìm thấy mã EPC khớp với &ldquo;{inputText.trim()}&rdquo;.
               </div>
             ) : (
-              matchingEpcs.map((target) => {
+              matchingEpcs.map((target, idx) => {
                 const isCurrent = selectedTarget?.epcId === target.epcId;
                 return (
-                  <button
+                  <div
                     key={target.epcId}
-                    type="button"
                     role="option"
                     aria-selected={isCurrent}
-                    onClick={() => handleSelectItem(target)}
-                    className={`w-full min-h-[48px] px-[14px] py-[10px] text-left border-b border-[#F3F4F6] last:border-b-0 flex items-center justify-between gap-[10px] transition-colors cursor-pointer ${
+                    className={`w-full min-h-[48px] px-[12px] py-[8px] border-b border-[#F3F4F6] last:border-b-0 flex items-center justify-between gap-[8px] transition-colors ${
                       isCurrent
                         ? 'bg-[#EFF6FF] text-[#1C398E]'
                         : 'hover:bg-[#F9FAFB] text-[#101828]'
                     }`}
                   >
-                    <div className="min-w-0 flex-1">
-                      <p className="text-[14px] leading-[18px] font-semibold truncate">
-                        {target.epcCode}
-                      </p>
-                      <p className="text-[12px] leading-[16px] text-[#6A7282] truncate mt-[2px]">
-                        {formatSecondaryMeta(target)}
-                      </p>
-                    </div>
-                    {isCurrent && (
-                      <CheckCircle2
-                        size={16}
-                        className="text-[#155DFC] shrink-0"
-                        aria-hidden="true"
+                    <button
+                      type="button"
+                      onClick={() => handleSelectItem(target)}
+                      className="flex-1 min-w-0 text-left flex items-center gap-[8px] cursor-pointer"
+                    >
+                      <EpcSequenceBadge
+                        label={formatEpcSequenceNumber(idx + 1)}
                       />
-                    )}
-                  </button>
+                      <div className="min-w-0 flex-1">
+                        <p className="text-[13px] leading-[18px] font-semibold font-mono truncate">
+                          {target.epcCode}
+                        </p>
+                        <p className="text-[12px] leading-[16px] text-[#6A7282] truncate mt-[2px]">
+                          {formatSecondaryMeta(target)}
+                        </p>
+                      </div>
+                    </button>
+                    <div className="flex items-center gap-[4px] shrink-0">
+                      <EpcCopyButton
+                        epcCode={target.epcCode}
+                        onCopyFeedback={showFeedback}
+                      />
+                      {isCurrent && (
+                        <CheckCircle2
+                          size={16}
+                          className="text-[#155DFC] shrink-0"
+                          aria-hidden="true"
+                        />
+                      )}
+                    </div>
+                  </div>
                 );
               })
             )}
@@ -243,13 +264,21 @@ export const RadarTargetSelector: React.FC<RadarTargetSelectorProps> = ({
         )}
       </div>
 
-      {/* Inline Target Selected Confirmation (Node 438:244 / 477:39) */}
-      {isSelected && !disabled && (
-        <div className="flex items-center gap-[6px] text-[13px] leading-[18px] font-medium text-[#016630]">
-          <CheckCircle2 size={15} className="shrink-0" aria-hidden="true" />
-          <span>Đã chọn EPC đích</span>
+      {/* Inline Target Selected Confirmation (Node 438:244 / 477:39) + Copy Raw EPC */}
+      {isSelected && selectedTarget && !disabled && (
+        <div className="flex items-center justify-between gap-[8px]">
+          <div className="flex items-center gap-[6px] text-[13px] leading-[18px] font-medium text-[#016630]">
+            <CheckCircle2 size={15} className="shrink-0" aria-hidden="true" />
+            <span>Đã chọn EPC đích</span>
+          </div>
+          <EpcCopyButton
+            epcCode={selectedTarget.epcCode}
+            onCopyFeedback={showFeedback}
+          />
         </div>
       )}
+
+      <EpcInlineFeedbackToast feedback={feedback} />
 
       {/* Inline Unknown EPC Blocking Error (Section XIII — Node 438:563) */}
       {isUnknownError && unknownErrorCode && !disabled && (

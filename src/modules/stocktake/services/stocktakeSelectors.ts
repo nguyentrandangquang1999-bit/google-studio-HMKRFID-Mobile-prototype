@@ -84,6 +84,35 @@ export function getStocktakeListCardMetrics(
     (l) => l.progressStatus === StocktakeLocationProgressStatus.CONFIRMED
   ).length;
 
+  if (
+    doc.status === StocktakeStatus.CANCELLED &&
+    doc.cancellationSnapshot?.frozenData
+  ) {
+    const frozen = doc.cancellationSnapshot.frozenData;
+    if (frozen.summaryAtCancellation) {
+      return {
+        confirmedLocationCount: frozen.summaryAtCancellation.confirmedLocations,
+        totalLocationCount: frozen.summaryAtCancellation.totalLocations,
+        hasAnyConfirmedLocation:
+          frozen.summaryAtCancellation.confirmedLocations > 0,
+        matchedSkuCount: frozen.summaryAtCancellation.matchedSkuCount,
+        excessSkuCount: frozen.summaryAtCancellation.excessSkuCount,
+        shortageSkuCount: frozen.summaryAtCancellation.shortageSkuCount,
+      };
+    }
+    const frozenConfirmedCount = frozen.selectedLocations.filter(
+      (l) => l.progressStatus === StocktakeLocationProgressStatus.CONFIRMED
+    ).length;
+    return {
+      confirmedLocationCount: frozenConfirmedCount,
+      totalLocationCount: frozen.selectedLocations.length,
+      hasAnyConfirmedLocation: frozenConfirmedCount > 0,
+      matchedSkuCount: 0,
+      excessSkuCount: 0,
+      shortageSkuCount: 0,
+    };
+  }
+
   if (isStocktakeFinalized(doc.status) && doc.finalSummary) {
     return {
       confirmedLocationCount: doc.finalSummary.confirmedLocations,
@@ -122,6 +151,7 @@ export interface FilteredStocktakeListResult {
   allCount: number;
   draftCount: number;
   confirmedCount: number;
+  cancelledCount: number;
   activeFilterCount: number;
 }
 
@@ -202,12 +232,17 @@ export function filterStocktakeDocuments(
     (d) => d.status === StocktakeStatus.DRAFT
   );
   const completedDocs = matchedBase.filter((d) => isStocktakeFinalized(d.status));
+  const cancelledDocs = matchedBase.filter(
+    (d) => d.status === StocktakeStatus.CANCELLED
+  );
 
   let items = matchedBase;
   if (statusTab === 'DRAFT') {
     items = draftDocs;
   } else if (statusTab === 'CONFIRMED') {
     items = completedDocs;
+  } else if (statusTab === 'CANCELLED') {
+    items = cancelledDocs;
   }
 
   return {
@@ -215,6 +250,7 @@ export function filterStocktakeDocuments(
     allCount: matchedBase.length,
     draftCount: draftDocs.length,
     confirmedCount: completedDocs.length,
+    cancelledCount: cancelledDocs.length,
     activeFilterCount: countActiveStocktakeFilters(filters),
   };
 }

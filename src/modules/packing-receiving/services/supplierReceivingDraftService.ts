@@ -11,12 +11,27 @@
  * - Enforces `AppCapability.RECEIVE_PACKING_LIST` permission check when `actor` is provided.
  */
 
+import {
+  CANCELLATION_NON_COMPLETION_DISCLAIMER,
+  computeCanonicalPayloadSignature,
+  computeCanonicalSelectionSignature,
+  createStableOperationId,
+  DocumentCancellationSnapshot,
+  DraftCancellationBaseResult,
+  R25_SOURCE_AUTHORITIES,
+  R26_SOURCE_AUTHORITIES,
+  ValidEpcBulkRemovalBaseResult,
+} from '../../../domain/models/documentCancellation';
 import { appendAuditEvent } from '../../../domain/models/evidence';
 import {
+  FrozenCancelledReceivingSkuLine,
+  isPackingListDocument,
   isSupplierReceivingDocument,
   P10TagValidationOutcome,
   PackingListDocument,
   PendingInvalidEpcObservation,
+  ReceivingScanSessionEvidence,
+  SupplierReceivingCancellationSnapshotData,
   SupplierReceivingDocument,
   SupplierReceivingLine,
   SupplierReceivingStatus,
@@ -32,8 +47,13 @@ import { commitAutoFixBatchAtRecordBoundary } from '../../../services/autofix/ep
 import { MockDomainRepository } from '../../../services/repositories/mockRepository';
 import {
   AuthoritativePlValidationReport,
+  computePackingListSummary,
+  computeWorkingReceiptValue,
+  getSupplierReceivingDocumentsFromDataset,
+  getWorkingReceiptTotalUnits,
   validateReceiptAgainstAuthoritativePackingList,
 } from './packingListReadModel';
+import { validatePackingListLineReturnAllocations } from './returnAllocationLedger';
 import { P10_DEFAULT_ACTOR } from './packingReceivingFixtureProvider';
 import {
   canonicalizeReceivingEpcCode,
@@ -561,6 +581,9 @@ export function unassignAcceptedEpcFromWorkingReceipt(
   candidateId: string,
   nowIso?: string
 ): SupplierReceivingDocument {
+  if (receipt.status !== SupplierReceivingStatus.DRAFT) {
+    return receipt;
+  }
   const now = nowIso ?? new Date().toISOString();
   const next = cloneReceivingDocument(receipt);
   const line = next.receiptLines.find(
@@ -574,6 +597,80 @@ export function unassignAcceptedEpcFromWorkingReceipt(
   line.sessionQuantity = line.pendingAcceptedEpcs.length;
   next.updatedAt = now;
   return next;
+}
+
+/**
+ * Phase 07 R2.5 — Pure working-state mutation: removes/unassigns multiple pending accepted EPC candidates
+ * atomically from a DRAFT SKU line (`HUMAN_BA_VALID_EPC_BULK_REMOVAL_V1.0`).
+ * Never mutates supplier batch tag state, Product EPC Master, Packing List cumulative totals, or Return Allocations.
+ */
+export function unassignAcceptedEpcsFromWorkingReceipt(
+  receipt: SupplierReceivingDocument,
+  packingListLineId: string,
+  candidateIds: readonly string[],
+  nowIso?: string
+): {
+  receipt: SupplierReceivingDocument;
+  removedCount: number;
+  removedCandidateIds: string[];
+  removedEpcCodes: string[];
+} {
+  if (receipt.status !== SupplierReceivingStatus.DRAFT) {
+    return {
+      receipt,
+      removedCount: 0,
+      removedCandidateIds: [],
+      removedEpcCodes: [],
+    };
+  }
+  const targetIds = new Set(
+    candidateIds.map((id) => id.trim()).filter(Boolean)
+  );
+  if (targetIds.size === 0) {
+    return {
+      receipt,
+      removedCount: 0,
+      removedCandidateIds: [],
+      removedEpcCodes: [],
+    };
+  }
+
+  const now = nowIso ?? new Date().toISOString();
+  const next = cloneReceivingDocument(receipt);
+  const line = next.receiptLines.find(
+    (l) => l.packingListLineId === packingListLineId
+  );
+  if (!line) {
+    return {
+      receipt: next,
+      removedCount: 0,
+      removedCandidateIds: [],
+      removedEpcCodes: [],
+    };
+  }
+
+  const removedCandidateIds: string[] = [];
+  const removedEpcCodes: string[] = [];
+  line.pendingAcceptedEpcs = line.pendingAcceptedEpcs.filter((cand) => {
+    if (targetIds.has(cand.candidateId)) {
+      removedCandidateIds.push(cand.candidateId);
+      removedEpcCodes.push(cand.canonicalEpcCode);
+      return false;
+    }
+    return true;
+  });
+
+  if (removedCandidateIds.length > 0) {
+    line.sessionQuantity = line.pendingAcceptedEpcs.length;
+    next.updatedAt = now;
+  }
+
+  return {
+    receipt: next,
+    removedCount: removedCandidateIds.length,
+    removedCandidateIds,
+    removedEpcCodes,
+  };
 }
 
 /**
@@ -601,6 +698,48 @@ export function resolveInvalidObservationInWorkingReceipt(
   }
   next.updatedAt = now;
   return next;
+}
+
+/**
+ * Pure working-state mutation: resolves/removes multiple invalid EPC observations atomically
+ * from a DRAFT SKU line while preserving auditability (`resolved = true`, `resolvedAt`).
+ * Strictly rejects COMPLETED receipts.
+ */
+export function resolveInvalidObservationsInWorkingReceipt(
+  receipt: SupplierReceivingDocument,
+  packingListLineId: string,
+  observationIds: string[],
+  nowIso?: string
+): { receipt: SupplierReceivingDocument; resolvedCount: number } {
+  if (receipt.status !== SupplierReceivingStatus.DRAFT) {
+    return { receipt, resolvedCount: 0 };
+  }
+  const targetIds = new Set(
+    observationIds.map((id) => id.trim()).filter(Boolean)
+  );
+  if (targetIds.size === 0) {
+    return { receipt, resolvedCount: 0 };
+  }
+
+  const now = nowIso ?? new Date().toISOString();
+  const next = cloneReceivingDocument(receipt);
+  const line = next.receiptLines.find(
+    (l) => l.packingListLineId === packingListLineId
+  );
+  if (!line) return { receipt: next, resolvedCount: 0 };
+
+  let resolvedCount = 0;
+  for (const obs of line.pendingInvalidObservations) {
+    if (targetIds.has(obs.observationId) && !obs.resolved) {
+      obs.resolved = true;
+      obs.resolvedAt = now;
+      resolvedCount += 1;
+    }
+  }
+  if (resolvedCount > 0) {
+    next.updatedAt = now;
+  }
+  return { receipt: next, resolvedCount };
 }
 
 /**
@@ -659,7 +798,10 @@ export function revalidateDraftAgainstLiveDataset(
     activeWarehouseId
   );
 
-  if (draft.status === SupplierReceivingStatus.COMPLETED) {
+  if (
+    draft.status === SupplierReceivingStatus.COMPLETED ||
+    draft.status === SupplierReceivingStatus.CANCELLED
+  ) {
     return {
       hasStaleConflicts: false,
       staleConflicts: [],
@@ -779,11 +921,17 @@ export function saveSupplierReceivingDraft(
     };
   }
 
-  if (workingReceipt.status === SupplierReceivingStatus.COMPLETED) {
+  if (
+    workingReceipt.status === SupplierReceivingStatus.COMPLETED ||
+    workingReceipt.status === SupplierReceivingStatus.CANCELLED
+  ) {
     return {
       success: false,
       errorCode: 'ALREADY_COMPLETED',
-      errorMessage: 'Phiếu nhập đã hoàn thành, không thể chỉnh sửa hoặc lưu tạm.',
+      errorMessage:
+        workingReceipt.status === SupplierReceivingStatus.CANCELLED
+          ? 'Phiếu nhập đã bị hủy, không thể chỉnh sửa hoặc lưu tạm.'
+          : 'Phiếu nhập đã hoàn thành, không thể chỉnh sửa hoặc lưu tạm.',
     };
   }
 
@@ -792,11 +940,17 @@ export function saveSupplierReceivingDraft(
     (d) => isSupplierReceivingDocument(d) && d.id === workingReceipt.id
   ) as SupplierReceivingDocument | undefined;
 
-  if (existingPersisted?.status === SupplierReceivingStatus.COMPLETED) {
+  if (
+    existingPersisted?.status === SupplierReceivingStatus.COMPLETED ||
+    existingPersisted?.status === SupplierReceivingStatus.CANCELLED
+  ) {
     return {
       success: false,
       errorCode: 'ALREADY_COMPLETED',
-      errorMessage: 'Phiếu nhập đã hoàn thành, không thể ghi đè bản nháp.',
+      errorMessage:
+        existingPersisted.status === SupplierReceivingStatus.CANCELLED
+          ? 'Phiếu nhập đã bị hủy, không thể ghi đè bản nháp.'
+          : 'Phiếu nhập đã hoàn thành, không thể ghi đè bản nháp.',
     };
   }
 
@@ -836,8 +990,12 @@ export function saveSupplierReceivingDraft(
         const current = working.receivingDocuments[
           existingIdx
         ] as SupplierReceivingDocument;
-        if (current.status === SupplierReceivingStatus.COMPLETED) {
-          throw new Error('ALREADY_COMPLETED');
+        if (current.status !== SupplierReceivingStatus.DRAFT) {
+          throw new Error(
+            current.status === SupplierReceivingStatus.CANCELLED
+              ? 'ALREADY_CANCELLED'
+              : 'ALREADY_COMPLETED'
+          );
         }
         working.receivingDocuments[existingIdx] = toPersist;
       } else {
@@ -893,3 +1051,674 @@ export function saveSupplierReceivingDraft(
     document: savedDoc,
   };
 }
+
+export interface P10ValidEpcBulkRemovalResult extends ValidEpcBulkRemovalBaseResult {
+  document?: SupplierReceivingDocument;
+}
+
+export interface P10DraftCancellationResult extends DraftCancellationBaseResult {
+  document?: SupplierReceivingDocument;
+  snapshot?: DocumentCancellationSnapshot<SupplierReceivingCancellationSnapshotData>;
+}
+
+/**
+ * Phase 07 R2.5 — Atomically removes selected pending accepted EPC candidates from a persisted
+ * P10 DRAFT supplier receiving document (`HUMAN_BA_VALID_EPC_BULK_REMOVAL_V1.0`).
+ * - Recalculates `line.sessionQuantity` and leaves PL cumulative received, EPC Master,
+ *   InventoryRecord, and Return Allocation Consumptions untouched.
+ * - Rejects COMPLETED/CANCELLED receipts, wrong warehouse, stale selections, and partial removals.
+ */
+export function removeAcceptedEpcsFromDraftReceipt(
+  repository: MockDomainRepository,
+  params: {
+    receiptId: string;
+    activeWarehouseId: string;
+    packingListLineId: string;
+    candidateIds: readonly string[];
+    operationId?: string;
+    expectedSelectionSignature?: string;
+    actor?: PermissionCheckInputActor | null;
+    nowIso?: string;
+  }
+): P10ValidEpcBulkRemovalResult {
+  const perm = checkActorPermission(
+    params.actor,
+    AppCapability.RECEIVE_PACKING_LIST,
+    params.activeWarehouseId
+  );
+  if (!perm.allowed) {
+    return {
+      success: false,
+      removedCount: 0,
+      removedIds: [],
+      removedEpcCodes: [],
+      errorCode: 'PERMISSION_DENIED',
+      message: perm.message ?? 'Không có quyền cập nhật phiếu nhập.',
+    };
+  }
+
+  const uniqueIds = Array.from(
+    new Set(params.candidateIds.map((id) => id.trim()).filter(Boolean))
+  );
+  if (uniqueIds.length === 0) {
+    return {
+      success: false,
+      removedCount: 0,
+      removedIds: [],
+      removedEpcCodes: [],
+      errorCode: 'EMPTY_SELECTION',
+      message: 'Vui lòng chọn ít nhất 1 EPC hợp lệ để xóa.',
+    };
+  }
+
+  const opId = params.operationId?.trim() || createStableOperationId('P10-REM');
+  const auditEventId = `AUD-P10-BULK-REM-${opId}`;
+  const preSnap = repository.getSnapshot();
+  const replayEvent = (preSnap.auditEvents ?? []).find(
+    (ev) => ev.eventId === auditEventId
+  );
+  if (replayEvent) {
+    const liveDoc = preSnap.receivingDocuments.find(
+      (d) => isSupplierReceivingDocument(d) && d.id === params.receiptId
+    ) as SupplierReceivingDocument | undefined;
+    const replayIds = Array.isArray(replayEvent.afterState?.removedIds)
+      ? (replayEvent.afterState.removedIds as string[])
+      : [];
+    const replayCodes = Array.isArray(replayEvent.afterState?.removedEpcCodes)
+      ? (replayEvent.afterState.removedEpcCodes as string[])
+      : [];
+    return {
+      success: true,
+      idempotentReplay: true,
+      removedCount: replayIds.length,
+      removedIds: replayIds,
+      removedEpcCodes: replayCodes,
+      document: liveDoc ? cloneReceivingDocument(liveDoc) : undefined,
+      operationId: opId,
+      message: `Đã xử lý xóa ${replayIds.length} EPC hợp lệ khỏi phiếu nhập tạm trước đó.`,
+    };
+  }
+
+  const now = params.nowIso ?? new Date().toISOString();
+  let updatedDoc: SupplierReceivingDocument | undefined;
+  let removedIds: string[] = [];
+  let removedCodes: string[] = [];
+  let failCode: ValidEpcBulkRemovalBaseResult['errorCode'];
+  let failMsg: string | undefined;
+
+  const commitRes = repository.commitDomainUpdateWithResult(
+    (working) => {
+      const idx = working.receivingDocuments.findIndex(
+        (d) => isSupplierReceivingDocument(d) && d.id === params.receiptId
+      );
+      if (idx < 0) {
+        failCode = 'NOT_FOUND';
+        failMsg = 'Không tìm thấy phiếu nhập cần cập nhật.';
+        throw new Error(failMsg);
+      }
+      const doc = working.receivingDocuments[idx] as SupplierReceivingDocument;
+      if (doc.warehouseId !== params.activeWarehouseId) {
+        failCode = 'PERMISSION_DENIED';
+        failMsg = 'Phiếu nhập không thuộc kho đang làm việc.';
+        throw new Error(failMsg);
+      }
+      if (doc.status !== SupplierReceivingStatus.DRAFT) {
+        failCode = 'INVALID_STATUS';
+        failMsg =
+          doc.status === SupplierReceivingStatus.CANCELLED
+            ? `Phiếu nhập ${doc.documentCode} đã bị hủy, không thể xóa EPC.`
+            : `Phiếu nhập ${doc.documentCode} đã hoàn thành, không thể xóa EPC.`;
+        throw new Error(failMsg);
+      }
+      if (doc.receivingType !== SupplierReceivingType.RFID) {
+        failCode = 'VALIDATION_FAILED';
+        failMsg = 'Xóa EPC chỉ áp dụng cho phiếu nhập loại RFID.';
+        throw new Error(failMsg);
+      }
+
+      const nextDoc = cloneReceivingDocument(doc);
+      const line = nextDoc.receiptLines.find(
+        (l) => l.packingListLineId === params.packingListLineId
+      );
+      if (!line) {
+        failCode = 'NOT_FOUND';
+        failMsg = 'Không tìm thấy dòng SKU trên phiếu nhập.';
+        throw new Error(failMsg);
+      }
+
+      const candById = new Map(
+        line.pendingAcceptedEpcs.map((c) => [c.candidateId, c])
+      );
+      const matched = [];
+      for (const id of uniqueIds) {
+        const found = candById.get(id);
+        if (!found) {
+          failCode = 'INELIGIBLE_SELECTION';
+          failMsg = `EPC (${id}) không còn nằm trong dòng SKU ${line.skuCode}. Giao dịch đã bị hủy bỏ nguyên vẹn.`;
+          throw new Error(failMsg);
+        }
+        matched.push(found);
+      }
+
+      if (params.expectedSelectionSignature !== undefined) {
+        const actualSig = computeCanonicalSelectionSignature(
+          matched.map((c) => c.candidateId)
+        );
+        if (actualSig !== params.expectedSelectionSignature.trim()) {
+          failCode = 'STALE_CONFIRMATION';
+          failMsg =
+            'Danh sách EPC đã thay đổi sau khi mở xác nhận. Vui lòng rà soát lại.';
+          throw new Error(failMsg);
+        }
+      }
+
+      const targetSet = new Set(uniqueIds);
+      line.pendingAcceptedEpcs = line.pendingAcceptedEpcs.filter(
+        (c) => !targetSet.has(c.candidateId)
+      );
+      line.sessionQuantity = line.pendingAcceptedEpcs.length;
+      nextDoc.updatedAt = now;
+
+      working.receivingDocuments[idx] = nextDoc;
+
+      removedIds = matched.map((c) => c.candidateId);
+      removedCodes = matched.map((c) => c.canonicalEpcCode);
+
+      appendAuditEvent(working, {
+        eventId: auditEventId,
+        eventType: 'SUPPLIER_RECEIVING_DRAFT_VALID_EPCS_BULK_REMOVED',
+        moduleId: 'P10',
+        warehouseId: doc.warehouseId,
+        actorId: perm.resolvedActorId,
+        actorName: perm.resolvedActorName,
+        actorRole: perm.resolvedRole,
+        entityType: 'RECEIVING_DOCUMENT',
+        entityId: doc.id,
+        documentCode: doc.documentCode,
+        afterState: {
+          authority: R25_SOURCE_AUTHORITIES.VALID_EPC_BULK_REMOVAL,
+          packingListLineId: line.packingListLineId,
+          skuCode: line.skuCode,
+          removedCount: removedIds.length,
+          removedIds,
+          removedEpcCodes: removedCodes,
+          remainingLineQty: line.sessionQuantity,
+        },
+        summary: `Xóa ${removedIds.length} EPC hợp lệ khỏi dòng ${line.skuCode} trên phiếu nhập tạm ${doc.documentCode}.`,
+        occurredAt: now,
+      });
+
+      updatedDoc = cloneReceivingDocument(nextDoc);
+      return working;
+    },
+    { requireDurablePersistence: true }
+  );
+
+  if (!commitRes.committed || !updatedDoc) {
+    const isPersistFail =
+      !failCode && commitRes.rejectionCode === 'PERSISTENCE_FAILED';
+    return {
+      success: false,
+      removedCount: 0,
+      removedIds: [],
+      removedEpcCodes: [],
+      errorCode: isPersistFail
+        ? 'PERSISTENCE_FAILED'
+        : failCode ?? 'VALIDATION_FAILED',
+      message: isPersistFail
+        ? 'Không thể lưu bền vững thay đổi xóa EPC khỏi phiếu nhập tạm.'
+        : failMsg ??
+          commitRes.updaterError ??
+          'Không thể xóa EPC hợp lệ khỏi phiếu nhập tạm.',
+      operationId: opId,
+    };
+  }
+
+  return {
+    success: true,
+    removedCount: removedIds.length,
+    removedIds,
+    removedEpcCodes: removedCodes,
+    document: updatedDoc,
+    operationId: opId,
+    message: `Đã xóa ${removedIds.length} EPC hợp lệ khỏi phiếu nhập ${updatedDoc.documentCode}.`,
+  };
+}
+
+/**
+ * Phase 07 R2.5 — Atomically cancels a persisted P10 DRAFT Supplier Receiving Document (`DRAFT -> CANCELLED`).
+ * - Authority: HUMAN_BA_DRAFT_DOCUMENT_CANCELLATION_V1.0.
+ * - Cancels ONLY the PN (`PACKING_LIST_RECEIPT`), NEVER the source Packing List!
+ * - Permanently freezes `DocumentCancellationSnapshot<SupplierReceivingCancellationSnapshotData>`.
+ * - ZERO mutation to source Packing List status/cumulative received, Product EPC Master,
+ *   InventoryRecord, Weighted Average Cost, or Return Allocation Consumptions.
+ * - Preserves committed LOST Auto-Fix operation references without reversing them.
+ * - Rejects COMPLETED and already CANCELLED PNs (idempotent on same cancellationOperationId).
+ */
+/**
+ * Phase 07 R2.6 (R26-F01) — Latest recorded working payload for atomic P10 PN draft cancellation.
+ * Must contain ONLY explicitly recorded working data (never unrecorded live scanner captures).
+ */
+export interface P10CancellationWorkingPayload {
+  receiptLines?: SupplierReceivingLine[];
+  recordedScanEvidence?: ReceivingScanSessionEvidence[];
+}
+
+export function buildP10CancellationReviewSignature(params: {
+  receiptId: string;
+  baseUpdatedAt: string;
+  receiptLines: SupplierReceivingLine[];
+}): string {
+  const lineParts = params.receiptLines
+    .map((line) => {
+      const epcs = line.pendingAcceptedEpcs
+        .map((e) => `${e.canonicalEpcCode}|${e.sourceBatchId}`)
+        .sort()
+        .join(',');
+      const invalids = line.pendingInvalidObservations
+        .filter((obs) => !obs.resolved)
+        .map((obs) => `${obs.canonicalEpcCode}|${obs.validationOutcome}`)
+        .sort()
+        .join(',');
+      return `${line.packingListLineId}|${line.skuId}|${line.sessionQuantity}|${epcs}|${invalids}`;
+    })
+    .sort();
+  return computeCanonicalPayloadSignature([
+    'P10_CANCEL',
+    params.receiptId,
+    params.baseUpdatedAt,
+    ...lineParts,
+  ]);
+}
+
+export function cancelSupplierReceivingDraft(
+  repository: MockDomainRepository,
+  params: {
+    receiptId: string;
+    activeWarehouseId: string;
+    cancellationOperationId?: string;
+    actor?: PermissionCheckInputActor | null;
+    nowIso?: string;
+    /** Phase 07 R2.6 (R26-F01): Latest recorded working payload to freeze atomically */
+    workingPayload?: P10CancellationWorkingPayload;
+    /** Optimistic concurrency guard: base updatedAt seen when operator opened confirmation */
+    expectedBaseUpdatedAt?: string;
+    /** Payload signature reviewed by operator in confirmation modal */
+    reviewedPayloadSignature?: string;
+  }
+): P10DraftCancellationResult {
+  const perm = checkActorPermission(
+    params.actor,
+    AppCapability.RECEIVE_PACKING_LIST,
+    params.activeWarehouseId
+  );
+  if (!perm.allowed) {
+    return {
+      success: false,
+      errorCode: 'PERMISSION_DENIED',
+      message: perm.message ?? 'Không có quyền hủy phiếu nhập hàng.',
+    };
+  }
+
+  const opId =
+    params.cancellationOperationId?.trim() ||
+    createStableOperationId('CANCEL-P10');
+  const now = params.nowIso ?? new Date().toISOString();
+
+  const preSnap = repository.getSnapshot();
+  const preDoc = preSnap.receivingDocuments.find(
+    (d) => isSupplierReceivingDocument(d) && d.id === params.receiptId
+  ) as SupplierReceivingDocument | undefined;
+
+  if (
+    preDoc &&
+    preDoc.status === SupplierReceivingStatus.CANCELLED &&
+    preDoc.cancellationOperationId === opId
+  ) {
+    return {
+      success: true,
+      idempotentReplay: true,
+      document: cloneReceivingDocument(preDoc),
+      snapshot: preDoc.cancellationSnapshot ?? undefined,
+      cancellationOperationId: opId,
+      message: `Phiếu nhập ${preDoc.documentCode} đã được hủy trước đó.`,
+    };
+  }
+
+  let cancelledDoc: SupplierReceivingDocument | undefined;
+  let frozenSnapshot:
+    | DocumentCancellationSnapshot<SupplierReceivingCancellationSnapshotData>
+    | undefined;
+  let failCode: DraftCancellationBaseResult['errorCode'];
+  let failMsg: string | undefined;
+
+  const commitRes = repository.commitDomainUpdateWithResult(
+    (working) => {
+      const idx = working.receivingDocuments.findIndex(
+        (d) => isSupplierReceivingDocument(d) && d.id === params.receiptId
+      );
+      if (idx < 0) {
+        failCode = 'NOT_FOUND';
+        failMsg = 'Không tìm thấy phiếu nhập tạm cần hủy.';
+        throw new Error(failMsg);
+      }
+
+      const current = working.receivingDocuments[
+        idx
+      ] as SupplierReceivingDocument;
+      if (current.warehouseId !== params.activeWarehouseId) {
+        failCode = 'PERMISSION_DENIED';
+        failMsg = 'Phiếu nhập không thuộc kho đang làm việc.';
+        throw new Error(failMsg);
+      }
+
+      if (
+        current.status === SupplierReceivingStatus.CANCELLED &&
+        current.cancellationOperationId === opId
+      ) {
+        cancelledDoc = cloneReceivingDocument(current);
+        frozenSnapshot = current.cancellationSnapshot ?? undefined;
+        return working;
+      }
+
+      if (current.status !== SupplierReceivingStatus.DRAFT) {
+        failCode = 'INVALID_STATUS';
+        failMsg =
+          current.status === SupplierReceivingStatus.CANCELLED
+            ? `Phiếu nhập ${current.documentCode} đã bị hủy trước đó.`
+            : `Chỉ có thể hủy phiếu nhập ở trạng thái Tạm. Phiếu ${current.documentCode} đã hoàn thành.`;
+        throw new Error(failMsg);
+      }
+
+      if (
+        params.expectedBaseUpdatedAt &&
+        current.updatedAt !== params.expectedBaseUpdatedAt
+      ) {
+        failCode = 'STALE_CONFIRMATION';
+        failMsg =
+          'Phiếu nhập tạm đã thay đổi từ một phiên khác. Vui lòng xem lại dữ liệu mới nhất trước khi xác nhận hủy.';
+        throw new Error(failMsg);
+      }
+
+      const effectiveReceiptLines: SupplierReceivingLine[] =
+        params.workingPayload?.receiptLines !== undefined
+          ? (JSON.parse(
+              JSON.stringify(params.workingPayload.receiptLines)
+            ) as SupplierReceivingLine[]).map((line) => ({
+              ...line,
+              sessionQuantity:
+                current.receivingType === SupplierReceivingType.RFID
+                  ? line.pendingAcceptedEpcs.length
+                  : Math.max(0, Math.floor(line.sessionQuantity || 0)),
+            }))
+          : (JSON.parse(
+              JSON.stringify(current.receiptLines)
+            ) as SupplierReceivingLine[]);
+
+      const effectiveScanEvidence: ReceivingScanSessionEvidence[] =
+        params.workingPayload?.recordedScanEvidence !== undefined
+          ? (JSON.parse(
+              JSON.stringify(params.workingPayload.recordedScanEvidence)
+            ) as ReceivingScanSessionEvidence[])
+          : (JSON.parse(
+              JSON.stringify(current.recordedScanEvidence)
+            ) as ReceivingScanSessionEvidence[]);
+
+      if (params.reviewedPayloadSignature) {
+        const actualSignature = buildP10CancellationReviewSignature({
+          receiptId: current.id,
+          baseUpdatedAt: current.updatedAt,
+          receiptLines: effectiveReceiptLines,
+        });
+        if (actualSignature !== params.reviewedPayloadSignature) {
+          failCode = 'STALE_CONFIRMATION';
+          failMsg =
+            'Dữ liệu làm việc trên phiếu nhập đã thay đổi sau khi mở xác nhận hủy. Vui lòng xác nhận lại.';
+          throw new Error(failMsg);
+        }
+      }
+
+      const sourcePl = working.packingLists.find(
+        (p) => isPackingListDocument(p) && p.id === current.packingListId
+      ) as PackingListDocument | undefined;
+
+      const allReceipts = getSupplierReceivingDocumentsFromDataset(working);
+      const plSummary = sourcePl
+        ? computePackingListSummary(sourcePl, allReceipts)
+        : null;
+
+      const warehouseName =
+        working.warehouses.find((w) => w.id === current.warehouseId)?.name ??
+        current.warehouseId;
+
+      const preservedAutoFixIds = (working.autoFixOperations ?? [])
+        .filter((op) => op.relatedDocumentId === current.id)
+        .map((op) => op.autoFixId);
+
+      const effectiveDocForTotals: SupplierReceivingDocument = {
+        ...cloneReceivingDocument(current),
+        receiptLines: effectiveReceiptLines,
+        recordedScanEvidence: effectiveScanEvidence,
+      };
+      const pendingTotalUnits = getWorkingReceiptTotalUnits(
+        effectiveDocForTotals
+      );
+      const pendingTotalValue = computeWorkingReceiptValue(
+        effectiveDocForTotals
+      );
+      const totalPendingInvalidCount = effectiveReceiptLines.reduce(
+        (sum, line) =>
+          sum +
+          line.pendingInvalidObservations.filter((obs) => !obs.resolved).length,
+        0
+      );
+
+      // Phase 07 R2.6 (R26-F02): Freeze complete document-level & SKU-level historical fields
+      // so cancelled PN detail views NEVER drift when the live Packing List later progresses.
+      const packingListType = sourcePl?.packingListType ?? 'NEW_GOODS';
+      const frozenSkuLines: FrozenCancelledReceivingSkuLine[] =
+        effectiveReceiptLines.map((line) => {
+          const plAcc = plSummary?.lineTotalsById.get(line.packingListLineId);
+          const expectedQuantity = plAcc?.expectedQuantity ?? 0;
+          const cumulativeReceivedAtCancellation = plAcc?.receivedQuantity ?? 0;
+          const remainingAtCancellation = plAcc?.remainingQuantity ?? 0;
+          const excessAtCancellation = plAcc?.excessQuantity ?? 0;
+          const acceptedEpcCount = line.pendingAcceptedEpcs.length;
+          const invalidObservationCount =
+            line.pendingInvalidObservations.filter((obs) => !obs.resolved)
+              .length;
+          const unitCost =
+            line.unitCost ?? plAcc?.line.unitCost ?? null;
+          const sessionQty =
+            current.receivingType === SupplierReceivingType.RFID
+              ? acceptedEpcCount
+              : line.sessionQuantity;
+          const sessionReceiptValue =
+            unitCost !== null ? unitCost * sessionQty : null;
+
+          let returnAllocationReference: FrozenCancelledReceivingSkuLine['returnAllocationReference'] =
+            null;
+          if (packingListType === 'RETURN_RETAGGING' && sourcePl && plAcc) {
+            const allocReport = validatePackingListLineReturnAllocations(
+              working,
+              sourcePl,
+              plAcc.line
+            );
+            const sourceCodes = Array.from(
+              new Set(
+                allocReport.resolvedAllocations
+                  .map((a) => a.sourceTransferCode)
+                  .filter(Boolean)
+              )
+            );
+            const consumedBefore = allocReport.resolvedAllocations.reduce(
+              (sum, a) => sum + a.previouslyConsumedQuantity,
+              0
+            );
+            returnAllocationReference = {
+              returnSourceReference:
+                sourceCodes.length > 0 ? sourceCodes.join(', ') : null,
+              maxAllowedQuantity: allocReport.totalAllocatedQuantity,
+              alreadyAllocatedAtCancellation: consumedBefore,
+              remainingAllowedAtCancellation:
+                allocReport.totalRemainingAllocationQuantity,
+            };
+          }
+
+          return {
+            packingListLineId: line.packingListLineId,
+            skuId: line.skuId,
+            skuCode: line.skuCode,
+            productName: line.productName,
+            trackingType: line.goodsType,
+            expectedQuantity,
+            cumulativeReceivedAtCancellation,
+            remainingAtCancellation,
+            excessAtCancellation,
+            sessionQuantity: sessionQty,
+            acceptedEpcCount,
+            invalidObservationCount,
+            pendingAcceptedEpcs: JSON.parse(
+              JSON.stringify(line.pendingAcceptedEpcs)
+            ),
+            pendingInvalidObservations: JSON.parse(
+              JSON.stringify(line.pendingInvalidObservations)
+            ),
+            unitCost,
+            sessionReceiptValue,
+            returnAllocationReference,
+          };
+        });
+
+      const snapshot: DocumentCancellationSnapshot<SupplierReceivingCancellationSnapshotData> =
+        {
+          cancellationOperationId: opId,
+          documentId: current.id,
+          documentCode: current.documentCode,
+          documentType: 'PACKING_LIST_RECEIPT',
+          warehouseId: current.warehouseId,
+          previousStatus: SupplierReceivingStatus.DRAFT,
+          resultingStatus: 'CANCELLED',
+          cancelledAt: now,
+          cancelledById: perm.resolvedActorId,
+          cancelledByName: perm.resolvedActorName,
+          sourceDocumentReferences: {
+            packingListId: current.packingListId,
+            packingListCode: current.packingListCode,
+            supplierId: current.supplierId,
+          },
+          preservedAutoFixIds,
+          nonCompletionDisclaimer: CANCELLATION_NON_COMPLETION_DISCLAIMER,
+          frozenData: {
+            schemaVersion: 'R26_FULL_HISTORICAL_V1',
+            packingListId: current.packingListId,
+            packingListCode: current.packingListCode,
+            packingListType,
+            packingListStatusAtCancellation: sourcePl?.status,
+            packingListCumulativeExpectedAtCancellation:
+              plSummary?.expectedTotal,
+            packingListCumulativeReceivedAtCancellation:
+              plSummary?.receivedTotal,
+            supplierId: current.supplierId,
+            supplierCode: current.supplierCode,
+            supplierName: current.supplierName,
+            warehouseId: current.warehouseId,
+            warehouseName,
+            documentCreatedAt: current.createdAt,
+            receivingType: current.receivingType,
+            packingListLinesSnapshot: sourcePl
+              ? JSON.parse(JSON.stringify(sourcePl.expectedLines))
+              : [],
+            expectedLinesAtCancellation: sourcePl
+              ? JSON.parse(JSON.stringify(sourcePl.expectedLines))
+              : [],
+            frozenSkuLines,
+            receiptLines: JSON.parse(JSON.stringify(effectiveReceiptLines)),
+            recordedScanEvidence: JSON.parse(
+              JSON.stringify(effectiveScanEvidence)
+            ),
+            pendingTotalUnits,
+            pendingTotalValue,
+            totalPendingSessionUnits: pendingTotalUnits,
+            totalPendingInvalidCount,
+            pendingReceiptValue: pendingTotalValue,
+          },
+        };
+
+      const nextDoc: SupplierReceivingDocument = {
+        ...cloneReceivingDocument(current),
+        receiptLines: JSON.parse(JSON.stringify(effectiveReceiptLines)),
+        recordedScanEvidence: JSON.parse(JSON.stringify(effectiveScanEvidence)),
+        receiptValue: pendingTotalValue,
+        status: SupplierReceivingStatus.CANCELLED,
+        updatedAt: now,
+        cancelledAt: now,
+        cancelledById: perm.resolvedActorId,
+        cancelledByName: perm.resolvedActorName,
+        cancellationOperationId: opId,
+        cancellationSnapshot: snapshot,
+      };
+
+      working.receivingDocuments[idx] = nextDoc;
+
+      appendAuditEvent(working, {
+        eventId: `AUD-P10-CANCEL-${opId}`,
+        eventType: 'SUPPLIER_RECEIVING_DRAFT_CANCELLED',
+        moduleId: 'P10',
+        warehouseId: current.warehouseId,
+        actorId: perm.resolvedActorId,
+        actorName: perm.resolvedActorName,
+        actorRole: perm.resolvedRole,
+        entityType: 'RECEIVING_DOCUMENT',
+        entityId: current.id,
+        documentCode: current.documentCode,
+        beforeState: { status: SupplierReceivingStatus.DRAFT },
+        afterState: {
+          status: SupplierReceivingStatus.CANCELLED,
+          authority: R26_SOURCE_AUTHORITIES.CANCELLATION_INTEGRITY,
+          packingListId: current.packingListId,
+          packingListCode: current.packingListCode,
+          packingListStatusAtCancellation: sourcePl?.status ?? null,
+          cancellationOperationId: opId,
+          preservedAutoFixCount: preservedAutoFixIds.length,
+          frozeLatestWorkingPayload: Boolean(params.workingPayload),
+          frozenSkuLineCount: frozenSkuLines.length,
+        },
+        summary: `Hủy phiếu nhập tạm ${current.documentCode} (đóng băng snapshot đầy đủ, không ảnh hưởng Packing List ${current.packingListCode}).`,
+        occurredAt: now,
+      });
+
+      cancelledDoc = cloneReceivingDocument(nextDoc);
+      frozenSnapshot = snapshot;
+      return working;
+    },
+    { requireDurablePersistence: true }
+  );
+
+  if (!commitRes.committed || !cancelledDoc) {
+    const isPersistFail =
+      !failCode && commitRes.rejectionCode === 'PERSISTENCE_FAILED';
+    return {
+      success: false,
+      errorCode: isPersistFail
+        ? 'PERSISTENCE_FAILED'
+        : failCode ?? 'VALIDATION_FAILED',
+      message: isPersistFail
+        ? 'Không thể lưu bền vững thao tác hủy phiếu nhập hàng.'
+        : failMsg ??
+          commitRes.updaterError ??
+          'Không thể hủy phiếu nhập tạm.',
+      cancellationOperationId: opId,
+    };
+  }
+
+  return {
+    success: true,
+    idempotentReplay: false,
+    document: cancelledDoc,
+    snapshot: frozenSnapshot,
+    cancellationOperationId: opId,
+    message: `Đã hủy phiếu nhập ${cancelledDoc.documentCode}.`,
+  };
+}
+

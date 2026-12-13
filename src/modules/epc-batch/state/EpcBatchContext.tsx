@@ -29,6 +29,7 @@ import {
 import { ensureP8BatchFixturesSeeded } from '../services/batchFixtureProvider';
 import { P8NavigationGuardKind } from '../services/batchNavigationGuard';
 import {
+  BulkResolveBatchInvalidObservationsResult,
   confirmBatchTagRealtime,
   ConfirmBatchTagRealtimeResult,
   finalizeRealtimeBatchScanSession,
@@ -36,6 +37,9 @@ import {
   RecordBatchScanSessionResult,
   resolveBatchInvalidObservation,
   ResolveBatchInvalidObservationResult,
+  resolveBatchInvalidObservations,
+  revokeBatchConfirmedTags,
+  RevokeBatchConfirmedTagsResult,
   startBatchReconciliation,
   StartBatchReconciliationResult,
 } from '../services/batchReconciliationService';
@@ -108,6 +112,13 @@ interface EpcBatchContextValue {
   resolveActiveBatchInvalidObservation: (
     observationId: string
   ) => ResolveBatchInvalidObservationResult;
+  resolveActiveBatchInvalidObservations: (
+    observationIds: string[]
+  ) => BulkResolveBatchInvalidObservationsResult;
+  revokeActiveBatchConfirmedTags: (
+    tagIds: string[],
+    expectedSelectionSignature?: string
+  ) => RevokeBatchConfirmedTagsResult;
   completeActiveBatch: (params?: {
     reviewedCompletionSignature?: string;
     partialCompletionConfirmed?: boolean;
@@ -397,6 +408,51 @@ export const EpcBatchProvider: React.FC<{ children: React.ReactNode }> = ({
     [activeWarehouse, activeBatchId, activeActor]
   );
 
+  const resolveActiveBatchInvalidObservations = useCallback(
+    (observationIds: string[]): BulkResolveBatchInvalidObservationsResult => {
+      if (!activeWarehouse || !activeBatchId) {
+        return {
+          success: false,
+          resolvedCount: 0,
+          errorCode: 'BATCH_NOT_FOUND',
+          errorMessage: 'Không tìm thấy lô EPC đang đối soát.',
+        };
+      }
+      return resolveBatchInvalidObservations(mockDomainRepository, {
+        batchId: activeBatchId,
+        activeWarehouseId: activeWarehouse.id,
+        observationIds,
+        actor: activeActor,
+      });
+    },
+    [activeWarehouse, activeBatchId, activeActor]
+  );
+
+  const revokeActiveBatchConfirmedTags = useCallback(
+    (
+      tagIds: string[],
+      expectedSelectionSignature?: string
+    ): RevokeBatchConfirmedTagsResult => {
+      if (!activeWarehouse || !activeBatchId) {
+        return {
+          success: false,
+          revokedCount: 0,
+          revokedTagIds: [],
+          errorCode: 'BATCH_NOT_FOUND',
+          errorMessage: 'Không tìm thấy lô EPC đang đối soát.',
+        };
+      }
+      return revokeBatchConfirmedTags(mockDomainRepository, {
+        batchId: activeBatchId,
+        activeWarehouseId: activeWarehouse.id,
+        tagIds,
+        expectedSelectionSignature,
+        actor: activeActor,
+      });
+    },
+    [activeWarehouse, activeBatchId, activeActor]
+  );
+
   const completeActiveBatch = useCallback(
     (params?: {
       reviewedCompletionSignature?: string;
@@ -497,6 +553,8 @@ export const EpcBatchProvider: React.FC<{ children: React.ReactNode }> = ({
       finalizeActiveBatchRealtimeSession,
       recordActiveBatchScan,
       resolveActiveBatchInvalidObservation,
+      resolveActiveBatchInvalidObservations,
+      revokeActiveBatchConfirmedTags,
       completeActiveBatch,
       reopenActiveBatch,
       simulateNextCompletionFailure,
@@ -529,6 +587,8 @@ export const EpcBatchProvider: React.FC<{ children: React.ReactNode }> = ({
       finalizeActiveBatchRealtimeSession,
       recordActiveBatchScan,
       resolveActiveBatchInvalidObservation,
+      resolveActiveBatchInvalidObservations,
+      revokeActiveBatchConfirmedTags,
       completeActiveBatch,
       reopenActiveBatch,
       simulateNextCompletionFailure,

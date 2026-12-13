@@ -10,6 +10,7 @@ import { FileText, Plus } from 'lucide-react';
 import React, { useEffect, useMemo, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
 import { SupplierReceivingType } from '../../../domain/models/packingReceiving';
 import {
@@ -276,30 +277,30 @@ export const PackingListDetailScreen: React.FC<ModuleRouteRendererProps> = ({
         </section>
       </main>
 
-      {/* Sticky Footer (NO Mobile Hoàn thành PL) */}
-      <footer className="sticky bottom-0 left-0 right-0 bg-white border-t border-[#E5E7EB] p-[12px] px-[16px] grid grid-cols-2 gap-[10px]">
-        <button
-          type="button"
-          onClick={handleViewRelatedReceipts}
-          className="min-h-[42px] px-[10px] rounded-[8px] border border-[#D1D5DC] bg-white hover:bg-[#F9FAFB] text-[13px] font-semibold text-[#101828] flex items-center justify-center gap-[6px] cursor-pointer whitespace-nowrap"
-        >
-          <FileText size={15} />
-          <span>Xem DS Nhập</span>
-        </button>
-        <button
-          type="button"
-          disabled={!summary.isEligibleForReceipt}
-          onClick={() => setTypeDialogOpen(true)}
-          className={`min-h-[42px] px-[10px] rounded-[8px] text-[13px] font-semibold flex items-center justify-center gap-[6px] whitespace-nowrap ${
-            summary.isEligibleForReceipt
-              ? 'bg-[#030213] hover:bg-[#1E1E2E] text-white cursor-pointer'
-              : 'bg-[#E5E7EB] text-[#99A1AF] cursor-not-allowed'
-          }`}
-        >
-          <Plus size={15} />
-          <span>Tạo Phiếu Nhập</span>
-        </button>
-      </footer>
+      {/* Global Floating Action Menu (NO Mobile Hoàn thành PL) */}
+      <GlobalFloatingActionMenu
+        actions={[
+          {
+            id: 'create-receipt',
+            label: 'Tạo Phiếu Nhập',
+            tone: 'primary',
+            icon: <Plus size={17} aria-hidden="true" />,
+            disabled: !summary.isEligibleForReceipt,
+            disabledReason: !summary.isEligibleForReceipt
+              ? 'Phiếu đóng gói này không ở trạng thái cho phép tạo phiếu nhập.'
+              : undefined,
+            onClick: () => setTypeDialogOpen(true),
+          },
+          {
+            id: 'view-receipts',
+            label: 'Xem DS Nhập',
+            tone: 'neutral',
+            icon: <FileText size={17} aria-hidden="true" />,
+            onClick: handleViewRelatedReceipts,
+          },
+        ]}
+        hidden={typeDialogOpen}
+      />
 
       <ReceivingTypeDialog
         open={typeDialogOpen}

@@ -12,15 +12,21 @@ import {
 import React, { useMemo, useRef, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
 import { TransferConfirmationDialog } from '../../transfer-out/components/TransferConfirmationDialog';
+import { LocationTransferResultPanel } from '../components/LocationTransferResultPanel';
 import { P3_ROUTE_PATHS } from '../p3Routes';
 import {
   getBinsForShelf,
   getRoomsForWarehouse,
   getShelvesForRoom,
 } from '../services/locationHierarchyService';
-import { getEligibleLocalScanSkus } from '../services/locationTransferValidation';
+import {
+  computeP3UnscannedLocalSkus,
+  getEligibleLocalScanSkus,
+  groupP3RecordedEpcsBySku,
+} from '../services/locationTransferValidation';
 import { useLocationTransfer } from '../state/LocationTransferContext';
 
 const ILLUSTRATIVE_DISABLED_SKUS = ['SKU-A', 'SKU-B', 'SKU-C'] as const;
@@ -51,6 +57,9 @@ export const LocationTransferSetupScreen: React.FC<
     prepareGlobalScan,
     prepareLocalScan,
     activeOperation,
+    activeResultTab,
+    setActiveResultTab,
+    openEpcDetail,
     toastMessage,
   } = useLocationTransfer();
 
@@ -97,6 +106,22 @@ export const LocationTransferSetupScreen: React.FC<
       .filter((s): s is NonNullable<typeof s> => Boolean(s));
   }, [localSelectedSkuIds, dataset.skus]);
 
+  const grouping = useMemo(() => {
+    if (!activeOperation) {
+      return groupP3RecordedEpcsBySku([], []);
+    }
+    return groupP3RecordedEpcsBySku(
+      activeOperation.recordedValidEpcs,
+      activeOperation.recordedInvalidEpcs
+    );
+  }, [activeOperation]);
+
+  const unscannedLocalSkus = useMemo(
+    () =>
+      computeP3UnscannedLocalSkus(dataset, localSelectedSkuIds, grouping),
+    [dataset, localSelectedSkuIds, grouping]
+  );
+
   const guardDestinationChange = (applyChange: () => void) => {
     if (activeOperation) {
       setPendingDestChange({ action: applyChange });
@@ -121,7 +146,7 @@ export const LocationTransferSetupScreen: React.FC<
   };
 
   const handleOpenQrScanner = () => {
-    onNavigate(P3_ROUTE_PATHS.QR_SCANNER);
+    guardDestinationChange(() => onNavigate(P3_ROUTE_PATHS.QR_SCANNER));
   };
 
   const handleStartGlobalScan = () => {
@@ -522,7 +547,49 @@ export const LocationTransferSetupScreen: React.FC<
             )}
           </div>
         </section>
+
+        {/* SECTION 6 (HUMAN_BA_P3_DESTINATION_RESULT_TABS_V1.0): Immediate 3-Tab EPC List upon Valid Destination Selection */}
+        {hasValidDestination && destinationLocationId && (
+          <>
+            <hr className="border-t border-[#E5E7EB]" />
+
+            <LocationTransferResultPanel
+              destinationKey={`${activeWarehouse.id}::${destinationLocationId}`}
+              grouping={grouping}
+              unscannedLocalSkus={unscannedLocalSkus}
+              activeTab={activeResultTab}
+              onTabChange={setActiveResultTab}
+              onOpenGroupDetail={(group) => {
+                openEpcDetail({
+                  skuKey: group.skuKey,
+                  mode: group.invalidCount > 0 ? 'INVALID' : 'VALID',
+                });
+                onNavigate(P3_ROUTE_PATHS.EPC_DETAIL);
+              }}
+              onStartLocalScan={handleStartLocalScan}
+              onRemoveLocalSku={removeLocalScanSku}
+            />
+
+            {activeOperation && <div className="h-[72px]" aria-hidden="true" />}
+          </>
+        )}
       </main>
+
+      {hasValidDestination && destinationLocationId && activeOperation && (
+        <GlobalFloatingActionMenu
+          actions={[
+            {
+              id: 'p3-setup-continue',
+              label: `Tiếp tục hoàn thành chuyển (${grouping.totalValidEpcCount} EPC hợp lệ)`,
+              icon: <CheckCircle2 className="w-[18px] h-[18px]" />,
+              onClick: () => onNavigate(P3_ROUTE_PATHS.RESULTS),
+              variant: 'primary',
+            },
+          ]}
+          hidden={Boolean(pendingDestChange)}
+          ariaLabel="Thao tác chuyển vị trí"
+        />
+      )}
 
       {/* Confirm destination change if an uncompleted result set exists (Section XII) */}
       <TransferConfirmationDialog

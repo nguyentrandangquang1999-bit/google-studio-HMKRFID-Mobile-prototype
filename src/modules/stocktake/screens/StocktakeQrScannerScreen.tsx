@@ -11,6 +11,7 @@ import {
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
 import { ResolvedLocationHierarchy } from '../../../domain/models/locationTransfer';
 import { LocationType } from '../../../domain/models/types';
@@ -354,23 +355,26 @@ export const StocktakeQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
             </p>
           </div>
         </section>
+        <div className="h-[72px]" aria-hidden="true" />
       </main>
 
-      {/* Sticky Footer: Lưu kết quả */}
-      <footer className="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-[440px] z-20 bg-white border-t border-[#E5E7EB] p-[16px]">
-        <button
-          type="button"
-          disabled={!scannedCandidate}
-          onClick={handleSaveResult}
-          className={`w-full min-h-[44px] px-[16px] py-[10px] rounded-[10px] text-[15px] font-semibold transition-colors ${
-            scannedCandidate
-              ? 'bg-[#030213] hover:bg-[#1E2939] text-white cursor-pointer'
-              : 'bg-[#D4D4D4] text-[#737373] cursor-not-allowed'
-          }`}
-        >
-          Lưu kết quả
-        </button>
-      </footer>
+      {/* R2.4 Global Floating Action Menu — Lưu kết quả */}
+      <GlobalFloatingActionMenu
+        actions={[
+          {
+            id: 'p5-qr-save-location',
+            label: 'Lưu kết quả',
+            icon: <CheckCircle2 className="w-[18px] h-[18px]" />,
+            onClick: handleSaveResult,
+            variant: 'primary',
+            disabled: !scannedCandidate,
+            disabledReason: !scannedCandidate
+              ? 'Vui lòng quét 1 vị trí hợp lệ trước khi lưu'
+              : undefined,
+          },
+        ]}
+        ariaLabel="Thao tác quét vị trí"
+      />
     </MobileAppShell>
   );
 };

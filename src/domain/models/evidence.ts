@@ -33,6 +33,7 @@ export interface AuditEvent {
     | 'EPC'
     | 'SKU_INVENTORY'
     | 'TRANSFER_DOCUMENT'
+    | 'TRANSFER_RECEIPT'
     | 'RECEIVING_DOCUMENT'
     | 'PACKING_LIST'
     | 'STOCKTAKE_DOCUMENT'

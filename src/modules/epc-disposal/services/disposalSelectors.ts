@@ -30,15 +30,26 @@ export function formatDisposalTimestamp(isoString: string | null | undefined): s
   return `${hh}:${mm} ${dd}/${mo}/${yyyy}`;
 }
 
+export type DisposalListStatusTab = 'ALL' | 'DRAFT' | 'COMPLETED' | 'CANCELLED';
+
+export interface FilteredDisposalListResult {
+  items: EpcDisposalDocument[];
+  allCount: number;
+  draftCount: number;
+  completedCount: number;
+  cancelledCount: number;
+}
+
 /**
  * Extracts and filters P7 disposal documents strictly scoped to creating warehouse
- * and searchable by actual documentCode (Section XIV).
+ * and searchable by actual documentCode (Section XIV + Phase 07 R2.5 status tab).
  */
 export function filterDisposalDocuments(
   allDocs: DocumentReference[],
   params: {
     activeWarehouseId: string;
     searchQuery: string;
+    statusTab?: DisposalListStatusTab;
   }
 ): EpcDisposalDocument[] {
   const scoped = allDocs
@@ -52,12 +63,65 @@ export function filterDisposalDocuments(
       )
     : scoped;
 
-  return matched.sort((a, b) => {
+  const statusTab = params.statusTab ?? 'ALL';
+  const filteredByStatus = matched.filter((doc) => {
+    if (statusTab === 'DRAFT') return doc.status === EpcDisposalStatus.DRAFT;
+    if (statusTab === 'COMPLETED')
+      return doc.status === EpcDisposalStatus.COMPLETED;
+    if (statusTab === 'CANCELLED')
+      return doc.status === EpcDisposalStatus.CANCELLED;
+    return true;
+  });
+
+  return filteredByStatus.sort((a, b) => {
     const timeDiff =
       new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
     if (timeDiff !== 0) return timeDiff;
     return b.documentCode.localeCompare(a.documentCode);
   });
+}
+
+export function filterDisposalDocumentsWithCounts(
+  allDocs: DocumentReference[],
+  params: {
+    activeWarehouseId: string;
+    searchQuery: string;
+    statusTab: DisposalListStatusTab;
+  }
+): FilteredDisposalListResult {
+  const allMatched = filterDisposalDocuments(allDocs, {
+    activeWarehouseId: params.activeWarehouseId,
+    searchQuery: params.searchQuery,
+    statusTab: 'ALL',
+  });
+  let draftCount = 0;
+  let completedCount = 0;
+  let cancelledCount = 0;
+  for (const doc of allMatched) {
+    if (doc.status === EpcDisposalStatus.DRAFT) draftCount += 1;
+    else if (doc.status === EpcDisposalStatus.COMPLETED) completedCount += 1;
+    else if (doc.status === EpcDisposalStatus.CANCELLED) cancelledCount += 1;
+  }
+  const items =
+    params.statusTab === 'ALL'
+      ? allMatched
+      : allMatched.filter((doc) => {
+          if (params.statusTab === 'DRAFT')
+            return doc.status === EpcDisposalStatus.DRAFT;
+          if (params.statusTab === 'COMPLETED')
+            return doc.status === EpcDisposalStatus.COMPLETED;
+          if (params.statusTab === 'CANCELLED')
+            return doc.status === EpcDisposalStatus.CANCELLED;
+          return true;
+        });
+
+  return {
+    items,
+    allCount: allMatched.length,
+    draftCount,
+    completedCount,
+    cancelledCount,
+  };
 }
 
 /**
@@ -79,7 +143,13 @@ export function groupDisposalLinesBySku(
 
   const groupMap = new Map<string, DisposalSkuGroup>();
 
-  for (const line of doc.acceptedEpcLines) {
+  const sourceLines =
+    doc.status === EpcDisposalStatus.CANCELLED &&
+    doc.cancellationSnapshot?.frozenData?.acceptedEpcLines
+      ? doc.cancellationSnapshot.frozenData.acceptedEpcLines
+      : doc.acceptedEpcLines;
+
+  for (const line of sourceLines) {
     const existing = groupMap.get(line.skuId);
     const ev = evidenceByEpcId.get(line.epcId);
 
@@ -134,6 +204,12 @@ export function getDocumentUniqueEpcCount(doc: EpcDisposalDocument): number {
     doc.finalDisposalEvidence.length > 0
   ) {
     return doc.finalDisposalEvidence.length;
+  }
+  if (
+    doc.status === EpcDisposalStatus.CANCELLED &&
+    doc.cancellationSnapshot?.frozenData?.acceptedEpcLines
+  ) {
+    return doc.cancellationSnapshot.frozenData.acceptedEpcLines.length;
   }
   return doc.acceptedEpcLines.length;
 }

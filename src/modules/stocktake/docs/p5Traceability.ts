@@ -409,3 +409,106 @@ export const P5_UNRESOLVED_PRODUCTION_RULES: readonly string[] = [
   '19. Final P5 Filter Sheet field list and sorting options.',
   '20. Downstream integration contract with discrepancy resolution modules (P7+ / ERP).',
 ];
+
+export interface P5HumanBaUxOverrideEntry {
+  requirementId: string;
+  authority: 'HUMAN_BA_P5_STOCKTAKE_UX_OVERRIDE_V1.0';
+  classification: 'HUMAN_BA_UX_OVERRIDE';
+  scope: string;
+  summary: string;
+}
+
+/**
+ * Phase 07 R2.3 (v2.0.3) Human BA UX Override Register.
+ * Strictly tagged HUMAN_BA_UX_OVERRIDE — zero fabricated Figma Node IDs.
+ * Preserves existing 35 Figma source nodes, 32 P5 prototype decisions, and 20 unresolved production rules untouched.
+ */
+export const P5_R23_STOCKTAKE_UX_OVERRIDE = {
+  overrideId: 'HUMAN_BA_P5_STOCKTAKE_UX_OVERRIDE_V1.0',
+  classification: 'HUMAN_BA_UX_OVERRIDE' as const,
+  version: '2.0.3',
+  reusedMasterVisualNodes: ['2695:196', '2695:253', '2695:339'] as const,
+  requirements: [
+    {
+      requirementId: 'P5-UX-001',
+      authority: 'HUMAN_BA_P5_STOCKTAKE_UX_OVERRIDE_V1.0',
+      classification: 'HUMAN_BA_UX_OVERRIDE',
+      scope: 'StocktakeEpcDetailScreen',
+      summary:
+        'Add canonical "Dự kiến" tab always positioned to the left of "Thực tế" across Cases A–F (Đủ, Thiếu, Dư, Dư Expected=0, Chưa quét, Mixed Discrepancy).',
+    },
+    {
+      requirementId: 'P5-UX-002',
+      authority: 'HUMAN_BA_P5_STOCKTAKE_UX_OVERRIDE_V1.0',
+      classification: 'HUMAN_BA_UX_OVERRIDE',
+      scope: 'StocktakeEpcDetailScreen',
+      summary:
+        'Source "Dự kiến" strictly from immutable Expected Inventory Snapshot (never live inventory for created/completed documents); preserve frozen historical evidence on Completed/Submitted views.',
+    },
+    {
+      requirementId: 'P5-UX-003',
+      authority: 'HUMAN_BA_P5_STOCKTAKE_UX_OVERRIDE_V1.0',
+      classification: 'HUMAN_BA_UX_OVERRIDE',
+      scope: 'StocktakeEpcDetailScreen',
+      summary:
+        'Distinguish unscanned location (Dự kiến + Thực tế only, no Thiếu tab) from scanned/confirmed 0-EPC result (Dự kiến + Thực tế + Thiếu) while preserving R2.2 Search/Copy/Sequence controls and zero checkboxes on comparison tabs.',
+    },
+    {
+      requirementId: 'P5-UX-004',
+      authority: 'HUMAN_BA_P5_STOCKTAKE_UX_OVERRIDE_V1.0',
+      classification: 'HUMAN_BA_UX_OVERRIDE',
+      scope: 'StocktakeCreateScreen',
+      summary:
+        'Hide 3-tab preview when no location is selected; show Chưa quét | Hợp lệ | Không hợp lệ immediately after selecting >= 1 leaf location via Dropdown or QR.',
+    },
+    {
+      requirementId: 'P5-UX-005',
+      authority: 'HUMAN_BA_P5_STOCKTAKE_UX_OVERRIDE_V1.0',
+      classification: 'HUMAN_BA_UX_OVERRIDE',
+      scope: 'StocktakeCreateScreen',
+      summary:
+        'Drive Create Stocktake preview from pure read-only live eligible ACTIVE RFID inventory (excluding Non-RFID and Temp/Returned stock) without creating document/snapshot prematurely.',
+    },
+    {
+      requirementId: 'P5-UX-006',
+      authority: 'HUMAN_BA_P5_STOCKTAKE_UX_OVERRIDE_V1.0',
+      classification: 'HUMAN_BA_UX_OVERRIDE',
+      scope: 'StocktakeCreateScreen',
+      summary:
+        'Display helper note "Dữ liệu dự kiến sẽ được chốt khi tạo phiếu." and capture Official Snapshot from live dataset when user taps "Tạo Phiếu".',
+    },
+    {
+      requirementId: 'P5-UX-007',
+      authority: 'HUMAN_BA_P5_STOCKTAKE_UX_OVERRIDE_V1.0',
+      classification: 'HUMAN_BA_UX_OVERRIDE',
+      scope: 'StocktakeCreateScreen & StocktakeDetailScreen',
+      summary:
+        'Support multi-location switching with explicit "Vị trí đang xem" scope so EPC lists never mix across distinct bins.',
+    },
+    {
+      requirementId: 'P5-UX-008',
+      authority: 'HUMAN_BA_P5_STOCKTAKE_UX_OVERRIDE_V1.0',
+      classification: 'HUMAN_BA_UX_OVERRIDE',
+      scope: 'StocktakeCreateScreen',
+      summary:
+        'Handle empty bin preview truthfully ("Không có EPC dự kiến tại vị trí này.") and hide 3-tab panel cleanly when all selected locations are removed.',
+    },
+    {
+      requirementId: 'P5-UX-009',
+      authority: 'HUMAN_BA_P5_STOCKTAKE_UX_OVERRIDE_V1.0',
+      classification: 'HUMAN_BA_UX_OVERRIDE',
+      scope: 'StocktakeDetailScreen',
+      summary:
+        'Render 3-tab "Danh sách SKU kiểm kê" section (Chưa quét | Hợp lệ | Không hợp lệ) below "Vị trí cần kiểm" driven by immutable Snapshot or persisted/working scan results.',
+    },
+    {
+      requirementId: 'P5-UX-010',
+      authority: 'HUMAN_BA_P5_STOCKTAKE_UX_OVERRIDE_V1.0',
+      classification: 'HUMAN_BA_UX_OVERRIDE',
+      scope: 'StocktakeDetailScreen & StocktakeEpcDetailScreen',
+      summary:
+        'Allow tapping any SKU card on Stocktake Detail (and Create Preview) to open unified SKU EPC Detail and return directly to the exact caller, location, and tab.',
+    },
+  ] as readonly P5HumanBaUxOverrideEntry[],
+} as const;
+

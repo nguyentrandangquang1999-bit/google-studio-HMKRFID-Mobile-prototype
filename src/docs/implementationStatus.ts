@@ -271,6 +271,138 @@ export const PHASE_07_BASELINE: PhaseBaselineDefinition = createPhaseBaseline(
 );
 
 /**
+ * Authoritative Current Baseline: PHASE_07_R2_2 (HMK RFID Mobile App v2.0.2).
+ * Builds directly on Phase 07 R2.1 (v2.0.1) with:
+ * - Global EPC List UX/UI Standardization (HUMAN_BA_GLOBAL_EPC_LIST_OVERRIDE_V1.0)
+ * - P3 Location Transfer Destination 3-Tab Enhancement (HUMAN_BA_P3_DESTINATION_RESULT_TABS_V1.0)
+ * Preserves 100% of FRS business rules, Notice 1626:14, and P6 DISABLED_CANCELLED status.
+ */
+export const PHASE_07_R2_2_BASELINE: PhaseBaselineDefinition =
+  createPhaseBaseline(
+    'PHASE_07_R2_2',
+    'Phase 07 R2.2 — Global EPC List UX/UI Standardization & P3 3-Tab Enhancement — v2.0.2',
+    {
+      P1: ModuleImplementationStatus.IMPLEMENTED,
+      P2: ModuleImplementationStatus.IMPLEMENTED,
+      P3: ModuleImplementationStatus.IMPLEMENTED,
+      P4: ModuleImplementationStatus.IMPLEMENTED,
+      P5: ModuleImplementationStatus.IMPLEMENTED,
+      P7: ModuleImplementationStatus.IMPLEMENTED,
+      P8: ModuleImplementationStatus.IMPLEMENTED,
+      P9: ModuleImplementationStatus.IMPLEMENTED,
+      P10: ModuleImplementationStatus.IMPLEMENTED,
+    }
+  );
+
+/**
+ * Authoritative Current Baseline: PHASE_07_R2_3 (HMK RFID Mobile App v2.0.3).
+ * Builds directly on Phase 07 R2.2 (v2.0.2) with targeted P5 Stocktake UX/UI enhancements:
+ * - Góp ý #1: Canonical "Dự kiến" tab alongside "Thực tế" / "Thiếu" / "Dư" in SKU EPC Detail (Cases A–F).
+ * - Góp ý #1.1: 3-Tab Result Section (Chưa quét | Hợp lệ | Không hợp lệ) on Create Stocktake (live read-only preview)
+ *   and Stocktake Detail (immutable Snapshot / persisted results).
+ * Authority: HUMAN_BA_P5_STOCKTAKE_UX_OVERRIDE_V1.0 (HUMAN_BA_UX_OVERRIDE).
+ * Preserves 100% of FRS rules, R2.0/R2.1/R2.2 safeguards, Notice 1626:14, and P6 DISABLED_CANCELLED status.
+ */
+export const PHASE_07_R2_3_BASELINE: PhaseBaselineDefinition =
+  createPhaseBaseline(
+    'PHASE_07_R2_3',
+    'Phase 07 R2.3 — P5 Stocktake Expected EPC Visibility & 3-Tab Result Sections — v2.0.3',
+    {
+      P1: ModuleImplementationStatus.IMPLEMENTED,
+      P2: ModuleImplementationStatus.IMPLEMENTED,
+      P3: ModuleImplementationStatus.IMPLEMENTED,
+      P4: ModuleImplementationStatus.IMPLEMENTED,
+      P5: ModuleImplementationStatus.IMPLEMENTED,
+      P7: ModuleImplementationStatus.IMPLEMENTED,
+      P8: ModuleImplementationStatus.IMPLEMENTED,
+      P9: ModuleImplementationStatus.IMPLEMENTED,
+      P10: ModuleImplementationStatus.IMPLEMENTED,
+    }
+  );
+
+/**
+ * Authoritative Current Baseline: PHASE_07_R2_4 (HMK RFID Mobile App v2.0.4).
+ * Builds directly on Phase 07 R2.3 (v2.0.3) with two global UX/UI enhancements:
+ * - Góp ý #2.1: Global Floating Action Menu (HUMAN_BA_GLOBAL_FLOATING_ACTION_MENU_V1.0)
+ *   consolidating bottom-page business action footers across all 9 implemented modules (P1–P5, P7–P10).
+ * - Góp ý #2.2: QR-Assisted EPC Search (HUMAN_BA_QR_ASSISTED_EPC_SEARCH_V1.0)
+ *   adding read-only exact-match QR EPC lookup (`EPC_LIST_SEARCH`) beside every individual EPC list search bar.
+ * Preserves 100% of FRS rules, R2.0/R2.1/R2.2/R2.3 safeguards, Notice 1626:14, and P6 DISABLED_CANCELLED status.
+ */
+export const PHASE_07_R2_4_BASELINE: PhaseBaselineDefinition =
+  createPhaseBaseline(
+    'PHASE_07_R2_4',
+    'Phase 07 R2.4 — Global Floating Action Menu & QR-Assisted EPC Search — v2.0.4',
+    {
+      P1: ModuleImplementationStatus.IMPLEMENTED,
+      P2: ModuleImplementationStatus.IMPLEMENTED,
+      P3: ModuleImplementationStatus.IMPLEMENTED,
+      P4: ModuleImplementationStatus.IMPLEMENTED,
+      P5: ModuleImplementationStatus.IMPLEMENTED,
+      P7: ModuleImplementationStatus.IMPLEMENTED,
+      P8: ModuleImplementationStatus.IMPLEMENTED,
+      P9: ModuleImplementationStatus.IMPLEMENTED,
+      P10: ModuleImplementationStatus.IMPLEMENTED,
+    }
+  );
+
+/**
+ * Authoritative Current Baseline: PHASE_07_R2_5 (HMK RFID Mobile App v2.0.5 — ZIP V18).
+ * Builds directly on Phase 07 R2.4 (v2.0.4) with:
+ * - Requirement A: Bulk Remove Valid EPC (HUMAN_BA_VALID_EPC_BULK_REMOVAL_V1.0) across P1, P2, P5, P7, P8/P9, P10
+ *   and Bounded Prototype Policy P8/P9 current-cycle receipt revocation (BOUNDED_PROTOTYPE_POLICY_P8_RECEIPT_REVOCATION_V1.0).
+ * - Requirement B: Draft Document Cancellation DRAFT -> CANCELLED (HUMAN_BA_DRAFT_DOCUMENT_CANCELLATION_V1.0)
+ *   across P1, P2 (receiving attempt archive only via BOUNDED_PROTOTYPE_POLICY_P2_RECEIVING_ATTEMPT_ARCHIVE_V1.0),
+ *   P5, P7, P10 (PN only), with permanently frozen cancellation snapshots, "Đã hủy" status filters, and strictly read-only detail screens.
+ * Preserves 100% of FRS rules, R2.0–R2.4 safeguards, Notice 1626:14, and P6 DISABLED_CANCELLED status.
+ */
+export const PHASE_07_R2_5_BASELINE: PhaseBaselineDefinition =
+  createPhaseBaseline(
+    'PHASE_07_R2_5',
+    'Phase 07 R2.5 — Bulk Remove Valid EPC & Draft Document Cancellation — v2.0.5 (ZIP V18)',
+    {
+      P1: ModuleImplementationStatus.IMPLEMENTED,
+      P2: ModuleImplementationStatus.IMPLEMENTED,
+      P3: ModuleImplementationStatus.IMPLEMENTED,
+      P4: ModuleImplementationStatus.IMPLEMENTED,
+      P5: ModuleImplementationStatus.IMPLEMENTED,
+      P7: ModuleImplementationStatus.IMPLEMENTED,
+      P8: ModuleImplementationStatus.IMPLEMENTED,
+      P9: ModuleImplementationStatus.IMPLEMENTED,
+      P10: ModuleImplementationStatus.IMPLEMENTED,
+    }
+  );
+
+/**
+ * Authoritative Current Baseline: PHASE_07_R2_6 (HMK RFID Mobile App v2.0.6).
+ * Builds directly on Phase 07 R2.5 (v2.0.5) with strictly bounded scope:
+ * - R26-F01: Atomic latest-working cancellation snapshots + STALE_CONFIRMATION guard (P1/P2/P5/P7/P10).
+ * - R26-F02: Immutable cancelled P10 document & SKU historical snapshot + legacy fallback.
+ * - R26-F03: Complete P2 cancelled attempt 4-bucket EPC history + dual historical/live source status.
+ * - R26-F04: P2 Non-RFID Save Draft, Reopen Draft (unset vs explicit zero), and Cancel Draft.
+ * - GÓP Ý #5: Global EPC & SKU Sort & Filter across P1, P2, P3, P5, P7, P8/P9, P10.
+ * - GÓP Ý #8: Compact inline Save Indicator & Durable Local Draft Recovery with explicit Restore/Discard.
+ * Explicitly excludes Góp ý #4 (Sticky Summary Bar), #6 (Quét bổ sung theo SKU), and #7 (Scan Feedback Standardization).
+ * Preserves 100% of FRS rules, R2.0–R2.5 safeguards, Notice 1626:14, zero <footer>, and P6 DISABLED_CANCELLED.
+ */
+export const PHASE_07_R2_6_BASELINE: PhaseBaselineDefinition =
+  createPhaseBaseline(
+    'PHASE_07_R2_6',
+    'Phase 07 R2.6 — Final UX Polish & Cancellation Integrity — v2.0.6',
+    {
+      P1: ModuleImplementationStatus.IMPLEMENTED,
+      P2: ModuleImplementationStatus.IMPLEMENTED,
+      P3: ModuleImplementationStatus.IMPLEMENTED,
+      P4: ModuleImplementationStatus.IMPLEMENTED,
+      P5: ModuleImplementationStatus.IMPLEMENTED,
+      P7: ModuleImplementationStatus.IMPLEMENTED,
+      P8: ModuleImplementationStatus.IMPLEMENTED,
+      P9: ModuleImplementationStatus.IMPLEMENTED,
+      P10: ModuleImplementationStatus.IMPLEMENTED,
+    }
+  );
+
+/**
  * A. Permanent Foundation Invariants (Finding F06).
  * Must remain true across Phase 01 and all future incremental phases (P1–P10).
  * Uses isolated in-memory test instances so actual user persisted data is never mutated.

@@ -112,8 +112,10 @@ export function buildBatchCompletionPlanSignature(
       ? reopenHistory[reopenHistory.length - 1].reopenId
       : 'NONE';
 
+  const revocationCount = batch.receiptRevocationHistory?.length ?? 0;
+
   return [
-    `BATCH:${batch.id}|${batch.documentCode}|WH:${batch.warehouseId}|STATUS:${batch.status}|REV:${revision}|HIST:${batch.completionHistory.length}:${latestCompletionId}|REOPENS:${reopenHistory.length}:${latestReopenId}`,
+    `BATCH:${batch.id}|${batch.documentCode}|WH:${batch.warehouseId}|STATUS:${batch.status}|REV:${revision}|HIST:${batch.completionHistory.length}:${latestCompletionId}|REOPENS:${reopenHistory.length}:${latestReopenId}|REVS:${revocationCount}`,
     `INTEGRITY:${integrityKey}`,
     `COUNTS:EXP=${plan.expectedCount},CONF=${plan.confirmedCount},UNREC=${plan.unreceivedCount},CANCEL=${plan.newlyCancellableCount}`,
     `CONFIRMED:${confirmedIds}`,
@@ -564,8 +566,11 @@ export function completeEpcBatch(
         }));
 
       // Frozen valid confirmation evidence for Completed Read-Only Detail (1251:1411) & P9 handoff
+      // Bind only to active (non-revoked) confirmation entries
       const validByTagId = new Map(
-        live.recordedValidResults.map((r) => [r.tagId, r])
+        live.recordedValidResults
+          .filter((r) => !r.revokedByOperationId)
+          .map((r) => [r.tagId, r])
       );
       const confirmedEvidence = plan.confirmedMemberships.map((m) => {
         const existingRec = validByTagId.get(m.tagId);

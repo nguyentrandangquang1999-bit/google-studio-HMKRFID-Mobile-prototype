@@ -20,8 +20,8 @@ export const TransferEpcResultTabs: React.FC<TransferEpcResultTabsProps> = ({
   onTabChange,
   validCount,
   invalidCount,
-  validLabel = 'Quét hợp lệ',
-  invalidLabel = 'Quét không hợp lệ',
+  validLabel = 'Hợp lệ',
+  invalidLabel = 'Không hợp lệ',
 }) => {
   return (
     <div

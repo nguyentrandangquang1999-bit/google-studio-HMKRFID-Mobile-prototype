@@ -8,6 +8,7 @@ import React, {
   useState,
 } from 'react';
 import {
+  CancelledReceivingAttemptRecord,
   EMPTY_RECEIVING_FILTERS,
   isTransferDocument,
   P2RecordedEpc,
@@ -17,6 +18,16 @@ import {
   TransferStatus,
 } from '../../../domain/models/transfer';
 import { SharedDomainDataset } from '../../../domain/models/types';
+import {
+  clearRecoveryCheckpoint,
+  clearRecoveryCheckpointByKey,
+  DraftRecoveryCheckpoint,
+  DraftSaveIndicatorStatus,
+  evaluateRecoveryCompatibility,
+  loadRecoveryCheckpoint,
+  RecoveryCompatibilityResult,
+  saveRecoveryCheckpoint,
+} from '../../../services/recovery/draftRecoveryService';
 import { mockDomainRepository } from '../../../services/repositories/mockRepository';
 import { useActorPermission } from '../../../state/auth/ActorPermissionContext';
 import { useWarehouseContext } from '../../../state/warehouse/WarehouseContext';
@@ -32,10 +43,14 @@ import {
   ReceivingResultTabKey,
 } from '../services/receivingSelectors';
 import {
+  CancelReceivingDraftResult,
+  cancelTransferReceivingDraft,
   commitP2ScanRecordBatch,
   completeNonRfidReceipt,
   completeRfidReceipt,
   ReceivingMutationResult,
+  removeValidEpcsFromReceivingWorking,
+  saveNonRfidReceiptProgress,
   saveRfidReceiptProgress,
 } from '../services/transferInboundService';
 
@@ -53,6 +68,7 @@ export interface WorkingReceiptSession {
   recordedUnexpectedEligibleEpcs: P2RecordedEpc[];
   recordedInvalidEpcs: P2RecordedEpc[];
   nonRfidQuantityInputs: Record<string, string>;
+  baseUpdatedAt: string;
   isDirty: boolean;
 }
 
@@ -74,6 +90,7 @@ export interface ReceivingWorkflowContextValue {
 
   selectedTransferId: string | null;
   selectedTransfer: TransferDocument | null;
+  selectedCancelledAttempt: CancelledReceivingAttemptRecord | null;
   workingReceipt: WorkingReceiptSession | null;
   activeResultTab: ReceivingResultTabKey;
   setActiveResultTab: (tab: ReceivingResultTabKey) => void;
@@ -106,6 +123,8 @@ export interface ReceivingWorkflowContextValue {
   showToast: (msg: string) => void;
 
   openReceipt: (transferId: string) => boolean;
+  openCancelledAttempt: (attempt: CancelledReceivingAttemptRecord) => void;
+  clearCancelledAttempt: () => void;
   discardWorkingReceipt: () => void;
   recordScannedEpcBatch: (rawEpcCodes: string[]) => {
     success: boolean;
@@ -117,16 +136,37 @@ export interface ReceivingWorkflowContextValue {
     errorMessage?: string;
   };
   removeInvalidEpcs: (epcCodes: string[]) => void;
+  removeValidEpcs: (epcCodes: string[]) => number;
   setNonRfidQuantityInput: (skuId: string, rawValue: string) => void;
   openEpcDetail: (selection: ReceivingEpcDetailSelection) => void;
   closeEpcDetail: () => void;
 
   saveProgress: () => ReceivingMutationResult;
+  saveNonRfidProgress: () => ReceivingMutationResult;
+  cancelReceivingDraft: (options?: {
+    reviewedPayloadSignature?: string;
+    expectedBaseUpdatedAt?: string;
+  }) => CancelReceivingDraftResult;
   completeRfid: (options?: {
     shortageConfirmed?: boolean;
     reviewedShortageSignature?: string;
   }) => ReceivingMutationResult;
   completeNonRfid: () => ReceivingMutationResult;
+  // Phase 07 R2.6 (Góp ý #8) — Save Indicator & Durable Draft Recovery
+  saveIndicatorState: {
+    status: DraftSaveIndicatorStatus;
+    lastBusinessSavedAt: string | null;
+    recoverySavedAt: string | null;
+    errorMessage: string | null;
+  };
+  pendingRecovery: {
+    checkpoint: DraftRecoveryCheckpoint<WorkingReceiptSession>;
+    compatibility: RecoveryCompatibilityResult;
+  } | null;
+  restorePendingRecovery: () => boolean;
+  discardPendingRecovery: () => void;
+  dismissRecoveryDialog: () => void;
+  retrySaveRecovery: () => void;
 }
 
 const ReceivingWorkflowContext = createContext<
@@ -159,6 +199,8 @@ export const ReceivingWorkflowProvider: React.FC<{
   const [selectedTransferId, setSelectedTransferId] = useState<string | null>(
     null
   );
+  const [selectedCancelledAttempt, setSelectedCancelledAttempt] =
+    useState<CancelledReceivingAttemptRecord | null>(null);
   const [workingReceipt, setWorkingReceipt] =
     useState<WorkingReceiptSession | null>(null);
   const [activeResultTab, setActiveResultTab] =
@@ -177,6 +219,14 @@ export const ReceivingWorkflowProvider: React.FC<{
     useState<string>('Race Condition');
   const [pendingNavigationGuard, setPendingNavigationGuard] =
     useState<PendingReceivingNavigationGuard | null>(null);
+  const [recoverySavedAt, setRecoverySavedAt] = useState<string | null>(null);
+  const [recoverySaveError, setRecoverySaveError] = useState<string | null>(
+    null
+  );
+  const [pendingRecovery, setPendingRecovery] = useState<{
+    checkpoint: DraftRecoveryCheckpoint<WorkingReceiptSession>;
+    compatibility: RecoveryCompatibilityResult;
+  } | null>(null);
 
   // Synchronous authoritative guard refs prevent stale closure re-triggers on same-tick navigation (P2-F02, P2-F03)
   const hasDirtyReceiptRef = useRef<boolean>(false);
@@ -269,6 +319,7 @@ export const ReceivingWorkflowProvider: React.FC<{
     hasDirtyReceiptRef.current = false;
     hasPendingScanAttemptRef.current = false;
     setSelectedTransferId(null);
+    setSelectedCancelledAttempt(null);
     setWorkingReceipt(null);
     setEpcDetailSelection(null);
     setHasPendingScanAttemptState(false);
@@ -277,7 +328,66 @@ export const ReceivingWorkflowProvider: React.FC<{
     setListSearchQuery('');
     setListStatusTab('ALL');
     setAppliedFilters(EMPTY_RECEIVING_FILTERS);
+    setRecoverySavedAt(null);
+    setRecoverySaveError(null);
+    setPendingRecovery(null);
   }, [activeWarehouseId]);
+
+  const persistWorkingReceiptRecovery = useCallback(
+    (session: WorkingReceiptSession | null) => {
+      if (!session || !session.isDirty || !activeWarehouseId) return;
+      const snap = mockDomainRepository.getSnapshot();
+      const doc = snap.transferDocuments.find(
+        (d) => d.id === session.transferId && isTransferDocument(d)
+      ) as TransferDocument | undefined;
+      const autoFixIds = (snap.autoFixOperations ?? [])
+        .filter((op) => op.moduleId === 'P2')
+        .map((op) => op.autoFixId);
+      const res = saveRecoveryCheckpoint<WorkingReceiptSession>({
+        moduleId: 'P2',
+        actorId: activeActor.actorId,
+        warehouseId: activeWarehouseId,
+        documentId: session.transferId,
+        workingSessionId: session.operationId,
+        sourceDocumentId: session.transferId,
+        documentCode: doc ? getReceiptCodeForTransfer(doc) : session.transferId,
+        baseDocumentRevision: session.baseUpdatedAt,
+        receivingType: doc?.goodsType ?? null,
+        recordedWorkingPayload: session,
+        referencedCommittedOperationIds: autoFixIds,
+        lastBusinessSavedAt: doc?.receipt?.updatedAt ?? null,
+      });
+      if (res.ok && res.checkpoint) {
+        setRecoverySavedAt(res.checkpoint.recoverySavedAt);
+        setRecoverySaveError(null);
+      } else {
+        setRecoverySaveError(
+          res.error ?? 'Không thể lưu dữ liệu khôi phục trên thiết bị.'
+        );
+      }
+    },
+    [activeActor.actorId, activeWarehouseId]
+  );
+
+  useEffect(() => {
+    if (workingReceipt?.isDirty) {
+      persistWorkingReceiptRecovery(workingReceipt);
+    }
+  }, [workingReceipt, persistWorkingReceiptRecovery]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !workingReceipt?.isDirty) return;
+    const flush = () => persistWorkingReceiptRecovery(workingReceipt);
+    const onVis = () => {
+      if (document.visibilityState === 'hidden') flush();
+    };
+    window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.removeEventListener('pagehide', flush);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [workingReceipt, persistWorkingReceiptRecovery]);
 
   const inboundTransfers = useMemo<TransferDocument[]>(() => {
     if (!activeWarehouseId) return [];
@@ -288,6 +398,7 @@ export const ReceivingWorkflowProvider: React.FC<{
           doc.destinationWarehouseId === activeWarehouseId &&
           doc.transferOrigin !== 'AUTO_CORRECTION' &&
           doc.status !== TransferStatus.DRAFT &&
+          doc.status !== TransferStatus.CANCELLED &&
           doc.handoff !== null
       );
   }, [dataset.transferDocuments, activeWarehouseId]);
@@ -341,6 +452,7 @@ export const ReceivingWorkflowProvider: React.FC<{
 
       hasDirtyReceiptRef.current = false;
       hasPendingScanAttemptRef.current = false;
+      setSelectedCancelledAttempt(null);
       setSelectedTransferId(doc.id);
       setEpcDetailSelection(null);
       setHasPendingScanAttemptState(false);
@@ -370,9 +482,20 @@ export const ReceivingWorkflowProvider: React.FC<{
           const savedLine = existingReceipt?.nonRfidActualLines.find(
             (a) => a.skuId === line.skuId
           );
-          const initialQty =
-            savedLine?.actualQuantity ?? line.dispatchedQuantity;
-          nonRfidInputs[line.skuId] = String(initialQty);
+          if (savedLine) {
+            if (savedLine.explicitlyEntered === false) {
+              nonRfidInputs[line.skuId] = '';
+            } else {
+              const savedQty =
+                savedLine.actualQuantityValue !== undefined &&
+                savedLine.actualQuantityValue !== null
+                  ? savedLine.actualQuantityValue
+                  : savedLine.actualQuantity;
+              nonRfidInputs[line.skuId] = String(savedQty);
+            }
+          } else {
+            nonRfidInputs[line.skuId] = String(line.dispatchedQuantity);
+          }
         }
       }
 
@@ -384,6 +507,7 @@ export const ReceivingWorkflowProvider: React.FC<{
         recordedUnexpectedEligibleEpcs: restoredUnexpected,
         recordedInvalidEpcs: restoredInvalid,
         nonRfidQuantityInputs: nonRfidInputs,
+        baseUpdatedAt: doc.updatedAt,
         isDirty: false,
       });
 
@@ -400,20 +524,79 @@ export const ReceivingWorkflowProvider: React.FC<{
         setActiveResultTab('UNSCANNED');
       }
 
+      setRecoverySavedAt(null);
+      setRecoverySaveError(null);
+      const loaded = loadRecoveryCheckpoint<WorkingReceiptSession>({
+        actorId: activeActor.actorId,
+        warehouseId: activeWarehouseId,
+        moduleId: 'P2',
+        documentId: doc.id,
+      });
+      if (loaded.checkpoint) {
+        const committedOps = (snap.autoFixOperations ?? []).map(
+          (l) => l.autoFixId
+        );
+        const compatibility = evaluateRecoveryCompatibility(loaded.checkpoint, {
+          activeActorId: activeActor.actorId,
+          activeWarehouseId,
+          liveDocumentStatus: doc.status,
+          terminalStatuses: ['COMPLETED', 'CANCELLED'],
+          liveBaseDocumentRevision: doc.updatedAt,
+          committedOperationIds: committedOps,
+        });
+        setPendingRecovery({
+          checkpoint: loaded.checkpoint,
+          compatibility,
+        });
+      } else {
+        setPendingRecovery(null);
+      }
+
       return true;
     },
-    [activeWarehouseId, showToast]
+    [activeActor.actorId, activeWarehouseId, showToast]
   );
 
+  const openCancelledAttempt = useCallback(
+    (attempt: CancelledReceivingAttemptRecord) => {
+      hasDirtyReceiptRef.current = false;
+      hasPendingScanAttemptRef.current = false;
+      setSelectedCancelledAttempt(attempt);
+      setSelectedTransferId(attempt.transferId);
+      setWorkingReceipt(null);
+      setEpcDetailSelection(null);
+      setHasPendingScanAttemptState(false);
+      setPendingCompletionSuccess(null);
+    },
+    []
+  );
+
+  const clearCancelledAttempt = useCallback(() => {
+    setSelectedCancelledAttempt(null);
+  }, []);
+
   const discardWorkingReceipt = useCallback(() => {
+    if (workingReceipt && activeWarehouseId) {
+      clearRecoveryCheckpoint({
+        actorId: activeActor.actorId,
+        warehouseId: activeWarehouseId,
+        moduleId: 'P2',
+        documentId: workingReceipt.transferId,
+        workingSessionId: workingReceipt.operationId,
+      });
+    }
+    setRecoverySavedAt(null);
+    setRecoverySaveError(null);
+    setPendingRecovery(null);
     hasDirtyReceiptRef.current = false;
     hasPendingScanAttemptRef.current = false;
     setWorkingReceipt(null);
     setSelectedTransferId(null);
+    setSelectedCancelledAttempt(null);
     setEpcDetailSelection(null);
     setHasPendingScanAttemptState(false);
     setPendingCompletionSuccess(null);
-  }, []);
+  }, [workingReceipt, activeWarehouseId, activeActor.actorId]);
 
   const dismissCompletionSuccess = useCallback(() => {
     hasDirtyReceiptRef.current = false;
@@ -525,6 +708,31 @@ export const ReceivingWorkflowProvider: React.FC<{
     });
   }, []);
 
+  const removeValidEpcs = useCallback(
+    (epcCodes: string[]): number => {
+      if (!workingReceipt || epcCodes.length === 0) return 0;
+      const { recordedValidEpcs: nextValidEpcs, removedCount } =
+        removeValidEpcsFromReceivingWorking(
+          workingReceipt.recordedValidEpcs,
+          epcCodes
+        );
+      if (removedCount > 0) {
+        hasDirtyReceiptRef.current = true;
+        setWorkingReceipt((prev) =>
+          prev
+            ? {
+                ...prev,
+                recordedValidEpcs: nextValidEpcs,
+                isDirty: true,
+              }
+            : null
+        );
+      }
+      return removedCount;
+    },
+    [workingReceipt]
+  );
+
   const setNonRfidQuantityInput = useCallback(
     (skuId: string, rawValue: string) => {
       hasDirtyReceiptRef.current = true;
@@ -580,6 +788,16 @@ export const ReceivingWorkflowProvider: React.FC<{
       });
 
       if (result.success) {
+        clearRecoveryCheckpoint({
+          actorId: activeActor.actorId,
+          warehouseId: activeWarehouseId,
+          moduleId: 'P2',
+          documentId: workingReceipt.transferId,
+          workingSessionId: workingReceipt.operationId,
+        });
+        setRecoverySavedAt(null);
+        setRecoverySaveError(null);
+        setPendingRecovery(null);
         // Synchronously clear live guard refs BEFORE caller invokes onNavigate(LIST) (P2-F02)
         hasDirtyReceiptRef.current = false;
         hasPendingScanAttemptRef.current = false;
@@ -595,6 +813,126 @@ export const ReceivingWorkflowProvider: React.FC<{
       setIsMutating(false);
     }
   }, [workingReceipt, activeWarehouseId, isMutating, activeActor]);
+
+  const saveNonRfidProgress = useCallback((): ReceivingMutationResult => {
+    if (!workingReceipt || !activeWarehouseId) {
+      return {
+        success: false,
+        errorCode: 'TRANSFER_NOT_FOUND',
+        errorMessage: 'Không có phiên nhận hàng Non-RFID để lưu tạm.',
+      };
+    }
+    if (isMutating) {
+      return {
+        success: false,
+        errorCode: 'TRANSACTION_FAILED',
+        errorMessage: 'Đang xử lý giao dịch khác, vui lòng đợi.',
+      };
+    }
+
+    setIsMutating(true);
+    try {
+      const result = saveNonRfidReceiptProgress(mockDomainRepository, {
+        transferId: workingReceipt.transferId,
+        activeWarehouseId,
+        actualQuantitiesBySkuId: workingReceipt.nonRfidQuantityInputs,
+        actor: activeActor,
+      });
+
+      if (result.success && result.document) {
+        clearRecoveryCheckpoint({
+          actorId: activeActor.actorId,
+          warehouseId: activeWarehouseId,
+          moduleId: 'P2',
+          documentId: workingReceipt.transferId,
+          workingSessionId: workingReceipt.operationId,
+        });
+        setRecoverySavedAt(null);
+        setRecoverySaveError(null);
+        setPendingRecovery(null);
+        hasDirtyReceiptRef.current = false;
+        hasPendingScanAttemptRef.current = false;
+        setWorkingReceipt((prev) =>
+          prev
+            ? {
+                ...prev,
+                baseUpdatedAt: result.document!.updatedAt,
+                isDirty: false,
+              }
+            : null
+        );
+        setPendingNavigationGuard(null);
+      }
+
+      return result;
+    } finally {
+      setIsMutating(false);
+    }
+  }, [workingReceipt, activeWarehouseId, isMutating, activeActor]);
+
+  const cancelReceivingDraft = useCallback(
+    (options?: {
+      reviewedPayloadSignature?: string;
+      expectedBaseUpdatedAt?: string;
+    }): CancelReceivingDraftResult => {
+      if (!workingReceipt || !activeWarehouseId) {
+        return {
+          success: false,
+          errorCode: 'NOT_FOUND',
+          message: 'Không có phiên nhận hàng tạm để hủy.',
+        };
+      }
+      if (isMutating) {
+        return {
+          success: false,
+          errorCode: 'PERSISTENCE_FAILED',
+          message: 'Đang xử lý giao dịch khác, vui lòng đợi.',
+        };
+      }
+
+      setIsMutating(true);
+      try {
+        const result = cancelTransferReceivingDraft(mockDomainRepository, {
+          transferId: workingReceipt.transferId,
+          activeWarehouseId,
+          actor: activeActor,
+          workingPayload: {
+            recordedValidEpcs: workingReceipt.recordedValidEpcs,
+            recordedUnexpectedEligibleEpcs:
+              workingReceipt.recordedUnexpectedEligibleEpcs,
+            recordedInvalidEpcs: workingReceipt.recordedInvalidEpcs,
+            nonRfidQuantityInputs: workingReceipt.nonRfidQuantityInputs,
+            expectedBaseUpdatedAt:
+              options?.expectedBaseUpdatedAt ?? workingReceipt.baseUpdatedAt,
+          },
+          reviewedPayloadSignature: options?.reviewedPayloadSignature,
+        });
+        if (result.success && result.cancelledAttempt) {
+          clearRecoveryCheckpoint({
+            actorId: activeActor.actorId,
+            warehouseId: activeWarehouseId,
+            moduleId: 'P2',
+            documentId: workingReceipt.transferId,
+            workingSessionId: workingReceipt.operationId,
+          });
+          setRecoverySavedAt(null);
+          setRecoverySaveError(null);
+          setPendingRecovery(null);
+          hasDirtyReceiptRef.current = false;
+          hasPendingScanAttemptRef.current = false;
+          setWorkingReceipt(null);
+          setSelectedCancelledAttempt(result.cancelledAttempt);
+          setEpcDetailSelection(null);
+          setHasPendingScanAttemptState(false);
+          setPendingNavigationGuard(null);
+        }
+        return result;
+      } finally {
+        setIsMutating(false);
+      }
+    },
+    [workingReceipt, activeWarehouseId, isMutating, activeActor]
+  );
 
   const completeRfid = useCallback(
     (options?: {
@@ -643,6 +981,16 @@ export const ReceivingWorkflowProvider: React.FC<{
         });
 
         if (result.success && result.document) {
+          clearRecoveryCheckpoint({
+            actorId: activeActor.actorId,
+            warehouseId: activeWarehouseId,
+            moduleId: 'P2',
+            documentId: workingReceipt.transferId,
+            workingSessionId: workingReceipt.operationId,
+          });
+          setRecoverySavedAt(null);
+          setRecoverySaveError(null);
+          setPendingRecovery(null);
           hasDirtyReceiptRef.current = false;
           hasPendingScanAttemptRef.current = false;
           const snap = mockDomainRepository.getSnapshot();
@@ -739,6 +1087,16 @@ export const ReceivingWorkflowProvider: React.FC<{
       });
 
       if (result.success && result.document) {
+        clearRecoveryCheckpoint({
+          actorId: activeActor.actorId,
+          warehouseId: activeWarehouseId,
+          moduleId: 'P2',
+          documentId: workingReceipt.transferId,
+          workingSessionId: workingReceipt.operationId,
+        });
+        setRecoverySavedAt(null);
+        setRecoverySaveError(null);
+        setPendingRecovery(null);
         hasDirtyReceiptRef.current = false;
         hasPendingScanAttemptRef.current = false;
         const snap = mockDomainRepository.getSnapshot();
@@ -777,6 +1135,57 @@ export const ReceivingWorkflowProvider: React.FC<{
     activeActor,
   ]);
 
+  const restorePendingRecovery = useCallback((): boolean => {
+    if (!pendingRecovery || !pendingRecovery.compatibility.compatible) {
+      return false;
+    }
+    const restored = pendingRecovery.checkpoint.recordedWorkingPayload;
+    hasDirtyReceiptRef.current = true;
+    setWorkingReceipt({ ...restored, isDirty: true });
+    setRecoverySavedAt(pendingRecovery.checkpoint.recoverySavedAt);
+    setRecoverySaveError(null);
+    setPendingRecovery(null);
+    showToast('Đã khôi phục dữ liệu nhận hàng chưa lưu từ thiết bị.');
+    return true;
+  }, [pendingRecovery, showToast]);
+
+  const discardPendingRecovery = useCallback(() => {
+    if (!pendingRecovery) return;
+    clearRecoveryCheckpointByKey(pendingRecovery.checkpoint.recoveryId);
+    setPendingRecovery(null);
+    setRecoverySavedAt(null);
+    setRecoverySaveError(null);
+    showToast('Đã bỏ dữ liệu khôi phục trên thiết bị.');
+  }, [pendingRecovery, showToast]);
+
+  const dismissRecoveryDialog = useCallback(() => {
+    setPendingRecovery(null);
+  }, []);
+
+  const retrySaveRecovery = useCallback(() => {
+    persistWorkingReceiptRecovery(workingReceipt);
+  }, [persistWorkingReceiptRecovery, workingReceipt]);
+
+  const saveIndicatorState = useMemo(() => {
+    const lastBusinessSavedAt = selectedTransfer?.receipt?.updatedAt ?? null;
+    let status: DraftSaveIndicatorStatus = 'UNSAVED';
+    if (recoverySaveError) {
+      status = 'RECOVERY_FAILED';
+    } else if (workingReceipt?.isDirty) {
+      status = recoverySavedAt ? 'UNSAVED_WITH_RECOVERY' : 'UNSAVED';
+    } else if (lastBusinessSavedAt) {
+      status = 'SAVED_DRAFT';
+    } else if (recoverySavedAt) {
+      status = 'LOCAL_RECOVERY_SAVED';
+    }
+    return {
+      status,
+      lastBusinessSavedAt,
+      recoverySavedAt,
+      errorMessage: recoverySaveError,
+    };
+  }, [selectedTransfer, workingReceipt, recoverySavedAt, recoverySaveError]);
+
   const value = useMemo<ReceivingWorkflowContextValue>(
     () => ({
       dataset,
@@ -790,6 +1199,7 @@ export const ReceivingWorkflowProvider: React.FC<{
       resetFilters,
       selectedTransferId,
       selectedTransfer,
+      selectedCancelledAttempt,
       workingReceipt,
       activeResultTab,
       setActiveResultTab,
@@ -810,15 +1220,26 @@ export const ReceivingWorkflowProvider: React.FC<{
       toastMessage,
       showToast,
       openReceipt,
+      openCancelledAttempt,
+      clearCancelledAttempt,
       discardWorkingReceipt,
       recordScannedEpcBatch,
       removeInvalidEpcs,
+      removeValidEpcs,
       setNonRfidQuantityInput,
       openEpcDetail,
       closeEpcDetail,
       saveProgress,
+      saveNonRfidProgress,
+      cancelReceivingDraft,
       completeRfid,
       completeNonRfid,
+      saveIndicatorState,
+      pendingRecovery,
+      restorePendingRecovery,
+      discardPendingRecovery,
+      dismissRecoveryDialog,
+      retrySaveRecovery,
     }),
     [
       dataset,
@@ -829,6 +1250,7 @@ export const ReceivingWorkflowProvider: React.FC<{
       resetFilters,
       selectedTransferId,
       selectedTransfer,
+      selectedCancelledAttempt,
       workingReceipt,
       activeResultTab,
       epcDetailSelection,
@@ -846,15 +1268,26 @@ export const ReceivingWorkflowProvider: React.FC<{
       toastMessage,
       showToast,
       openReceipt,
+      openCancelledAttempt,
+      clearCancelledAttempt,
       discardWorkingReceipt,
       recordScannedEpcBatch,
       removeInvalidEpcs,
+      removeValidEpcs,
       setNonRfidQuantityInput,
       openEpcDetail,
       closeEpcDetail,
       saveProgress,
+      saveNonRfidProgress,
+      cancelReceivingDraft,
       completeRfid,
       completeNonRfid,
+      saveIndicatorState,
+      pendingRecovery,
+      restorePendingRecovery,
+      discardPendingRecovery,
+      dismissRecoveryDialog,
+      retrySaveRecovery,
     ]
   );
 

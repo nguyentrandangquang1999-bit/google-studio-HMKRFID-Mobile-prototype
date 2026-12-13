@@ -39,7 +39,9 @@ export const SupplierReceivingStatusBadge: React.FC<{
   const styleClass =
     status === SupplierReceivingStatus.COMPLETED
       ? 'bg-[#DCFCE7] text-[#008236] border-[#B9F8CF]'
-      : 'bg-[#FEF9C2] text-[#894B00] border-[#FFF085]';
+      : status === SupplierReceivingStatus.CANCELLED
+        ? 'bg-[#FEF2F2] text-[#C10007] border-[#FECACA]'
+        : 'bg-[#FEF9C2] text-[#894B00] border-[#FFF085]';
 
   return (
     <span

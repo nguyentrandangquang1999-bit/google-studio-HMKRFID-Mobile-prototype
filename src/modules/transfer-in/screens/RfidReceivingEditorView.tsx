@@ -2,8 +2,31 @@ import { AlertTriangle, CheckCircle2, ScanLine } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AppRoutePath } from '../../../app/RouteRegistry';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import {
+  CompactSaveIndicator,
+  DraftRecoveryDialog,
+} from '../../../components/shared/DraftRecoveryControls';
+import {
+  DraftCancellationConfirmationDialog,
+  EpcSearchEmptyState,
+} from '../../../components/shared/EpcListStandardControls';
+import {
+  SkuListSearchFilterBar,
+  SkuSortFilterSheet,
+  useScopedSkuPresentation,
+} from '../../../components/shared/EpcSortFilterControls';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
-import { TransferDocument } from '../../../domain/models/transfer';
+import {
+  TransferDocument,
+  TransferReceivingProgressStatus,
+} from '../../../domain/models/transfer';
+import {
+  buildPresentationScopeKey,
+  processSkuListPresentation,
+  SKU_SORT_LABELS,
+  SkuFilterTag,
+  SkuSortKey,
+} from '../../../services/utils/epcSortFilterUtils';
 import { TransferConfirmationDialog } from '../../transfer-out/components/TransferConfirmationDialog';
 import { ReceivingActionFooter } from '../components/ReceivingActionFooter';
 import { ReceivingDetailMetadata } from '../components/ReceivingDetailMetadata';
@@ -20,7 +43,10 @@ import {
   getReceiptCodeForTransfer,
   ReceivingSkuGroup,
 } from '../services/receivingSelectors';
-import { evaluateRfidReceiptEligibilityAgainstDataset } from '../services/transferInboundService';
+import {
+  buildP2CancellationReviewSignature,
+  evaluateRfidReceiptEligibilityAgainstDataset,
+} from '../services/transferInboundService';
 import { useReceivingWorkflow } from '../state/ReceivingWorkflowContext';
 
 export interface RfidReceivingEditorViewProps {
@@ -50,13 +76,24 @@ export const RfidReceivingEditorView: React.FC<
     setControlledFailureReason,
     openEpcDetail,
     saveProgress,
+    cancelReceivingDraft,
     completeRfid,
     showToast,
     toastMessage,
+    saveIndicatorState,
+    pendingRecovery,
+    restorePendingRecovery,
+    discardPendingRecovery,
+    dismissRecoveryDialog,
+    retrySaveRecovery,
   } = useReceivingWorkflow();
 
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [shortageConfirmOpen, setShortageConfirmOpen] = useState(false);
+  const [cancelDraftOpen, setCancelDraftOpen] = useState(false);
+  const [cancelReviewSignature, setCancelReviewSignature] = useState<
+    string | null
+  >(null);
   const [completingLoading, setCompletingLoading] = useState(false);
   const [failureReason, setFailureReason] = useState<string | null>(null);
   const [recoveredFromFailure, setRecoveredFromFailure] = useState(false);
@@ -92,6 +129,65 @@ export const RfidReceivingEditorView: React.FC<
       ),
     [dispatchedEpcs, recordedValidEpcs, recordedInvalidEpcs]
   );
+
+  const skuScopeKey = buildPresentationScopeKey({
+    moduleId: 'P2_RFID_EDITOR_SKU',
+    warehouseId: activeWarehouseId,
+    documentId: transfer.id,
+    tabId: activeResultTab,
+  });
+  const skuPresentation = useScopedSkuPresentation(skuScopeKey);
+  const [skuFilterSheetOpen, setSkuFilterSheetOpen] = useState(false);
+
+  const currentTabGroups =
+    activeResultTab === 'UNSCANNED'
+      ? grouped.unscannedGroups
+      : activeResultTab === 'VALID'
+        ? grouped.validGroups
+        : grouped.invalidGroups;
+
+  const presentedGroups = useMemo(
+    () =>
+      processSkuListPresentation({
+        items: currentTabGroups,
+        descriptor: {
+          getId: (g) => g.skuKey,
+          getSkuCode: (g) => g.skuCode,
+          getProductName: (g) => g.skuName,
+          getExpectedCount: (g) => g.expectedCount,
+          getValidCount: (g) => g.validCount,
+          getInvalidCount: (g) => g.invalidCount,
+          getUnscannedCount: (g) => g.missingCount,
+          getMissingCount: (g) => g.missingCount,
+        },
+        searchQuery: skuPresentation.searchQuery,
+        sortKey: skuPresentation.sortKey,
+        filters: skuPresentation.filters,
+      }),
+    [
+      currentTabGroups,
+      skuPresentation.searchQuery,
+      skuPresentation.sortKey,
+      skuPresentation.filters,
+    ]
+  );
+
+  const skuSortOptions: Array<{ key: SkuSortKey; label: string }> = [
+    { key: 'DEFAULT', label: SKU_SORT_LABELS.DEFAULT },
+    { key: 'SKU_ASC', label: SKU_SORT_LABELS.SKU_ASC },
+    { key: 'SKU_DESC', label: SKU_SORT_LABELS.SKU_DESC },
+    { key: 'NAME_ASC', label: SKU_SORT_LABELS.NAME_ASC },
+    { key: 'DISCREPANCY_DESC', label: SKU_SORT_LABELS.DISCREPANCY_DESC },
+    { key: 'UNSCANNED_DESC', label: SKU_SORT_LABELS.UNSCANNED_DESC },
+    { key: 'VALID_DESC', label: SKU_SORT_LABELS.VALID_DESC },
+    { key: 'INVALID_DESC', label: SKU_SORT_LABELS.INVALID_DESC },
+  ];
+  const skuFilterTags: SkuFilterTag[] =
+    activeResultTab === 'INVALID'
+      ? ['HAS_INVALID', 'SHORTAGE']
+      : activeResultTab === 'UNSCANNED'
+        ? ['HAS_UNSCANNED', 'SHORTAGE']
+        : ['MATCHED', 'SHORTAGE'];
 
   const eligibility = useMemo(
     () =>
@@ -147,6 +243,12 @@ export const RfidReceivingEditorView: React.FC<
     }
   };
 
+  const hasPersistedReceivingDraft = Boolean(
+    transfer.receipt &&
+      (transfer.receipt.progressStatus === TransferReceivingProgressStatus.SAVED ||
+        transfer.receipt.progressStatus === TransferReceivingProgressStatus.IN_PROGRESS)
+  );
+
   const handleSaveProgress = () => {
     const result = saveProgress();
     if (!result.success) {
@@ -155,6 +257,37 @@ export const RfidReceivingEditorView: React.FC<
     }
     showToast(`Đã lưu tạm tiến độ ${getReceiptCodeForTransfer(transfer)}`);
     onNavigate(P2_ROUTE_PATHS.LIST);
+  };
+
+  const handleOpenCancelDraft = () => {
+    if (!workingReceipt) return;
+    const sig = buildP2CancellationReviewSignature({
+      transferId: transfer.id,
+      baseUpdatedAt: workingReceipt.baseUpdatedAt,
+      recordedValidEpcs: workingReceipt.recordedValidEpcs,
+      recordedUnexpectedEligibleEpcs:
+        workingReceipt.recordedUnexpectedEligibleEpcs,
+      recordedInvalidEpcs: workingReceipt.recordedInvalidEpcs,
+      nonRfidActualLines: [],
+    });
+    setCancelReviewSignature(sig);
+    setCancelDraftOpen(true);
+  };
+
+  const handleConfirmCancelDraft = () => {
+    if (isMutating || completingLoading) return;
+    setCancelDraftOpen(false);
+    const result = cancelReceivingDraft({
+      reviewedPayloadSignature: cancelReviewSignature ?? undefined,
+      expectedBaseUpdatedAt: workingReceipt?.baseUpdatedAt,
+    });
+    if (!result.success) {
+      showToast(result.message ?? 'Không thể hủy phiếu nhận tạm.');
+      return;
+    }
+    showToast(
+      `Đã hủy phiếu nhận tạm ${result.cancelledAttempt?.receiptCode ?? ''} (phiếu chuyển vẫn giữ trạng thái Đang đi).`
+    );
   };
 
   const [reviewedShortageSig, setReviewedShortageSig] = useState<
@@ -230,6 +363,17 @@ export const RfidReceivingEditorView: React.FC<
           receivedAt={transfer.receivedAt}
         />
 
+        {/* Góp ý #8 Compact Save Indicator */}
+        <div className="px-[16px] pt-[10px]">
+          <CompactSaveIndicator
+            status={saveIndicatorState.status}
+            lastBusinessSavedAt={saveIndicatorState.lastBusinessSavedAt}
+            recoverySavedAt={saveIndicatorState.recoverySavedAt}
+            errorMessage={saveIndicatorState.errorMessage}
+            onRetryRecoverySave={retrySaveRecovery}
+          />
+        </div>
+
         {/* Global Scan Section (Updated 29/04 Master UI) */}
         <section className="bg-white border-b border-[#E5E7EB] px-[16px] py-[16px]">
           <h2 className="text-[15px] font-semibold text-[#101828]">
@@ -265,6 +409,19 @@ export const RfidReceivingEditorView: React.FC<
           />
 
           <div className="px-[16px] py-[14px] space-y-[12px] flex-1">
+            {currentTabGroups.length > 0 && (
+              <SkuListSearchFilterBar
+                value={skuPresentation.searchQuery}
+                onChange={skuPresentation.setSearchQuery}
+                totalCount={presentedGroups.totalCount}
+                visibleCount={presentedGroups.visibleCount}
+                activeSortFilterCount={skuPresentation.activeSortFilterCount}
+                activeSortKey={skuPresentation.sortKey}
+                onOpenSortFilter={() => setSkuFilterSheetOpen(true)}
+                onResetSortFilter={skuPresentation.resetSortAndFilters}
+              />
+            )}
+
             {activeResultTab === 'UNSCANNED' && (
               <>
                 {grouped.unscannedGroups.length === 0 ? (
@@ -277,8 +434,15 @@ export const RfidReceivingEditorView: React.FC<
                       Không còn EPC chưa quét
                     </p>
                   </div>
+                ) : presentedGroups.visibleItems.length === 0 ? (
+                  <EpcSearchEmptyState
+                    onClearSearch={() => {
+                      skuPresentation.clearSearch();
+                      skuPresentation.resetSortAndFilters();
+                    }}
+                  />
                 ) : (
-                  grouped.unscannedGroups.map((group) => (
+                  presentedGroups.visibleItems.map((group) => (
                     <ReceivingGroupedSkuCard key={group.skuKey} group={group} />
                   ))
                 )}
@@ -296,8 +460,15 @@ export const RfidReceivingEditorView: React.FC<
                       Nhấn &quot;Quét chung&quot; để bắt đầu bạn nha!
                     </p>
                   </div>
+                ) : presentedGroups.visibleItems.length === 0 ? (
+                  <EpcSearchEmptyState
+                    onClearSearch={() => {
+                      skuPresentation.clearSearch();
+                      skuPresentation.resetSortAndFilters();
+                    }}
+                  />
                 ) : (
-                  grouped.validGroups.map((group) => (
+                  presentedGroups.visibleItems.map((group) => (
                     <ReceivingGroupedSkuCard
                       key={group.skuKey}
                       group={group}
@@ -329,8 +500,15 @@ export const RfidReceivingEditorView: React.FC<
                       Không có EPC không hợp lệ
                     </p>
                   </div>
+                ) : presentedGroups.visibleItems.length === 0 ? (
+                  <EpcSearchEmptyState
+                    onClearSearch={() => {
+                      skuPresentation.clearSearch();
+                      skuPresentation.resetSortAndFilters();
+                    }}
+                  />
                 ) : (
-                  grouped.invalidGroups.map((group) => (
+                  presentedGroups.visibleItems.map((group) => (
                     <ReceivingGroupedSkuCard
                       key={group.skuKey}
                       group={group}
@@ -371,15 +549,56 @@ export const RfidReceivingEditorView: React.FC<
             </details>
           </div>
         </section>
+        <div className="h-[72px]" aria-hidden="true" />
       </main>
 
-      {/* Sticky 2-button Updated Footer (Lưu tạm + Hoàn thành) */}
+      {/* R2.4 & R2.5 Global Floating Action Menu */}
       <ReceivingActionFooter
         canComplete={canCompleteOrConfirmShortage}
         isBusy={isMutating || completingLoading}
         blockingHelperText={blockingHelper}
         onSaveDraft={handleSaveProgress}
         onComplete={handleRequestComplete}
+        canCancelDraft={hasPersistedReceivingDraft}
+        onCancelDraft={handleOpenCancelDraft}
+        hidden={
+          confirmOpen ||
+          shortageConfirmOpen ||
+          cancelDraftOpen ||
+          completingLoading ||
+          failureReason !== null ||
+          skuFilterSheetOpen ||
+          Boolean(pendingRecovery)
+        }
+      />
+
+      <DraftRecoveryDialog
+        open={Boolean(pendingRecovery)}
+        checkpoint={pendingRecovery?.checkpoint ?? null}
+        compatibility={pendingRecovery?.compatibility ?? null}
+        onRestore={restorePendingRecovery}
+        onConfirmDiscard={discardPendingRecovery}
+        onCloseKeepRecovery={dismissRecoveryDialog}
+      />
+
+      <SkuSortFilterSheet
+        open={skuFilterSheetOpen}
+        onClose={() => setSkuFilterSheetOpen(false)}
+        sortOptions={skuSortOptions}
+        availableFilterTags={skuFilterTags}
+        appliedSortKey={skuPresentation.sortKey}
+        appliedFilters={skuPresentation.filters}
+        onApply={skuPresentation.applySortAndFilters}
+      />
+
+      <DraftCancellationConfirmationDialog
+        open={cancelDraftOpen}
+        documentCode={getReceiptCodeForTransfer(transfer)}
+        documentLabel="phiếu nhận hàng tạm"
+        impactDescription="Chỉ hủy phiên nhận hàng tạm hiện tại và lưu vào lịch sử Đã hủy. Phiếu chuyển kho đi vẫn giữ nguyên trạng thái Đang đi để tạo lượt nhận mới. Không đánh dấu EPC mất (LOST) và không cộng tồn kho đích."
+        onCancel={() => setCancelDraftOpen(false)}
+        onConfirm={handleConfirmCancelDraft}
+        isSubmitting={isMutating}
       />
 
       {/* Dialogs */}

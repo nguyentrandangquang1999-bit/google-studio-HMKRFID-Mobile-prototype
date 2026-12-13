@@ -18,6 +18,16 @@ import {
   isEpcDisposalDocument,
 } from '../../../domain/models/epcDisposal';
 import { SharedDomainDataset } from '../../../domain/models/types';
+import {
+  clearRecoveryCheckpoint,
+  clearRecoveryCheckpointByKey,
+  DraftRecoveryCheckpoint,
+  DraftSaveIndicatorStatus,
+  evaluateRecoveryCompatibility,
+  loadRecoveryCheckpoint,
+  RecoveryCompatibilityResult,
+  saveRecoveryCheckpoint,
+} from '../../../services/recovery/draftRecoveryService';
 import { mockDomainRepository } from '../../../services/repositories/mockRepository';
 import { useActorPermission } from '../../../state/auth/ActorPermissionContext';
 import { useWarehouseContext } from '../../../state/warehouse/WarehouseContext';
@@ -28,12 +38,18 @@ import {
   CompleteDisposalResult,
 } from '../services/disposalCompletionService';
 import {
+  BulkRemoveDisposalDraftResult,
+  cancelDisposalDraft,
+  CancelDisposalDraftResult,
   createDisposalDraftFromScan,
   CreateDisposalDraftResult,
+  P7CancellationWorkingPayload,
   removeEpcFromDisposalDraft,
+  removeEpcsFromDisposalDraft,
   updateDisposalDraftReason,
   UpdateDisposalDraftResult,
 } from '../services/disposalDraftService';
+import { DisposalListStatusTab } from '../services/disposalSelectors';
 import { P7NavigationGuardKind } from '../services/disposalNavigationGuard';
 
 export interface P7PendingNavigationGuard {
@@ -51,6 +67,8 @@ interface EpcDisposalContextValue {
   disposalDocuments: EpcDisposalDocument[];
   listSearchQuery: string;
   setListSearchQuery: (q: string) => void;
+  listStatusTab: DisposalListStatusTab;
+  setListStatusTab: (tab: DisposalListStatusTab) => void;
   createReasonDraft: P7CreateReasonDraft;
   setCreateReasonCode: (code: DisposalReasonCode | null) => void;
   saveCreateCustomReason: (text: string) => { success: boolean; error?: string };
@@ -70,10 +88,22 @@ interface EpcDisposalContextValue {
     customReason?: string | null
   ) => UpdateDisposalDraftResult;
   removeEpcFromActiveDraft: (epcId: string) => UpdateDisposalDraftResult;
+  removeEpcsFromActiveDraft: (
+    epcIds: string[],
+    options?: {
+      expectedSelectionSignature?: string;
+      strictSelectionValidation?: boolean;
+    }
+  ) => BulkRemoveDisposalDraftResult;
   completeActiveDisposal: (params?: {
     reviewedStateSignature?: string;
     simulateFailure?: boolean;
   }) => CompleteDisposalResult;
+  cancelActiveDisposalDraft: (options?: {
+    workingPayload?: P7CancellationWorkingPayload;
+    reviewedPayloadSignature?: string;
+    expectedBaseUpdatedAt?: string;
+  }) => CancelDisposalDraftResult;
   simulateNextCompletionFailure: boolean;
   setSimulateNextCompletionFailure: (next: boolean) => void;
   hasPendingScanAttempt: boolean;
@@ -93,6 +123,27 @@ interface EpcDisposalContextValue {
   toastMessage: string | null;
   showToast: (msg: string) => void;
   clearToast: () => void;
+  // Phase 07 R2.6 (Góp ý #8) — Save Indicator & Local Recovery
+  saveIndicatorState: {
+    status: DraftSaveIndicatorStatus;
+    lastBusinessSavedAt: string | null;
+    recoverySavedAt: string | null;
+    errorMessage: string | null;
+  };
+  pendingRecovery: {
+    checkpoint: DraftRecoveryCheckpoint<{
+      reasonCode: DisposalReasonCode | null;
+      customReasonText: string;
+    }>;
+    compatibility: RecoveryCompatibilityResult;
+  } | null;
+  saveDraftReasonRecovery: (payload: {
+    reasonCode: DisposalReasonCode | null;
+    customReasonText: string;
+  }) => void;
+  clearActiveDraftReasonRecovery: () => void;
+  discardPendingRecovery: () => void;
+  dismissRecoveryDialog: () => void;
 }
 
 const EpcDisposalContext = createContext<EpcDisposalContextValue | null>(null);
@@ -106,6 +157,8 @@ export const EpcDisposalProvider: React.FC<{ children: React.ReactNode }> = ({
     mockDomainRepository.getSnapshot()
   );
   const [listSearchQuery, setListSearchQuery] = useState('');
+  const [listStatusTab, setListStatusTab] =
+    useState<DisposalListStatusTab>('ALL');
   const [createReasonDraft, setCreateReasonDraft] =
     useState<P7CreateReasonDraft>({
       reasonCode: null,
@@ -126,6 +179,17 @@ export const EpcDisposalProvider: React.FC<{ children: React.ReactNode }> = ({
   const [pendingNavigationGuard, setPendingNavigationGuard] =
     useState<P7PendingNavigationGuard | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [recoverySavedAt, setRecoverySavedAt] = useState<string | null>(null);
+  const [recoverySaveError, setRecoverySaveError] = useState<string | null>(
+    null
+  );
+  const [pendingRecovery, setPendingRecovery] = useState<{
+    checkpoint: DraftRecoveryCheckpoint<{
+      reasonCode: DisposalReasonCode | null;
+      customReasonText: string;
+    }>;
+    compatibility: RecoveryCompatibilityResult;
+  } | null>(null);
 
   // Ensure shared fixtures are available non-destructively (never resets existing persisted state)
   useEffect(() => {
@@ -146,6 +210,7 @@ export const EpcDisposalProvider: React.FC<{ children: React.ReactNode }> = ({
     if (prevWarehouseIdRef.current !== nextId) {
       prevWarehouseIdRef.current = nextId;
       setListSearchQuery('');
+      setListStatusTab('ALL');
       setCreateReasonDraft({ reasonCode: null, savedCustomReason: null });
       setActiveDocumentId(null);
       setSelectedSkuId(null);
@@ -154,6 +219,9 @@ export const EpcDisposalProvider: React.FC<{ children: React.ReactNode }> = ({
       setHasPendingScanAttemptState(false);
       setHasUnsavedCustomReasonState(false);
       setPendingNavigationGuard(null);
+      setRecoverySavedAt(null);
+      setRecoverySaveError(null);
+      setPendingRecovery(null);
     }
   }, [activeWarehouse?.id]);
 
@@ -253,9 +321,34 @@ export const EpcDisposalProvider: React.FC<{ children: React.ReactNode }> = ({
       setSelectedSkuId(null);
       unsavedCustomReasonRef.current = false;
       setHasUnsavedCustomReasonState(false);
+      setRecoverySavedAt(null);
+      setRecoverySaveError(null);
+      const loaded = loadRecoveryCheckpoint<{
+        reasonCode: DisposalReasonCode | null;
+        customReasonText: string;
+      }>({
+        actorId: activeActor.actorId,
+        warehouseId: activeWarehouse.id,
+        moduleId: 'P7',
+        documentId: latest.id,
+      });
+      if (loaded.checkpoint) {
+        const compatibility = evaluateRecoveryCompatibility(loaded.checkpoint, {
+          activeActorId: activeActor.actorId,
+          activeWarehouseId: activeWarehouse.id,
+          liveDocumentStatus: latest.status,
+          liveBaseDocumentRevision: latest.updatedAt,
+        });
+        setPendingRecovery({
+          checkpoint: loaded.checkpoint,
+          compatibility,
+        });
+      } else {
+        setPendingRecovery(null);
+      }
       return latest;
     },
-    [activeWarehouse]
+    [activeActor.actorId, activeWarehouse]
   );
 
   const recordScanIntoNewDraft = useCallback(
@@ -316,6 +409,15 @@ export const EpcDisposalProvider: React.FC<{ children: React.ReactNode }> = ({
         actor: activeActor,
       });
       if (res.success) {
+        clearRecoveryCheckpoint({
+          actorId: activeActor.actorId,
+          warehouseId: activeWarehouse.id,
+          moduleId: 'P7',
+          documentId: activeDocumentId,
+        });
+        setRecoverySavedAt(null);
+        setRecoverySaveError(null);
+        setPendingRecovery(null);
         unsavedCustomReasonRef.current = false;
         setHasUnsavedCustomReasonState(false);
       }
@@ -336,6 +438,33 @@ export const EpcDisposalProvider: React.FC<{ children: React.ReactNode }> = ({
         disposalId: activeDocumentId,
         activeWarehouseId: activeWarehouse.id,
         epcId,
+        actor: activeActor,
+      });
+    },
+    [activeWarehouse, activeDocumentId, activeActor]
+  );
+
+  const removeEpcsFromActiveDraft = useCallback(
+    (
+      epcIds: string[],
+      options?: {
+        expectedSelectionSignature?: string;
+        strictSelectionValidation?: boolean;
+      }
+    ): BulkRemoveDisposalDraftResult => {
+      if (!activeWarehouse || !activeDocumentId) {
+        return {
+          success: false,
+          removedCount: 0,
+          errorMessage: 'Không tìm thấy phiếu xuất hủy đang mở.',
+        };
+      }
+      return removeEpcsFromDisposalDraft(mockDomainRepository, {
+        disposalId: activeDocumentId,
+        activeWarehouseId: activeWarehouse.id,
+        epcIds,
+        expectedSelectionSignature: options?.expectedSelectionSignature,
+        strictSelectionValidation: options?.strictSelectionValidation,
         actor: activeActor,
       });
     },
@@ -371,6 +500,15 @@ export const EpcDisposalProvider: React.FC<{ children: React.ReactNode }> = ({
         actor: activeActor,
       });
       if (res.success) {
+        clearRecoveryCheckpoint({
+          actorId: activeActor.actorId,
+          warehouseId: activeWarehouse.id,
+          moduleId: 'P7',
+          documentId: activeDocumentId,
+        });
+        setRecoverySavedAt(null);
+        setRecoverySaveError(null);
+        setPendingRecovery(null);
         unsavedCustomReasonRef.current = false;
         setHasUnsavedCustomReasonState(false);
       }
@@ -379,12 +517,137 @@ export const EpcDisposalProvider: React.FC<{ children: React.ReactNode }> = ({
     [activeWarehouse, activeDocumentId, simulateNextCompletionFailure, activeActor]
   );
 
+  const cancelActiveDisposalDraft = useCallback(
+    (options?: {
+      workingPayload?: P7CancellationWorkingPayload;
+      reviewedPayloadSignature?: string;
+      expectedBaseUpdatedAt?: string;
+    }): CancelDisposalDraftResult => {
+      if (!activeWarehouse || !activeDocumentId) {
+        return {
+          success: false,
+          errorCode: 'NOT_FOUND',
+          message: 'Không tìm thấy phiếu xuất hủy đang mở để hủy.',
+        };
+      }
+      const res = cancelDisposalDraft(mockDomainRepository, {
+        disposalId: activeDocumentId,
+        activeWarehouseId: activeWarehouse.id,
+        actor: activeActor,
+        workingPayload: {
+          ...(options?.workingPayload ?? {}),
+          expectedBaseUpdatedAt:
+            options?.expectedBaseUpdatedAt ??
+            options?.workingPayload?.expectedBaseUpdatedAt ??
+            activeDocument?.updatedAt,
+        },
+        reviewedPayloadSignature: options?.reviewedPayloadSignature,
+      });
+      if (res.success) {
+        clearRecoveryCheckpoint({
+          actorId: activeActor.actorId,
+          warehouseId: activeWarehouse.id,
+          moduleId: 'P7',
+          documentId: activeDocumentId,
+        });
+        setRecoverySavedAt(null);
+        setRecoverySaveError(null);
+        setPendingRecovery(null);
+        unsavedCustomReasonRef.current = false;
+        setHasUnsavedCustomReasonState(false);
+      }
+      return res;
+    },
+    [activeActor, activeDocument?.updatedAt, activeDocumentId, activeWarehouse]
+  );
+
+  const saveDraftReasonRecovery = useCallback(
+    (payload: {
+      reasonCode: DisposalReasonCode | null;
+      customReasonText: string;
+    }) => {
+      if (!activeWarehouse || !activeDocument) return;
+      const res = saveRecoveryCheckpoint({
+        moduleId: 'P7',
+        actorId: activeActor.actorId,
+        warehouseId: activeWarehouse.id,
+        documentId: activeDocument.id,
+        workingSessionId: activeDocument.id,
+        documentCode: activeDocument.documentCode,
+        baseDocumentRevision: activeDocument.updatedAt,
+        recordedWorkingPayload: payload,
+        lastBusinessSavedAt: activeDocument.updatedAt,
+      });
+      if (res.ok && res.checkpoint) {
+        setRecoverySavedAt(res.checkpoint.recoverySavedAt);
+        setRecoverySaveError(null);
+      } else {
+        setRecoverySaveError(
+          res.error ?? 'Không thể lưu dữ liệu khôi phục trên thiết bị.'
+        );
+      }
+    },
+    [activeActor.actorId, activeDocument, activeWarehouse]
+  );
+
+  const clearActiveDraftReasonRecovery = useCallback(() => {
+    if (!activeWarehouse || !activeDocumentId) return;
+    clearRecoveryCheckpoint({
+      actorId: activeActor.actorId,
+      warehouseId: activeWarehouse.id,
+      moduleId: 'P7',
+      documentId: activeDocumentId,
+    });
+    setRecoverySavedAt(null);
+    setRecoverySaveError(null);
+    setPendingRecovery(null);
+  }, [activeActor.actorId, activeDocumentId, activeWarehouse]);
+
+  const discardPendingRecovery = useCallback(() => {
+    if (!pendingRecovery) return;
+    clearRecoveryCheckpointByKey(pendingRecovery.checkpoint.recoveryId);
+    setPendingRecovery(null);
+    setRecoverySavedAt(null);
+    setRecoverySaveError(null);
+  }, [pendingRecovery]);
+
+  const dismissRecoveryDialog = useCallback(() => {
+    setPendingRecovery(null);
+  }, []);
+
+  const saveIndicatorState = useMemo(() => {
+    const lastBusinessSavedAt = activeDocument?.updatedAt ?? null;
+    let status: DraftSaveIndicatorStatus = 'SAVED_DRAFT';
+    if (recoverySaveError) {
+      status = 'RECOVERY_FAILED';
+    } else if (hasUnsavedCustomReason) {
+      status = recoverySavedAt ? 'UNSAVED_WITH_RECOVERY' : 'UNSAVED';
+    } else if (lastBusinessSavedAt) {
+      status = 'SAVED_DRAFT';
+    } else {
+      status = 'UNSAVED';
+    }
+    return {
+      status,
+      lastBusinessSavedAt,
+      recoverySavedAt,
+      errorMessage: recoverySaveError,
+    };
+  }, [
+    activeDocument?.updatedAt,
+    hasUnsavedCustomReason,
+    recoverySavedAt,
+    recoverySaveError,
+  ]);
+
   const value = useMemo<EpcDisposalContextValue>(
     () => ({
       dataset,
       disposalDocuments,
       listSearchQuery,
       setListSearchQuery,
+      listStatusTab,
+      setListStatusTab,
       createReasonDraft,
       setCreateReasonCode,
       saveCreateCustomReason,
@@ -397,7 +660,9 @@ export const EpcDisposalProvider: React.FC<{ children: React.ReactNode }> = ({
       recordScanIntoNewDraft,
       updateActiveDraftReason,
       removeEpcFromActiveDraft,
+      removeEpcsFromActiveDraft,
       completeActiveDisposal,
+      cancelActiveDisposalDraft,
       simulateNextCompletionFailure,
       setSimulateNextCompletionFailure,
       hasPendingScanAttempt,
@@ -411,11 +676,18 @@ export const EpcDisposalProvider: React.FC<{ children: React.ReactNode }> = ({
       toastMessage,
       showToast,
       clearToast,
+      saveIndicatorState,
+      pendingRecovery,
+      saveDraftReasonRecovery,
+      clearActiveDraftReasonRecovery,
+      discardPendingRecovery,
+      dismissRecoveryDialog,
     }),
     [
       dataset,
       disposalDocuments,
       listSearchQuery,
+      listStatusTab,
       createReasonDraft,
       setCreateReasonCode,
       saveCreateCustomReason,
@@ -427,7 +699,9 @@ export const EpcDisposalProvider: React.FC<{ children: React.ReactNode }> = ({
       recordScanIntoNewDraft,
       updateActiveDraftReason,
       removeEpcFromActiveDraft,
+      removeEpcsFromActiveDraft,
       completeActiveDisposal,
+      cancelActiveDisposalDraft,
       simulateNextCompletionFailure,
       hasPendingScanAttempt,
       setHasPendingScanAttempt,
@@ -440,6 +714,12 @@ export const EpcDisposalProvider: React.FC<{ children: React.ReactNode }> = ({
       toastMessage,
       showToast,
       clearToast,
+      saveIndicatorState,
+      pendingRecovery,
+      saveDraftReasonRecovery,
+      clearActiveDraftReasonRecovery,
+      discardPendingRecovery,
+      dismissRecoveryDialog,
     ]
   );
 

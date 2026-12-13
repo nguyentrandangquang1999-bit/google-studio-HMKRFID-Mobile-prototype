@@ -101,6 +101,7 @@ export const StocktakeListScreen: React.FC<ModuleRouteRendererProps> = ({
     { key: 'ALL', label: 'Tất cả', count: filtered.allCount },
     { key: 'DRAFT', label: 'Tạm', count: filtered.draftCount },
     { key: 'CONFIRMED', label: 'Đã xác nhận', count: filtered.confirmedCount },
+    { key: 'CANCELLED', label: 'Đã hủy', count: filtered.cancelledCount },
   ];
 
   const sourceNodeId =
@@ -185,8 +186,11 @@ export const StocktakeListScreen: React.FC<ModuleRouteRendererProps> = ({
           </div>
         )}
 
-        {/* Status Tabs: Tất cả / Tạm / Đã xác nhận */}
-        <div role="tablist" className="grid grid-cols-3 px-[8px]">
+        {/* Status Tabs: Tất cả / Tạm / Đã xác nhận / Đã hủy */}
+        <div
+          role="tablist"
+          className="flex items-center overflow-x-auto px-[8px] gap-[4px]"
+        >
           {statusTabs.map((tab) => {
             const isActive = listStatusTab === tab.key;
             return (
@@ -196,7 +200,7 @@ export const StocktakeListScreen: React.FC<ModuleRouteRendererProps> = ({
                 role="tab"
                 aria-selected={isActive}
                 onClick={() => setListStatusTab(tab.key)}
-                className={`relative py-[10px] px-[4px] text-[13px] font-medium flex items-center justify-center gap-[4px] whitespace-nowrap transition-colors cursor-pointer ${
+                className={`relative shrink-0 flex-1 py-[10px] px-[8px] text-[13px] font-medium flex items-center justify-center gap-[4px] whitespace-nowrap transition-colors cursor-pointer ${
                   isActive
                     ? 'text-[#155DFC] font-semibold'
                     : 'text-[#6A7282] hover:text-[#101828]'
@@ -209,7 +213,7 @@ export const StocktakeListScreen: React.FC<ModuleRouteRendererProps> = ({
                 {isActive && (
                   <span
                     aria-hidden="true"
-                    className="absolute bottom-0 left-[8px] right-[8px] h-[2px] bg-[#155DFC] rounded-full"
+                    className="absolute bottom-0 left-[6px] right-[6px] h-[2px] bg-[#155DFC] rounded-full"
                   />
                 )}
               </button>

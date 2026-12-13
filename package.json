@@ -1,7 +1,7 @@
 {
   "name": "react-example",
   "private": true,
-  "version": "2.0.1",
+  "version": "2.0.6",
   "type": "module",
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
@@ -19,7 +19,12 @@
     "test:p8": "tsx src/tests/p8EpcBatch.test.ts",
     "test:p9": "tsx src/tests/p9EpcBatchReopen.test.ts",
     "test:p10": "tsx src/tests/p10PackingReceiving.test.ts",
-    "test:phase07": "tsx src/tests/phase07FrsAlignment.test.ts"
+    "test:phase07": "tsx src/tests/phase07FrsAlignment.test.ts",
+    "test:r22": "tsx src/tests/phase07R22UxStandardization.test.ts",
+    "test:r23": "tsx src/tests/phase07R23P5StocktakeUx.test.ts",
+    "test:r24": "tsx src/tests/phase07R24GlobalFabAndQrSearch.test.ts",
+    "test:r25": "tsx src/tests/phase07R25ValidBulkRemoveAndCancel.test.ts",
+    "test:r26": "tsx src/tests/phase07R26PolishAndCancellationIntegrity.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

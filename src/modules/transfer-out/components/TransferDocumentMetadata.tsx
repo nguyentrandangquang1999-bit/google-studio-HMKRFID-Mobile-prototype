@@ -12,13 +12,15 @@ export interface TransferDocumentMetadataProps {
   createdAt: string | null;
   receivedByName: string | null;
   receivedAt: string | null;
+  cancelledByName?: string | null;
+  cancelledAt?: string | null;
   sourceWarehouseName?: string;
   destinationWarehouseName?: string;
 }
 
 /**
  * Compact Transfer Metadata Card (192:461, 192:552, 192:660, 192:713).
- * Displays Trạng thái, Loại, Người tạo, Ngày tạo, Người nhận, Thời gian nhận.
+ * Displays Trạng thái, Loại, Người tạo, Ngày tạo, Người nhận, Thời gian nhận (+ Người hủy, Ngày hủy when CANCELLED).
  */
 export const TransferDocumentMetadata: React.FC<
   TransferDocumentMetadataProps
@@ -29,9 +31,12 @@ export const TransferDocumentMetadata: React.FC<
   createdAt,
   receivedByName,
   receivedAt,
+  cancelledByName,
+  cancelledAt,
 }) => {
   const isDraft = status === TransferStatus.DRAFT;
   const isCompleted = status === TransferStatus.COMPLETED;
+  const isCancelled = status === TransferStatus.CANCELLED;
   const isRfid = goodsType === TransferGoodsType.RFID;
 
   return (
@@ -40,14 +45,22 @@ export const TransferDocumentMetadata: React.FC<
         <span className="text-[13px] text-[#6A7282]">Trạng thái</span>
         <span
           className={
-            isDraft
-              ? 'inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#FEF9C2] text-[#A65F00] text-[12px] font-semibold'
-              : isCompleted
-                ? 'inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#DCFCE7] text-[#008236] text-[12px] font-semibold'
-                : 'inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#DBEAFE] text-[#1447E6] text-[12px] font-semibold'
+            isCancelled
+              ? 'inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#FEE2E2] text-[#B91C1C] text-[12px] font-semibold'
+              : isDraft
+                ? 'inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#FEF9C2] text-[#A65F00] text-[12px] font-semibold'
+                : isCompleted
+                  ? 'inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#DCFCE7] text-[#008236] text-[12px] font-semibold'
+                  : 'inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#DBEAFE] text-[#1447E6] text-[12px] font-semibold'
           }
         >
-          {isDraft ? 'Tạm' : isCompleted ? 'Hoàn thành' : 'Đang đi'}
+          {isCancelled
+            ? 'Đã hủy'
+            : isDraft
+              ? 'Tạm'
+              : isCompleted
+                ? 'Hoàn thành'
+                : 'Đang đi'}
         </span>
       </div>
 
@@ -79,33 +92,53 @@ export const TransferDocumentMetadata: React.FC<
           </p>
         </div>
 
-        <div>
-          <p className="text-[11px] font-medium text-[#6A7282]">Người nhận</p>
-          <p
-            className={
-              receivedByName
-                ? 'mt-[2px] text-[13px] font-medium text-[#101828] break-words'
-                : 'mt-[2px] text-[13px] italic text-[#99A1AF]'
-            }
-          >
-            {receivedByName ?? '(đang cập nhật)'}
-          </p>
-        </div>
+        {isCancelled ? (
+          <>
+            <div>
+              <p className="text-[11px] font-medium text-[#B91C1C]">Người hủy</p>
+              <p className="mt-[2px] text-[13px] font-medium text-[#101828] break-words">
+                {cancelledByName ?? '—'}
+              </p>
+            </div>
 
-        <div>
-          <p className="text-[11px] font-medium text-[#6A7282]">
-            Thời gian nhận
-          </p>
-          <p
-            className={
-              receivedAt
-                ? 'mt-[2px] text-[13px] text-[#101828] tabular-nums'
-                : 'mt-[2px] text-[13px] italic text-[#99A1AF]'
-            }
-          >
-            {formatDateTimeVi(receivedAt)}
-          </p>
-        </div>
+            <div>
+              <p className="text-[11px] font-medium text-[#B91C1C]">Ngày hủy</p>
+              <p className="mt-[2px] text-[13px] text-[#101828] tabular-nums">
+                {formatDateTimeVi(cancelledAt ?? null)}
+              </p>
+            </div>
+          </>
+        ) : (
+          <>
+            <div>
+              <p className="text-[11px] font-medium text-[#6A7282]">Người nhận</p>
+              <p
+                className={
+                  receivedByName
+                    ? 'mt-[2px] text-[13px] font-medium text-[#101828] break-words'
+                    : 'mt-[2px] text-[13px] italic text-[#99A1AF]'
+                }
+              >
+                {receivedByName ?? '(đang cập nhật)'}
+              </p>
+            </div>
+
+            <div>
+              <p className="text-[11px] font-medium text-[#6A7282]">
+                Thời gian nhận
+              </p>
+              <p
+                className={
+                  receivedAt
+                    ? 'mt-[2px] text-[13px] text-[#101828] tabular-nums'
+                    : 'mt-[2px] text-[13px] italic text-[#99A1AF]'
+                }
+              >
+                {formatDateTimeVi(receivedAt)}
+              </p>
+            </div>
+          </>
+        )}
       </div>
     </div>
   );

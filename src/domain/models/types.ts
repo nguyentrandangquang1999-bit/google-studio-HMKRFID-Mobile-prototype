@@ -147,6 +147,7 @@ export interface AutoFixOperationRecord {
   resultingLocationId: string | null;
   autoTransferDocumentId?: string | null;
   autoTransferDocumentCode?: string | null;
+  relatedDocumentId?: string | null;
   actorId: string;
   committedAt: string;
 }

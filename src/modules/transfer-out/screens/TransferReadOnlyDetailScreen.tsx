@@ -1,10 +1,18 @@
-import React, { useMemo } from 'react';
+import { Ban } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
-import { TransferGoodsType } from '../../../domain/models/transfer';
+import {
+  TransferGoodsType,
+  TransferStatus,
+} from '../../../domain/models/transfer';
 import { GroupedEpcResultCard } from '../components/GroupedEpcResultCard';
 import { TransferDocumentMetadata } from '../components/TransferDocumentMetadata';
+import {
+  EpcResultTabKey,
+  TransferEpcResultTabs,
+} from '../components/TransferEpcResultTabs';
 import { P1_ROUTE_PATHS } from '../p1Routes';
 import {
   flattenRfidLines,
@@ -13,16 +21,32 @@ import {
 import { useTransferWorkflow } from '../state/TransferWorkflowContext';
 
 /**
- * Read-Only Completed Transfer Detail Screen (P1-F02):
- * - RFID Read-Only Detail (192:461 -> Updated 29/04 Valid SKU cards 2468:3)
- * - Non-RFID Read-Only Detail (192:660)
- * Strictly enforces Read-Only immutability: ZERO scan, add, delete, save, or complete actions.
- * Matches source hierarchy cleanly without extraneous lock banners, duplicate goods type panels, or duplicate summary bars.
+ * Read-Only Transfer Detail Screen (IN_TRANSIT / COMPLETED / CANCELLED):
+ * Strictly enforces Read-Only immutability: ZERO scan, add, delete, save, complete, or cancel actions.
  */
 export const TransferReadOnlyDetailScreen: React.FC<
   ModuleRouteRendererProps
 > = ({ onNavigate, onBack }) => {
   const { dataset, readOnlyDocument, openEpcDetail } = useTransferWorkflow();
+  const [activeTab, setActiveTab] = useState<EpcResultTabKey>('VALID');
+
+  const isCancelled = readOnlyDocument?.status === TransferStatus.CANCELLED;
+
+  const frozenRfidLines = useMemo(() => {
+    if (!readOnlyDocument) return [];
+    if (isCancelled && readOnlyDocument.cancellationSnapshot?.frozenData) {
+      return readOnlyDocument.cancellationSnapshot.frozenData.rfidLines;
+    }
+    return readOnlyDocument.rfidLines;
+  }, [readOnlyDocument, isCancelled]);
+
+  const frozenNonRfidLines = useMemo(() => {
+    if (!readOnlyDocument) return [];
+    if (isCancelled && readOnlyDocument.cancellationSnapshot?.frozenData) {
+      return readOnlyDocument.cancellationSnapshot.frozenData.nonRfidLines;
+    }
+    return readOnlyDocument.nonRfidLines;
+  }, [readOnlyDocument, isCancelled]);
 
   const groupedRfid = useMemo(() => {
     if (
@@ -31,8 +55,8 @@ export const TransferReadOnlyDetailScreen: React.FC<
     ) {
       return null;
     }
-    return groupRecordedEpcsBySku(flattenRfidLines(readOnlyDocument.rfidLines));
-  }, [readOnlyDocument]);
+    return groupRecordedEpcsBySku(flattenRfidLines(frozenRfidLines));
+  }, [readOnlyDocument, frozenRfidLines]);
 
   if (!readOnlyDocument) {
     return (
@@ -68,11 +92,17 @@ export const TransferReadOnlyDetailScreen: React.FC<
     )?.name ?? readOnlyDocument.destinationWarehouseId;
 
   const sourceNodeId = isRfid ? '192:461' : '192:660';
+  const showCancelledResultTabs =
+    isCancelled && isRfid && (groupedRfid?.invalidGroups.length ?? 0) > 0;
 
   return (
     <MobileAppShell
       screenId={
-        isRfid ? 'P1-TRANSFER-READONLY-RFID' : 'P1-TRANSFER-READONLY-NON-RFID'
+        isCancelled
+          ? 'P1-TRANSFER-CANCELLED-READONLY'
+          : isRfid
+            ? 'P1-TRANSFER-READONLY-RFID'
+            : 'P1-TRANSFER-READONLY-NON-RFID'
       }
       sourceNodeId={sourceNodeId}
     >
@@ -86,6 +116,16 @@ export const TransferReadOnlyDetailScreen: React.FC<
       />
 
       <main className="flex-1 px-[16px] py-[14px] pb-[28px] space-y-[16px]">
+        {isCancelled && (
+          <div className="bg-[#FEF2F2] border border-[#FECACA] rounded-[12px] px-[12px] py-[10px] flex items-start gap-[8px] text-[12px] text-[#B91C1C]">
+            <Ban size={16} className="shrink-0 mt-[1px]" />
+            <span>
+              Phiếu chuyển hàng đã bị hủy và đóng băng chỉ đọc. Không có tồn kho
+              hay trạng thái EPC nào bị xuất kho.
+            </span>
+          </div>
+        )}
+
         {/* Transfer Metadata Card */}
         <TransferDocumentMetadata
           status={readOnlyDocument.status}
@@ -94,64 +134,134 @@ export const TransferReadOnlyDetailScreen: React.FC<
           createdAt={readOnlyDocument.createdAt}
           receivedByName={readOnlyDocument.receivedByName}
           receivedAt={readOnlyDocument.receivedAt}
+          cancelledByName={
+            readOnlyDocument.cancelledByName ??
+            readOnlyDocument.cancellationSnapshot?.cancelledByName ??
+            null
+          }
+          cancelledAt={
+            readOnlyDocument.cancelledAt ??
+            readOnlyDocument.cancellationSnapshot?.cancelledAt ??
+            null
+          }
         />
 
         {/* Read-Only Goods List */}
         {isRfid ? (
-          <section className="space-y-[12px]" data-visual-authority="2468:3">
-            <h2 className="text-[15px] font-semibold text-[#101828] px-[2px]">
-              Danh sách EPC hợp lệ ({groupedRfid?.validGroups.length ?? 0})
-            </h2>
-
-            {groupedRfid && groupedRfid.validGroups.length > 0 ? (
-              groupedRfid.validGroups.map((group) => (
-                <GroupedEpcResultCard
-                  key={group.skuKey}
-                  group={group}
-                  variant="VALID"
-                  sourceNodeId="2468:3"
-                  onClick={() => {
-                    openEpcDetail({
-                      mode: 'VALID',
-                      skuKey: group.skuKey,
-                      origin: 'READONLY',
-                    });
-                    onNavigate(P1_ROUTE_PATHS.EPC_DETAIL);
-                  }}
-                />
-              ))
-            ) : (
-              <div className="bg-white border border-[#E5E7EB] rounded-[14px] p-[20px] text-center text-[13px] text-[#6A7282]">
-                Không có dữ liệu EPC trên phiếu này.
+          showCancelledResultTabs ? (
+            <section className="bg-white border border-[#E5E7EB] rounded-[14px] overflow-hidden">
+              <TransferEpcResultTabs
+                activeTab={activeTab}
+                onTabChange={setActiveTab}
+                validCount={groupedRfid?.validGroups.length ?? 0}
+                invalidCount={groupedRfid?.invalidGroups.length ?? 0}
+              />
+              <div className="p-[14px] space-y-[12px] bg-[#F9FAFB]/60">
+                {activeTab === 'VALID' ? (
+                  groupedRfid && groupedRfid.validGroups.length > 0 ? (
+                    groupedRfid.validGroups.map((group) => (
+                      <GroupedEpcResultCard
+                        key={group.skuKey}
+                        group={group}
+                        variant="VALID"
+                        sourceNodeId="2468:3"
+                        onClick={() => {
+                          openEpcDetail({
+                            mode: 'VALID',
+                            skuKey: group.skuKey,
+                            origin: 'READONLY',
+                          });
+                          onNavigate(P1_ROUTE_PATHS.EPC_DETAIL);
+                        }}
+                      />
+                    ))
+                  ) : (
+                    <div className="py-[20px] text-center text-[13px] text-[#6A7282]">
+                      Không có EPC hợp lệ trên phiếu đã hủy.
+                    </div>
+                  )
+                ) : (
+                  groupedRfid?.invalidGroups.map((group) => (
+                    <GroupedEpcResultCard
+                      key={group.skuKey}
+                      group={group}
+                      variant="INVALID_OR_MIXED"
+                      sourceNodeId="2468:118"
+                      onClick={() => {
+                        openEpcDetail({
+                          mode: 'INVALID',
+                          skuKey: group.skuKey,
+                          origin: 'READONLY',
+                        });
+                        onNavigate(P1_ROUTE_PATHS.EPC_DETAIL);
+                      }}
+                    />
+                  ))
+                )}
               </div>
-            )}
-          </section>
+            </section>
+          ) : (
+            <section className="space-y-[12px]" data-visual-authority="2468:3">
+              <h2 className="text-[15px] font-semibold text-[#101828] px-[2px]">
+                Danh sách EPC hợp lệ ({groupedRfid?.validGroups.length ?? 0})
+              </h2>
+
+              {groupedRfid && groupedRfid.validGroups.length > 0 ? (
+                groupedRfid.validGroups.map((group) => (
+                  <GroupedEpcResultCard
+                    key={group.skuKey}
+                    group={group}
+                    variant="VALID"
+                    sourceNodeId="2468:3"
+                    onClick={() => {
+                      openEpcDetail({
+                        mode: 'VALID',
+                        skuKey: group.skuKey,
+                        origin: 'READONLY',
+                      });
+                      onNavigate(P1_ROUTE_PATHS.EPC_DETAIL);
+                    }}
+                  />
+                ))
+              ) : (
+                <div className="bg-white border border-[#E5E7EB] rounded-[14px] p-[20px] text-center text-[13px] text-[#6A7282]">
+                  Không có dữ liệu EPC trên phiếu này.
+                </div>
+              )}
+            </section>
+          )
         ) : (
           <section className="space-y-[12px]" data-source-node-id="192:660">
             <h2 className="text-[15px] font-semibold text-[#101828] px-[2px]">
-              Danh sách sản phẩm ({readOnlyDocument.nonRfidLines.length})
+              Danh sách sản phẩm ({frozenNonRfidLines.length})
             </h2>
 
-            {readOnlyDocument.nonRfidLines.map((line) => (
-              <div
-                key={line.skuId}
-                className="bg-white border border-[#E5E7EB] rounded-[14px] p-[14px]"
-              >
-                <div className="flex items-start justify-between gap-[8px]">
-                  <div className="min-w-0 flex-1">
-                    <p className="text-[16px] font-semibold text-[#101828] break-words">
-                      {line.skuCode}
-                    </p>
-                    <p className="mt-[2px] text-[13px] text-[#4A5565] break-words">
-                      {line.skuName}
-                    </p>
-                  </div>
-                  <span className="inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#F3F4F6] text-[#364153] text-[12px] font-semibold shrink-0 tabular-nums">
-                    SL: {line.requestedQuantity}
-                  </span>
-                </div>
+            {frozenNonRfidLines.length === 0 ? (
+              <div className="bg-white border border-[#E5E7EB] rounded-[14px] p-[20px] text-center text-[13px] text-[#6A7282]">
+                Không có sản phẩm nào trên phiếu này.
               </div>
-            ))}
+            ) : (
+              frozenNonRfidLines.map((line) => (
+                <div
+                  key={line.skuId}
+                  className="bg-white border border-[#E5E7EB] rounded-[14px] p-[14px]"
+                >
+                  <div className="flex items-start justify-between gap-[8px]">
+                    <div className="min-w-0 flex-1">
+                      <p className="text-[16px] font-semibold text-[#101828] break-words">
+                        {line.skuCode}
+                      </p>
+                      <p className="mt-[2px] text-[13px] text-[#4A5565] break-words">
+                        {line.skuName}
+                      </p>
+                    </div>
+                    <span className="inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#F3F4F6] text-[#364153] text-[12px] font-semibold shrink-0 tabular-nums">
+                      SL: {line.requestedQuantity}
+                    </span>
+                  </div>
+                </div>
+              ))
+            )}
           </section>
         )}
       </main>

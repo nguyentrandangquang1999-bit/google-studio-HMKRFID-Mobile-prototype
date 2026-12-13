@@ -1,23 +1,58 @@
 /**
- * Phase 06 & Phase 07 R2.0 — P10: Quét EPC (Nhận hàng) — RFID Scan Screen
+ * Phase 06, Phase 07 R2.0 & R2.2 — P10: Quét EPC (Nhận hàng) — RFID Scan Screen
  * Figma V2 Node: 1710:907 + Legacy Notice 1626:14 reconciliation:
  * - Strictly OMITS Radar lookup button in the raw scan capture screen (Notice 1626:14).
  * - Uses shared ScanSimulationService (ScannerMode.RFID, moduleId: 'P10').
- * - Supports Bắt đầu Quét, Dừng Quét, Tiếp tục Quét, real-time 3-tab preview
- *   (Hợp lệ / Không hợp lệ / Cần xử lý (Mất)), inline deletion of invalid tags before
- *   Ghi nhận, and durable LOST -> ACTIVE Auto-Fix commit at Ghi nhận.
+ * - Enhanced with HUMAN_BA_GLOBAL_EPC_LIST_OVERRIDE_V1.0 controls (HUMAN_BA_UX_OVERRIDE):
+ *   - Unified EpcListSearchBar & EpcSearchEmptyState across all 3 tabs.
+ *   - Sequence badge (#01, #02, ...) preserved during search & Copy EPC icon on every row.
+ *   - 3-state Search-Scoped Checkbox / Select All & Bulk Delete Confirmation on INVALID tab ONLY.
  */
 
-import { AlertTriangle, Pause, Play, Plus, Radio, Trash2 } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Pause,
+  Play,
+  Plus,
+  Radio,
+  Trash2,
+  X,
+} from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import {
+  EpcBulkDeleteConfirmationDialog,
+  EpcBulkSelectionBar,
+  EpcCopyButton,
+  EpcInlineFeedbackToast,
+  EpcListSearchBar,
+  EpcSearchEmptyState,
+  EpcSelectionCheckbox,
+  EpcSequenceBadge,
+  EpcValidBulkRemoveConfirmationDialog,
+  useEpcFeedbackToast,
+  useEpcSearchState,
+} from '../../../components/shared/EpcListStandardControls';
+import {
+  GlobalFloatingActionItem,
+  GlobalFloatingActionMenu,
+} from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
 import {
   ScannerMode,
   ScanSessionState,
 } from '../../../services/scanner/scannerContracts';
 import { scanSimulationService } from '../../../services/scanner/scanSimulationService';
+import {
+  computeSelectAllState,
+  countSelectedVisibleIds,
+  filterEpcRowsWithSequence,
+  findSiblingTabEpcMatch,
+  toggleSelectAllVisibleIds,
+  toggleSingleEpcSelection,
+} from '../../../services/utils/epcListUtils';
 import { P10_ROUTE_PATHS } from '../p10Routes';
 import { buildP10RfidScanScenarios } from '../services/packingReceivingFixtureProvider';
 import {
@@ -66,6 +101,29 @@ export const ReceivingRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
   const [manualEpc, setManualEpc] = useState('');
   const [activeTab, setActiveTab] = useState<LiveScannerTab>('VALID');
   const [recordError, setRecordError] = useState<string | null>(null);
+
+  // Global EPC List UX states (HUMAN_BA_UX_OVERRIDE)
+  const {
+    searchQuery,
+    searchMode,
+    setManualSearchQuery,
+    applyQrSearchResult,
+    clearSearch,
+    qrOpenToken,
+    requestOpenQrScanner,
+  } = useEpcSearchState();
+  const [qrModalOpen, setQrModalOpen] = useState(false);
+  const [selectedInvalidCanonicals, setSelectedInvalidCanonicals] = useState<
+    Set<string>
+  >(() => new Set());
+  const [bulkDeleteConfirmOpen, setBulkDeleteConfirmOpen] = useState(false);
+  const [selectedValidCanonicals, setSelectedValidCanonicals] = useState<
+    Set<string>
+  >(() => new Set());
+  const [validBulkRemoveConfirmOpen, setValidBulkRemoveConfirmOpen] =
+    useState(false);
+  const [clearedInvalidBanner, setClearedInvalidBanner] = useState(false);
+  const { toast, showFeedback } = useEpcFeedbackToast();
 
   const sessionIdRef = useRef<string | null>(null);
   const burstInjectedRef = useRef(false);
@@ -136,6 +194,145 @@ export const ReceivingRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
     uniqueCapturedList,
   ]);
 
+  const validCandidates = useMemo(
+    () => liveEval?.newAcceptedCandidates ?? [],
+    [liveEval]
+  );
+  const invalidObservations = useMemo(
+    () => liveEval?.newInvalidObservations ?? [],
+    [liveEval]
+  );
+  const lostAutoFixCandidates = useMemo(
+    () => liveEval?.lostAutoFixCandidates ?? [],
+    [liveEval]
+  );
+
+  useEffect(() => {
+    if (invalidObservations.length > 0 && clearedInvalidBanner) {
+      setClearedInvalidBanner(false);
+    }
+  }, [invalidObservations.length, clearedInvalidBanner]);
+
+  const filteredValidRows = useMemo(
+    () =>
+      filterEpcRowsWithSequence(
+        validCandidates,
+        (cand) => cand.canonicalEpcCode,
+        searchQuery,
+        searchMode
+      ),
+    [validCandidates, searchQuery, searchMode]
+  );
+
+  const filteredInvalidRows = useMemo(
+    () =>
+      filterEpcRowsWithSequence(
+        invalidObservations,
+        (obs) => obs.canonicalEpcCode,
+        searchQuery,
+        searchMode
+      ),
+    [invalidObservations, searchQuery, searchMode]
+  );
+
+  const filteredLostRows = useMemo(
+    () =>
+      filterEpcRowsWithSequence(
+        lostAutoFixCandidates,
+        (cand) => cand.canonicalEpcCode,
+        searchQuery,
+        searchMode
+      ),
+    [lostAutoFixCandidates, searchQuery, searchMode]
+  );
+
+  const qrCandidates = useMemo(
+    () =>
+      Array.from(
+        new Set([
+          ...validCandidates.map((c) => c.canonicalEpcCode),
+          ...invalidObservations.map((o) => o.canonicalEpcCode),
+          ...lostAutoFixCandidates.map((c) => c.canonicalEpcCode),
+        ])
+      ),
+    [validCandidates, invalidObservations, lostAutoFixCandidates]
+  );
+
+  const siblingTabMatch = useMemo(() => {
+    if (!searchQuery.trim()) return null;
+    const allTabs: {
+      tabId: LiveScannerTab;
+      tabLabel: string;
+      epcCodes: string[];
+    }[] = [
+      {
+        tabId: 'VALID',
+        tabLabel: 'Hợp lệ',
+        epcCodes: validCandidates.map((c) => c.canonicalEpcCode),
+      },
+      {
+        tabId: 'INVALID',
+        tabLabel: 'Không hợp lệ',
+        epcCodes: invalidObservations.map((o) => o.canonicalEpcCode),
+      },
+      {
+        tabId: 'LOST_AUTOFIX',
+        tabLabel: 'Cần xử lý (Mất)',
+        epcCodes: lostAutoFixCandidates.map((c) => c.canonicalEpcCode),
+      },
+    ];
+    return findSiblingTabEpcMatch(
+      searchQuery,
+      allTabs.filter((t) => t.tabId !== activeTab)
+    );
+  }, [
+    searchQuery,
+    activeTab,
+    validCandidates,
+    invalidObservations,
+    lostAutoFixCandidates,
+  ]);
+
+  const visibleInvalidCanonicals = useMemo(
+    () => filteredInvalidRows.map((row) => row.item.canonicalEpcCode),
+    [filteredInvalidRows]
+  );
+
+  const selectAllState = useMemo(
+    () =>
+      computeSelectAllState(
+        visibleInvalidCanonicals,
+        selectedInvalidCanonicals
+      ),
+    [visibleInvalidCanonicals, selectedInvalidCanonicals]
+  );
+
+  const selectedVisibleInvalidCount = useMemo(
+    () =>
+      countSelectedVisibleIds(
+        visibleInvalidCanonicals,
+        selectedInvalidCanonicals
+      ),
+    [visibleInvalidCanonicals, selectedInvalidCanonicals]
+  );
+
+  const visibleValidCanonicals = useMemo(
+    () => filteredValidRows.map((row) => row.item.canonicalEpcCode),
+    [filteredValidRows]
+  );
+
+  const validSelectAllState = useMemo(
+    () =>
+      computeSelectAllState(visibleValidCanonicals, selectedValidCanonicals),
+    [visibleValidCanonicals, selectedValidCanonicals]
+  );
+
+  const selectedVisibleValidCount = useMemo(
+    () =>
+      countSelectedVisibleIds(visibleValidCanonicals, selectedValidCanonicals),
+    [visibleValidCanonicals, selectedValidCanonicals]
+  );
+
   if (!workingReceipt || !targetLine) {
     return (
       <MobileAppShell screenId="P10-RFID-SCANNER" sourceNodeId="1710:907">
@@ -158,6 +355,30 @@ export const ReceivingRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
       </MobileAppShell>
     );
   }
+
+  const handleTabChange = (nextTab: LiveScannerTab) => {
+    setActiveTab(nextTab);
+    setSelectedInvalidCanonicals(new Set());
+    setSelectedValidCanonicals(new Set());
+  };
+
+  const handleSearchChange = (nextQuery: string) => {
+    setManualSearchQuery(nextQuery);
+    setSelectedInvalidCanonicals(new Set());
+    setSelectedValidCanonicals(new Set());
+  };
+
+  const handleQrSearchResult = (epcCode: string) => {
+    applyQrSearchResult(epcCode);
+    setSelectedInvalidCanonicals(new Set());
+    setSelectedValidCanonicals(new Set());
+  };
+
+  const handleClearSearch = () => {
+    clearSearch();
+    setSelectedInvalidCanonicals(new Set());
+    setSelectedValidCanonicals(new Set());
+  };
 
   const ensureSession = (): string => {
     if (sessionIdRef.current) {
@@ -239,19 +460,76 @@ export const ReceivingRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
     setManualEpc('');
   };
 
-  const handleRemoveRawEpc = (canonicalToRemove: string) => {
+  const handleRemoveRawEpcs = (canonicalsToRemove: string[]) => {
+    if (canonicalsToRemove.length === 0) return;
+    const normalizedTargets = new Set(
+      canonicalsToRemove.map((c) => normalizeCanonicalP10Epc(c))
+    );
+    const remainingInvalidAfter = invalidObservations.filter(
+      (obs) => !normalizedTargets.has(normalizeCanonicalP10Epc(obs.canonicalEpcCode))
+    ).length;
+
     setRecordError(null);
     setRawCaptured((prev) =>
-      prev.filter((c) => normalizeCanonicalP10Epc(c) !== canonicalToRemove)
+      prev.filter((c) => !normalizedTargets.has(normalizeCanonicalP10Epc(c)))
     );
+    setSelectedInvalidCanonicals((prev) => {
+      const next = new Set(prev);
+      canonicalsToRemove.forEach((c) => next.delete(c));
+      return next;
+    });
+    if (remainingInvalidAfter === 0) {
+      setClearedInvalidBanner(true);
+    }
+    showFeedback(`Đã xóa ${canonicalsToRemove.length} EPC lỗi.`, true);
   };
 
-  const validCount = liveEval?.newAcceptedCandidates.length ?? 0;
-  const invalidCount = liveEval?.newInvalidObservations.length ?? 0;
-  const lostCount = liveEval?.lostAutoFixCandidates.length ?? 0;
+  const handleConfirmBulkDelete = () => {
+    const targets = visibleInvalidCanonicals.filter((code) =>
+      selectedInvalidCanonicals.has(code)
+    );
+    setBulkDeleteConfirmOpen(false);
+    handleRemoveRawEpcs(targets);
+  };
+
+  const handleConfirmValidBulkRemove = () => {
+    const targets = visibleValidCanonicals.filter((code) =>
+      selectedValidCanonicals.has(code)
+    );
+    setValidBulkRemoveConfirmOpen(false);
+    if (targets.length === 0) return;
+
+    const normalizedTargets = new Set(
+      targets.map((c) => normalizeCanonicalP10Epc(c))
+    );
+    setRecordError(null);
+    setRawCaptured((prev) =>
+      prev.filter((c) => !normalizedTargets.has(normalizeCanonicalP10Epc(c)))
+    );
+    setSelectedValidCanonicals(new Set());
+    showFeedback(`Đã xóa ${targets.length} EPC hợp lệ khỏi phiên quét.`, true);
+  };
+
+  const validCount = validCandidates.length;
+  const invalidCount = invalidObservations.length;
+  const lostCount = lostAutoFixCandidates.length;
   const hasBlockingInvalids = invalidCount > 0;
   const canRecord =
     uniqueCapturedList.length > 0 && !hasBlockingInvalids && Boolean(liveEval);
+
+  const currentTabTotal =
+    activeTab === 'VALID'
+      ? validCount
+      : activeTab === 'INVALID'
+        ? invalidCount
+        : lostCount;
+  const currentTabVisible =
+    activeTab === 'VALID'
+      ? filteredValidRows.length
+      : activeTab === 'INVALID'
+        ? filteredInvalidRows.length
+        : filteredLostRows.length;
+  const isSearchActive = searchQuery.trim().length > 0;
 
   const handleRecordCapture = () => {
     setRecordError(null);
@@ -272,7 +550,7 @@ export const ReceivingRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
     });
 
     if (evaluation.newInvalidObservations.length > 0) {
-      setActiveTab('INVALID');
+      handleTabChange('INVALID');
       setRecordError(
         'Vui lòng xóa các EPC không hợp lệ khỏi phiên quét trước khi nhấn Ghi nhận.'
       );
@@ -362,6 +640,8 @@ export const ReceivingRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
       />
 
       <main className="flex-1 bg-[#F9FAFB] p-[16px] pb-[106px] space-y-[14px]">
+        <EpcInlineFeedbackToast toast={toast} />
+
         {/* Light-blue Selected SKU Context Panel (#EFF6FF / #BEDBFF) */}
         <section className="rounded-[12px] border border-[#BEDBFF] bg-[#EFF6FF] p-[14px] space-y-[4px]">
           <div className="flex items-center justify-between gap-[8px]">
@@ -493,7 +773,7 @@ export const ReceivingRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
           </div>
         )}
 
-        {/* Real-Time Classification Preview Tabs (Notice 1626:14 compliant — no Radar shortcut) */}
+        {/* Real-Time Classification Preview Tabs (Notice 1626:14 compliant — strictly NO Radar shortcut) */}
         <section className="space-y-[8px]">
           <div className="flex items-center justify-between">
             <h2 className="text-[14px] font-semibold text-[#101828]">
@@ -526,7 +806,7 @@ export const ReceivingRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
                   <button
                     key={t.id}
                     type="button"
-                    onClick={() => setActiveTab(t.id)}
+                    onClick={() => handleTabChange(t.id)}
                     className={`min-h-[34px] px-[6px] rounded-[8px] text-[11px] font-semibold transition-colors cursor-pointer truncate ${
                       active
                         ? t.id === 'INVALID'
@@ -544,95 +824,296 @@ export const ReceivingRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
             </div>
           )}
 
+          {/* Unified EPC Search Bar + QR Search for active tab */}
+          {currentTabTotal > 0 && (
+            <EpcListSearchBar
+              value={searchQuery}
+              onChange={handleSearchChange}
+              searchMode={searchMode}
+              onQrScanResult={handleQrSearchResult}
+              qrCandidates={qrCandidates}
+              qrContextLabel={targetLine.skuCode}
+              onQrScannerOpenChange={setQrModalOpen}
+              openQrTrigger={qrOpenToken}
+              visibleCount={currentTabVisible}
+              totalCount={currentTabTotal}
+            />
+          )}
+
           {uniqueCapturedList.length === 0 ? (
             <div className="rounded-[12px] border border-dashed border-[#D1D5DC] bg-white p-[20px] text-center text-[13px] text-[#6A7282]">
               Nhấn “Bắt đầu Quét” để thu nhận các thẻ EPC trong vùng đọc.
             </div>
           ) : activeTab === 'VALID' ? (
             <div className="space-y-[8px]">
-              {(liveEval?.newAcceptedCandidates ?? []).length === 0 ? (
+              {validCandidates.length === 0 ? (
                 <div className="rounded-[12px] border border-[#E5E7EB] bg-white p-[16px] text-center text-[12px] text-[#6A7282]">
                   Không có thẻ hợp lệ mới trong phiên quét này.
                 </div>
               ) : (
-                liveEval!.newAcceptedCandidates.map((cand, idx) => {
-                  const meta = resolveRawScanDisplayMetadata(
-                    dataset,
-                    cand.canonicalEpcCode
-                  );
-                  return (
-                    <div
-                      key={cand.candidateId}
-                      className="rounded-[10px] border border-[#B9F8CF] bg-white px-[12px] py-[10px] flex items-center gap-[10px]"
-                    >
-                      <span className="w-[30px] h-[24px] rounded-[6px] bg-[#F0FDF4] text-[#008236] text-[11px] font-semibold flex items-center justify-center shrink-0">
-                        #{String(idx + 1).padStart(2, '0')}
-                      </span>
-                      <div className="min-w-0 flex-1">
-                        <p className="text-[13px] font-semibold text-[#101828] truncate">
-                          {cand.canonicalEpcCode}
-                        </p>
-                        <p className="text-[11px] text-[#6A7282] truncate">
-                          {meta.subtitle}
-                        </p>
-                      </div>
-                    </div>
-                  );
-                })
+                <>
+                  {visibleValidCanonicals.length > 0 && (
+                    <EpcBulkSelectionBar
+                      variant="valid"
+                      selectAllState={validSelectAllState}
+                      selectedCount={selectedVisibleValidCount}
+                      visibleCount={visibleValidCanonicals.length}
+                      onToggleSelectAll={() =>
+                        setSelectedValidCanonicals((prev) =>
+                          toggleSelectAllVisibleIds(
+                            visibleValidCanonicals,
+                            prev
+                          )
+                        )
+                      }
+                      onDeleteSelected={() =>
+                        setValidBulkRemoveConfirmOpen(true)
+                      }
+                      hideInlineDeleteButton
+                    />
+                  )}
+
+                  {filteredValidRows.length === 0 ? (
+                    <EpcSearchEmptyState
+                      onClearSearch={handleClearSearch}
+                      onRescanQr={requestOpenQrScanner}
+                      activeTabLabel="Hợp lệ"
+                      siblingTabHint={
+                        siblingTabMatch
+                          ? {
+                              tabLabel: siblingTabMatch.tabLabel,
+                              matchCount: siblingTabMatch.matchCount,
+                              onSwitchTab: () =>
+                                handleTabChange(
+                                  siblingTabMatch.tabId as LiveScannerTab
+                                ),
+                            }
+                          : null
+                      }
+                    />
+                  ) : (
+                    filteredValidRows.map(({ item: cand, sequenceLabel }) => {
+                      const meta = resolveRawScanDisplayMetadata(
+                        dataset,
+                        cand.canonicalEpcCode
+                      );
+                      const isSelected = selectedValidCanonicals.has(
+                        cand.canonicalEpcCode
+                      );
+                      return (
+                        <div
+                          key={cand.candidateId}
+                          className={`rounded-[10px] border bg-white px-[12px] py-[10px] flex items-center justify-between gap-[8px] transition-colors ${
+                            isSelected
+                              ? 'border-[#155DFC] bg-[#F8FAFF]'
+                              : 'border-[#B9F8CF]'
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1 flex items-start gap-[6px]">
+                            <div className="shrink-0 -ml-[6px] -mt-[6px]">
+                              <EpcSelectionCheckbox
+                                checked={isSelected}
+                                onChange={() =>
+                                  setSelectedValidCanonicals((prev) =>
+                                    toggleSingleEpcSelection(
+                                      cand.canonicalEpcCode,
+                                      prev
+                                    )
+                                  )
+                                }
+                                ariaLabel={`Chọn EPC hợp lệ ${cand.canonicalEpcCode}`}
+                              />
+                            </div>
+                            <EpcSequenceBadge
+                              sequenceLabel={sequenceLabel}
+                              tone="valid"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <p className="text-[13px] font-semibold text-[#101828] break-all">
+                                {cand.canonicalEpcCode}
+                              </p>
+                              <p className="text-[11px] text-[#6A7282] truncate">
+                                {meta.subtitle}
+                              </p>
+                            </div>
+                          </div>
+                          <EpcCopyButton
+                            epcCode={cand.canonicalEpcCode}
+                            onCopied={showFeedback}
+                          />
+                        </div>
+                      );
+                    })
+                  )}
+                </>
               )}
             </div>
           ) : activeTab === 'INVALID' ? (
             <div className="space-y-[8px]">
-              {(liveEval?.newInvalidObservations ?? []).length === 0 ? (
-                <div className="rounded-[12px] border border-[#E5E7EB] bg-white p-[16px] text-center text-[12px] text-[#6A7282]">
-                  Không có EPC không hợp lệ trong phiên quét này.
+              {invalidObservations.length === 0 ? (
+                <div className="rounded-[12px] border border-[#E5E7EB] bg-white p-[16px] text-center">
+                  {clearedInvalidBanner && !isSearchActive ? (
+                    <p className="text-[13px] font-semibold text-[#008236] inline-flex items-center gap-[6px]">
+                      <CheckCircle2 size={15} aria-hidden="true" />
+                      <span>Đã xử lý hết EPC không hợp lệ.</span>
+                    </p>
+                  ) : (
+                    <p className="text-[12px] text-[#6A7282]">
+                      Không có EPC không hợp lệ trong phiên quét này.
+                    </p>
+                  )}
                 </div>
               ) : (
-                liveEval!.newInvalidObservations.map((obs) => (
-                  <div
-                    key={obs.observationId}
-                    className="rounded-[10px] border border-[#FFC9C9] bg-white px-[12px] py-[10px] flex items-start justify-between gap-[8px]"
-                  >
-                    <div className="min-w-0">
-                      <p className="text-[13px] font-semibold text-[#101828] truncate">
-                        {obs.canonicalEpcCode}
-                      </p>
-                      <p className="text-[11px] font-medium text-[#E7000B]">
-                        Lý do: {obs.reason}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveRawEpc(obs.canonicalEpcCode)}
-                      aria-label={`Xóa EPC lỗi ${obs.canonicalEpcCode}`}
-                      className="p-[6px] rounded-[8px] border border-[#FFC9C9] text-[#E7000B] hover:bg-[#FEF2F2] cursor-pointer shrink-0"
-                    >
-                      <Trash2 size={14} />
-                    </button>
-                  </div>
-                ))
+                <>
+                  {visibleInvalidCanonicals.length > 0 && (
+                    <EpcBulkSelectionBar
+                      selectAllState={selectAllState}
+                      selectedCount={selectedVisibleInvalidCount}
+                      visibleCount={visibleInvalidCanonicals.length}
+                      onToggleSelectAll={() =>
+                        setSelectedInvalidCanonicals((prev) =>
+                          toggleSelectAllVisibleIds(
+                            visibleInvalidCanonicals,
+                            prev
+                          )
+                        )
+                      }
+                      onDeleteSelected={() => setBulkDeleteConfirmOpen(true)}
+                      hideInlineDeleteButton
+                    />
+                  )}
+
+                  {filteredInvalidRows.length === 0 ? (
+                    <EpcSearchEmptyState
+                      onClearSearch={handleClearSearch}
+                      onRescanQr={requestOpenQrScanner}
+                      activeTabLabel="Không hợp lệ"
+                      siblingTabHint={
+                        siblingTabMatch
+                          ? {
+                              tabLabel: siblingTabMatch.tabLabel,
+                              matchCount: siblingTabMatch.matchCount,
+                              onSwitchTab: () =>
+                                handleTabChange(
+                                  siblingTabMatch.tabId as LiveScannerTab
+                                ),
+                            }
+                          : null
+                      }
+                    />
+                  ) : (
+                    filteredInvalidRows.map(({ item: obs, sequenceLabel }) => {
+                      const isSelected = selectedInvalidCanonicals.has(
+                        obs.canonicalEpcCode
+                      );
+                      return (
+                        <div
+                          key={obs.observationId}
+                          className={`rounded-[10px] border bg-white px-[12px] py-[10px] flex items-start justify-between gap-[8px] transition-colors ${
+                            isSelected
+                              ? 'border-[#155DFC] bg-[#F8FAFF]'
+                              : 'border-[#FFC9C9]'
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1 flex items-start gap-[6px]">
+                            <div className="shrink-0 -ml-[6px] -mt-[6px]">
+                              <EpcSelectionCheckbox
+                                checked={isSelected}
+                                onChange={() =>
+                                  setSelectedInvalidCanonicals((prev) =>
+                                    toggleSingleEpcSelection(
+                                      obs.canonicalEpcCode,
+                                      prev
+                                    )
+                                  )
+                                }
+                                ariaLabel={`Chọn EPC lỗi ${obs.canonicalEpcCode}`}
+                              />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-[6px] min-w-0">
+                                <EpcSequenceBadge
+                                  sequenceLabel={sequenceLabel}
+                                  tone="danger"
+                                />
+                                <p className="text-[13px] font-semibold text-[#101828] break-all min-w-0 flex-1">
+                                  {obs.canonicalEpcCode}
+                                </p>
+                              </div>
+                              <p className="mt-[2px] text-[11px] font-medium text-[#E7000B] break-words">
+                                Lý do: {obs.reason}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-[4px] shrink-0">
+                            <EpcCopyButton
+                              epcCode={obs.canonicalEpcCode}
+                              onCopied={showFeedback}
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleRemoveRawEpcs([obs.canonicalEpcCode])
+                              }
+                              aria-label={`Xóa EPC lỗi ${obs.canonicalEpcCode}`}
+                              className="w-[34px] h-[34px] rounded-[8px] border border-[#FFC9C9] text-[#E7000B] hover:bg-[#FEF2F2] flex items-center justify-center cursor-pointer shrink-0"
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </>
               )}
             </div>
           ) : (
             <div className="space-y-[8px]" data-source-node="FRS_DERIVED_UI">
-              {(liveEval?.lostAutoFixCandidates ?? []).length === 0 ? (
+              {lostAutoFixCandidates.length === 0 ? (
                 <div className="rounded-[12px] border border-[#E5E7EB] bg-white p-[16px] text-center text-[12px] text-[#6A7282]">
                   Không có EPC Mất cần tự động xử lý.
                 </div>
+              ) : filteredLostRows.length === 0 ? (
+                <EpcSearchEmptyState
+                  onClearSearch={handleClearSearch}
+                  onRescanQr={requestOpenQrScanner}
+                  activeTabLabel="Cần xử lý (Mất)"
+                  siblingTabHint={
+                    siblingTabMatch
+                      ? {
+                          tabLabel: siblingTabMatch.tabLabel,
+                          matchCount: siblingTabMatch.matchCount,
+                          onSwitchTab: () =>
+                            handleTabChange(
+                              siblingTabMatch.tabId as LiveScannerTab
+                            ),
+                        }
+                      : null
+                  }
+                />
               ) : (
-                liveEval!.lostAutoFixCandidates.map((cand) => (
+                filteredLostRows.map(({ item: cand, sequenceLabel }) => (
                   <div
                     key={cand.epcId}
                     className="rounded-[10px] border border-[#FFD6A7] bg-[#FFF7ED] px-[12px] py-[10px] flex items-start justify-between gap-[8px]"
                   >
-                    <div className="min-w-0">
-                      <p className="text-[13px] font-semibold text-[#101828] truncate">
-                        {cand.canonicalEpcCode}
-                      </p>
-                      <p className="text-[11px] font-medium text-[#CA3500]">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-[6px] min-w-0">
+                        <EpcSequenceBadge sequenceLabel={sequenceLabel} />
+                        <p className="text-[13px] font-semibold text-[#101828] break-all min-w-0 flex-1">
+                          {cand.canonicalEpcCode}
+                        </p>
+                      </div>
+                      <p className="mt-[2px] text-[11px] font-medium text-[#CA3500]">
                         Đang ở trạng thái Mất — sẽ tự động khôi phục về Active (ACTIVE_RFID) khi nhấn Ghi nhận.
                       </p>
                     </div>
+                    <EpcCopyButton
+                      epcCode={cand.canonicalEpcCode}
+                      onCopied={showFeedback}
+                    />
                   </div>
                 ))
               )}
@@ -647,28 +1128,83 @@ export const ReceivingRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
         </section>
       </main>
 
-      {/* Sticky Footer: Hủy + Ghi nhận */}
-      <footer className="sticky bottom-0 left-0 right-0 bg-white border-t border-[#E5E7EB] p-[12px] px-[16px] grid grid-cols-5 gap-[10px]">
-        <button
-          type="button"
-          onClick={handleCancelScan}
-          className="col-span-2 min-h-[42px] rounded-[8px] border border-[#D1D5DC] bg-white hover:bg-[#F9FAFB] text-[14px] font-medium text-[#364153] cursor-pointer"
-        >
-          Hủy
-        </button>
-        <button
-          type="button"
-          disabled={!canRecord}
-          onClick={handleRecordCapture}
-          className={`col-span-3 min-h-[42px] rounded-[8px] text-[14px] font-semibold whitespace-nowrap ${
-            canRecord
-              ? 'bg-[#030213] hover:bg-[#1E1E2E] text-white cursor-pointer'
-              : 'bg-[#E5E7EB] text-[#99A1AF] cursor-not-allowed'
-          }`}
-        >
-          Ghi nhận ({validCount} hợp lệ)
-        </button>
-      </footer>
+      {/* Global Floating Action Menu: Ghi nhận + Xóa đã chọn (contextual) + Hủy */}
+      <GlobalFloatingActionMenu
+        actions={[
+          {
+            id: 'record-capture',
+            label: `Ghi nhận (${validCount} hợp lệ)`,
+            tone: 'primary',
+            icon: <CheckCircle2 size={17} aria-hidden="true" />,
+            disabled: !canRecord,
+            disabledReason: hasBlockingInvalids
+              ? 'Vui lòng xóa các EPC không hợp lệ trước khi nhấn Ghi nhận.'
+              : uniqueCapturedList.length === 0
+                ? 'Chưa có EPC nào được quét.'
+                : undefined,
+            onClick: handleRecordCapture,
+          },
+          ...(activeTab === 'VALID' && selectedVisibleValidCount > 0
+            ? [
+                {
+                  id: 'remove-selected-valid',
+                  label: `Xóa đã chọn (${selectedVisibleValidCount})`,
+                  tone: 'danger' as const,
+                  icon: <Trash2 size={17} aria-hidden="true" />,
+                  onClick: () => setValidBulkRemoveConfirmOpen(true),
+                } satisfies GlobalFloatingActionItem,
+              ]
+            : []),
+          ...(activeTab === 'INVALID' && selectedVisibleInvalidCount > 0
+            ? [
+                {
+                  id: 'delete-selected',
+                  label: `Xóa đã chọn (${selectedVisibleInvalidCount})`,
+                  tone: 'danger' as const,
+                  icon: <Trash2 size={17} aria-hidden="true" />,
+                  onClick: () => setBulkDeleteConfirmOpen(true),
+                } satisfies GlobalFloatingActionItem,
+              ]
+            : []),
+          {
+            id: 'cancel-scan',
+            label: 'Hủy',
+            tone: 'neutral',
+            icon: <X size={17} aria-hidden="true" />,
+            onClick: handleCancelScan,
+          },
+        ]}
+        selectionBadgeCount={
+          activeTab === 'INVALID'
+            ? selectedVisibleInvalidCount
+            : activeTab === 'VALID'
+              ? selectedVisibleValidCount
+              : 0
+        }
+        hidden={
+          bulkDeleteConfirmOpen || validBulkRemoveConfirmOpen || qrModalOpen
+        }
+      />
+
+      {/* Bulk Invalid EPC Delete Confirmation Dialog (HUMAN_BA_UX_OVERRIDE) */}
+      <EpcBulkDeleteConfirmationDialog
+        open={bulkDeleteConfirmOpen}
+        selectedCount={selectedVisibleInvalidCount}
+        onCancel={() => setBulkDeleteConfirmOpen(false)}
+        onConfirm={handleConfirmBulkDelete}
+      />
+
+      {/* Bulk Valid EPC Removal Confirmation Dialog (Phase 07 R2.5) */}
+      <EpcValidBulkRemoveConfirmationDialog
+        open={validBulkRemoveConfirmOpen}
+        selectedCount={selectedVisibleValidCount}
+        title="Xác nhận xóa EPC hợp lệ khỏi phiên quét"
+        bodyText={`Bạn có chắc muốn bỏ ${selectedVisibleValidCount} EPC hợp lệ khỏi phiên quét hiện tại?`}
+        subNote="Chỉ loại bỏ EPC khỏi bộ đệm quét hiện tại. Không xóa dữ liệu gốc EPC Master hay làm thay đổi lô EPC nguồn."
+        confirmLabel="Xác nhận xóa"
+        onCancel={() => setValidBulkRemoveConfirmOpen(false)}
+        onConfirm={handleConfirmValidBulkRemove}
+      />
     </MobileAppShell>
   );
 };

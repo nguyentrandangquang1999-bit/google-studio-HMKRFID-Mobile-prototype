@@ -23,8 +23,12 @@ export const DisposalDocumentCard: React.FC<DisposalDocumentCardProps> = ({
   onSelect,
 }) => {
   const isCompleted = doc.status === EpcDisposalStatus.COMPLETED;
+  const isCancelled = doc.status === EpcDisposalStatus.CANCELLED;
   const uniqueEpcCount = getDocumentUniqueEpcCount(doc);
-  const reasonLabel = doc.reasonDisplay ?? '-';
+  const reasonLabel =
+    (isCancelled
+      ? doc.cancellationSnapshot?.frozenData?.reasonDisplay ?? doc.reasonDisplay
+      : doc.reasonDisplay) ?? '-';
 
   return (
     <button
@@ -40,18 +44,22 @@ export const DisposalDocumentCard: React.FC<DisposalDocumentCardProps> = ({
         </span>
         <span
           className={`inline-flex items-center px-[10px] py-[3px] rounded-[8px] text-[12px] font-medium whitespace-nowrap shrink-0 ${
-            isCompleted
-              ? 'bg-[#DCFCE7] text-[#008236]'
-              : 'bg-[#FEF9C2] text-[#A65F00]'
+            isCancelled
+              ? 'bg-[#FEF2F2] text-[#C10007] border border-[#FFC9C9]'
+              : isCompleted
+                ? 'bg-[#DCFCE7] text-[#008236]'
+                : 'bg-[#FEF9C2] text-[#A65F00]'
           }`}
         >
-          {isCompleted ? 'Hoàn thành' : 'Tạm'}
+          {isCancelled ? 'Đã hủy' : isCompleted ? 'Hoàn thành' : 'Tạm'}
         </span>
       </div>
 
-      {/* Second row: actual createdAt */}
+      {/* Second row: actual createdAt or cancelledAt */}
       <p className="mt-[6px] text-[13px] leading-[18px] text-[#6A7282] tabular-nums">
-        {formatDisposalTimestamp(doc.createdAt)}
+        {isCancelled && doc.cancelledAt
+          ? `Ngày hủy: ${formatDisposalTimestamp(doc.cancelledAt)}`
+          : formatDisposalTimestamp(doc.createdAt)}
       </p>
 
       {/* Bottom row: Lý do + Tổng số EPC */}

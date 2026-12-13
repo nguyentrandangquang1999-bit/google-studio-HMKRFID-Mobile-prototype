@@ -1,7 +1,8 @@
-import { Radio } from 'lucide-react';
+import { CheckCircle2, Radio } from 'lucide-react';
 import React from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
 import { DisposalReasonCode } from '../../../domain/models/epcDisposal';
 import { DisposalReasonSelector } from '../components/DisposalReasonSelector';
@@ -93,16 +94,20 @@ export const DisposalCreateScreen: React.FC<ModuleRouteRendererProps> = ({
         </section>
       </main>
 
-      {/* Sticky Footer: Disabled Hoàn thành */}
-      <footer className="sticky bottom-0 z-20 bg-white border-t border-[#E5E7EB] px-[16px] py-[12px]">
-        <button
-          type="button"
-          disabled
-          className="w-full h-[48px] rounded-[10px] bg-[#E5E7EB] text-[#99A1AF] text-[15px] font-semibold cursor-not-allowed"
-        >
-          Hoàn thành
-        </button>
-      </footer>
+      <GlobalFloatingActionMenu
+        actions={[
+          {
+            id: 'complete-disposal',
+            label: 'Hoàn thành',
+            tone: 'success',
+            icon: <CheckCircle2 size={17} aria-hidden="true" />,
+            disabled: true,
+            disabledReason:
+              'Vui lòng nhấn "Quét EPC" và ghi nhận ít nhất 1 EPC hợp lệ trước khi hoàn thành.',
+            onClick: () => undefined,
+          },
+        ]}
+      />
     </MobileAppShell>
   );
 };

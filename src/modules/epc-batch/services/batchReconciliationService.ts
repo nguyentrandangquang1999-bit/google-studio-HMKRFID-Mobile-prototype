@@ -10,6 +10,8 @@
  */
 
 import {
+  BatchReceiptRevocationItem,
+  BatchReceiptRevocationRecord,
   BatchScanMethod,
   BatchTagReceiptState,
   EpcBatchDocument,
@@ -23,14 +25,20 @@ import {
 } from '../../../domain/models/epcBatch';
 import { appendAuditEvent } from '../../../domain/models/evidence';
 import {
+  isSupplierReceivingDocument,
+  SupplierReceivingStatus,
+} from '../../../domain/models/packingReceiving';
+import {
   AppCapability,
   checkActorPermission,
   PermissionCheckInputActor,
 } from '../../../domain/models/permissions';
+import { SharedDomainDataset } from '../../../domain/models/types';
 import {
   MockDomainRepository,
   PersistenceOutcome,
 } from '../../../services/repositories/mockRepository';
+import { buildBulkSelectionSignature } from '../../../services/utils/epcListUtils';
 import {
   buildBatchSessionReviewSignature,
   evaluateSingleBatchTag,
@@ -587,6 +595,7 @@ export function confirmBatchTagRealtime(
 
         const currentMember = live.expectedEpcMemberships[memberIdx];
         const priorState = currentMember.receiptState;
+        const currentRevision = getBatchReconciliationRevision(live);
         const nextMemberships = [...live.expectedEpcMemberships];
         nextMemberships[memberIdx] = {
           ...currentMember,
@@ -594,10 +603,16 @@ export function confirmBatchTagRealtime(
           previousStateBeforeConfirmation: priorState,
           confirmedAt: nowIso,
           confirmedSessionId: params.sessionId,
+          confirmedInRevision: currentRevision,
         };
 
+        const hasPriorRecordId = live.recordedValidResults.some(
+          (r) => r.recordId === `REC-RT-${params.sessionId}-${currentMember.tagId}`
+        );
         const validRec: RecordedBatchValidResult = {
-          recordId: `REC-RT-${params.sessionId}-${currentMember.tagId}`,
+          recordId: hasPriorRecordId
+            ? `REC-RT-${params.sessionId}-${currentMember.tagId}-${params.scanEventId}`
+            : `REC-RT-${params.sessionId}-${currentMember.tagId}`,
           tagId: currentMember.tagId,
           canonicalEpcCode: currentMember.canonicalEpcCode,
           sessionId: params.sessionId,
@@ -605,6 +620,9 @@ export function confirmBatchTagRealtime(
           previousReceiptState: priorState,
           resultingReceiptState: BatchTagReceiptState.RECEIPT_CONFIRMED,
           recordedAt: nowIso,
+          reconciliationRevision: currentRevision,
+          revokedByOperationId: null,
+          revokedAt: null,
         };
 
         isValidTag = true;
@@ -773,11 +791,13 @@ function appendRealtimeSessionMutation(
     newInvalid?: RecordedBatchInvalidObservation;
   }
 ): EpcBatchDocument {
-  const existingValidTagIds = new Set(
-    live.recordedValidResults.map((r) => r.tagId)
+  const existingActiveValidTagIds = new Set(
+    live.recordedValidResults
+      .filter((r) => !r.revokedByOperationId)
+      .map((r) => r.tagId)
   );
   const nextValidResults =
-    mutation.newValid && !existingValidTagIds.has(mutation.newValid.tagId)
+    mutation.newValid && !existingActiveValidTagIds.has(mutation.newValid.tagId)
       ? [...live.recordedValidResults, mutation.newValid]
       : [...live.recordedValidResults];
 
@@ -1379,8 +1399,11 @@ export function recordBatchScanSession(
       const seenCandidateCanonicals = new Set<string>();
       const nextMemberships = [...live.expectedEpcMemberships];
       const existingValidTagIds = new Set(
-        live.recordedValidResults.map((r) => r.tagId)
+        live.recordedValidResults
+          .filter((r) => !r.revokedByOperationId)
+          .map((r) => r.tagId)
       );
+      const currentRevision = getBatchReconciliationRevision(live);
       const newValidResults: RecordedBatchValidResult[] = [];
       const acceptedTagIds: string[] = [];
 
@@ -1436,14 +1459,20 @@ export function recordBatchScanSession(
           previousStateBeforeConfirmation: priorState,
           confirmedAt: nowIso,
           confirmedSessionId: params.sessionId,
+          confirmedInRevision: currentRevision,
         };
 
         acceptedTagIds.push(currentMember.tagId);
 
         if (!existingValidTagIds.has(currentMember.tagId)) {
           existingValidTagIds.add(currentMember.tagId);
+          const hasPriorRecId = live.recordedValidResults.some(
+            (r) => r.recordId === `REC-${params.sessionId}-${currentMember.tagId}`
+          );
           newValidResults.push({
-            recordId: `REC-${params.sessionId}-${currentMember.tagId}`,
+            recordId: hasPriorRecId
+              ? `REC-${params.sessionId}-${currentMember.tagId}-${Date.now()}`
+              : `REC-${params.sessionId}-${currentMember.tagId}`,
             tagId: currentMember.tagId,
             canonicalEpcCode: currentMember.canonicalEpcCode,
             sessionId: params.sessionId,
@@ -1451,6 +1480,9 @@ export function recordBatchScanSession(
             previousReceiptState: priorState,
             resultingReceiptState: BatchTagReceiptState.RECEIPT_CONFIRMED,
             recordedAt: nowIso,
+            reconciliationRevision: currentRevision,
+            revokedByOperationId: null,
+            revokedAt: null,
           });
         }
       }
@@ -1703,3 +1735,628 @@ export function resolveBatchInvalidObservation(
     persistenceOutcome: commitResult.persistenceOutcome,
   };
 }
+
+export interface ResolveBatchInvalidObservationsParams {
+  batchId: string;
+  activeWarehouseId: string;
+  observationIds: string[];
+  actor?: PermissionCheckInputActor;
+}
+
+export interface BulkResolveBatchInvalidObservationsResult
+  extends ResolveBatchInvalidObservationResult {
+  resolvedCount: number;
+}
+
+/**
+ * Atomically resolves (deletes from unresolved list) multiple invalid observation records
+ * in ONE durable transaction (Phase 07 R2.2 — HUMAN_BA_GLOBAL_EPC_LIST_OVERRIDE_V1.0).
+ * - Strictly rejects COMPLETED batches, wrong warehouse, or unauthorized actors.
+ * - Never mutates EPC Master, expected membership, or RECEIPT_CONFIRMED tags.
+ * - Rolls back atomically if durable persistence fails (AC-21).
+ */
+export function resolveBatchInvalidObservations(
+  repo: MockDomainRepository,
+  params: ResolveBatchInvalidObservationsParams
+): BulkResolveBatchInvalidObservationsResult {
+  const perm = checkActorPermission(
+    params.actor,
+    AppCapability.RECONCILE_EPC_BATCH,
+    params.activeWarehouseId
+  );
+  if (!perm.allowed) {
+    return {
+      success: false,
+      resolvedCount: 0,
+      errorCode: 'PERMISSION_DENIED',
+      errorMessage:
+        perm.message ?? 'Tài khoản không có quyền đối soát lô EPC.',
+    };
+  }
+
+  const targetIds = new Set(
+    params.observationIds.map((id) => id.trim()).filter(Boolean)
+  );
+  if (targetIds.size === 0) {
+    return {
+      success: false,
+      resolvedCount: 0,
+      errorCode: 'OBSERVATION_NOT_FOUND',
+      errorMessage: 'Chưa chọn EPC lỗi nào để xóa.',
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  let updatedBatch: EpcBatchDocument | undefined;
+  let resolvedCount = 0;
+  let failureCode: ResolveBatchInvalidObservationResult['errorCode'];
+
+  const commitResult = repo.commitDomainUpdateWithResult(
+    (working) => {
+      const idx = working.epcBatches.findIndex((b) => b.id === params.batchId);
+      if (idx < 0) {
+        failureCode = 'BATCH_NOT_FOUND';
+        throw new Error('Không tìm thấy lô EPC.');
+      }
+
+      const live = working.epcBatches[idx];
+      if (!isEpcBatchDocument(live)) {
+        failureCode = 'BATCH_NOT_FOUND';
+        throw new Error('Dữ liệu lô EPC không hợp lệ.');
+      }
+
+      if (live.warehouseId !== params.activeWarehouseId) {
+        failureCode = 'INVALID_WAREHOUSE';
+        throw new Error('Lô EPC không thuộc kho đang làm việc.');
+      }
+
+      if (live.status !== EpcBatchStatus.RECONCILING) {
+        failureCode = 'INVALID_BATCH_STATUS';
+        throw new Error(
+          'Lô EPC đã hoàn thành, không thể chỉnh sửa kết quả lỗi.'
+        );
+      }
+
+      let changed = 0;
+      const nextInvalidResults = live.recordedInvalidResults.map((obs) => {
+        if (!obs.resolved && targetIds.has(obs.observationId)) {
+          changed += 1;
+          return {
+            ...obs,
+            resolved: true,
+            resolvedAt: nowIso,
+          };
+        }
+        return obs;
+      });
+
+      if (changed === 0) {
+        failureCode = 'OBSERVATION_NOT_FOUND';
+        throw new Error('Không tìm thấy bản ghi EPC lỗi cần xóa.');
+      }
+
+      resolvedCount = changed;
+      const nextDoc: EpcBatchDocument = {
+        ...live,
+        updatedAt: nowIso,
+        recordedInvalidResults: nextInvalidResults,
+      };
+      updatedBatch = nextDoc;
+      working.epcBatches[idx] = nextDoc;
+      return working;
+    },
+    { requireDurablePersistence: true }
+  );
+
+  if (!commitResult.committed || !updatedBatch) {
+    const isPersistenceFailure =
+      !failureCode && commitResult.rejectionCode === 'PERSISTENCE_FAILED';
+
+    if (isPersistenceFailure) {
+      return {
+        success: false,
+        resolvedCount: 0,
+        errorCode: 'PERSISTENCE_FAILED',
+        errorMessage:
+          'Không thể lưu thao tác xóa hàng loạt EPC lỗi. Tất cả bản ghi lỗi vẫn được giữ nguyên.',
+        persistenceOutcome: commitResult.persistenceOutcome,
+      };
+    }
+
+    return {
+      success: false,
+      resolvedCount: 0,
+      errorCode: failureCode ?? 'COMMIT_FAILED',
+      errorMessage:
+        commitResult.updaterError ??
+        'Không thể xóa các bản ghi EPC không hợp lệ.',
+      persistenceOutcome: commitResult.persistenceOutcome,
+    };
+  }
+
+  return {
+    success: true,
+    resolvedCount,
+    batch: updatedBatch,
+    persistenceOutcome: commitResult.persistenceOutcome,
+  };
+}
+
+// ============================================================================
+// Phase 07 R2.5 — P8/P9 Real-Time Receipt Correction (Bounded Prototype Policy)
+// Policy Authority: BOUNDED_PROTOTYPE_POLICY_P8_RECEIPT_REVOCATION_V1.0
+// ============================================================================
+
+const RESTORABLE_PRIOR_RECEIPT_STATES = new Set<BatchTagReceiptState>([
+  BatchTagReceiptState.CREATED,
+  BatchTagReceiptState.CANCELLED_BY_BATCH,
+  BatchTagReceiptState.LOST,
+]);
+
+export type BatchTagRevocationLockCode =
+  | 'BATCH_NOT_RECONCILING'
+  | 'TAG_NOT_FOUND'
+  | 'NOT_CONFIRMED'
+  | 'HISTORICAL_CYCLE_CONFIRMED'
+  | 'DOWNSTREAM_PRODUCT_EPC'
+  | 'DOWNSTREAM_P10_MAPPED'
+  | 'UNKNOWN_PRIOR_STATE';
+
+export interface BatchTagRevocationEligibility {
+  tagId: string;
+  canonicalEpcCode: string;
+  eligible: boolean;
+  restoredReceiptState?: BatchTagReceiptState;
+  lockCode?: BatchTagRevocationLockCode;
+  lockReason?: string;
+}
+
+/**
+ * Evaluates whether a RECEIPT_CONFIRMED batch tag is eligible for current-cycle
+ * receipt revocation under BOUNDED_PROTOTYPE_POLICY_P8_RECEIPT_REVOCATION_V1.0.
+ * Strictly read-only.
+ */
+export function evaluateBatchTagRevocationEligibility(
+  dataset: SharedDomainDataset,
+  batch: EpcBatchDocument,
+  tagId: string
+): BatchTagRevocationEligibility {
+  const member = batch.expectedEpcMemberships.find((m) => m.tagId === tagId);
+  if (!member) {
+    return {
+      tagId,
+      canonicalEpcCode: '',
+      eligible: false,
+      lockCode: 'TAG_NOT_FOUND',
+      lockReason: 'Không tìm thấy EPC trong danh sách dự kiến của lô.',
+    };
+  }
+
+  if (batch.status !== EpcBatchStatus.RECONCILING) {
+    return {
+      tagId: member.tagId,
+      canonicalEpcCode: member.canonicalEpcCode,
+      eligible: false,
+      lockCode: 'BATCH_NOT_RECONCILING',
+      lockReason:
+        batch.status === EpcBatchStatus.COMPLETED
+          ? 'Lô EPC đã hoàn thành — không thể hủy xác nhận EPC.'
+          : 'Lô EPC không ở trạng thái Đang đối soát.',
+    };
+  }
+
+  if (member.receiptState !== BatchTagReceiptState.RECEIPT_CONFIRMED) {
+    return {
+      tagId: member.tagId,
+      canonicalEpcCode: member.canonicalEpcCode,
+      eligible: false,
+      lockCode: 'NOT_CONFIRMED',
+      lockReason: 'EPC chưa ở trạng thái Đã xác nhận nhận.',
+    };
+  }
+
+  // Block prior-cycle (historical) confirmations across P9 reopen cycles
+  const currentRevision = getBatchReconciliationRevision(batch);
+  const confirmedInPriorCompletion = batch.completionHistory.some((c) =>
+    c.confirmedTagIds.includes(member.tagId)
+  );
+  const confirmedInEarlierRevision =
+    typeof member.confirmedInRevision === 'number' &&
+    member.confirmedInRevision < currentRevision;
+
+  if (confirmedInPriorCompletion || confirmedInEarlierRevision) {
+    return {
+      tagId: member.tagId,
+      canonicalEpcCode: member.canonicalEpcCode,
+      eligible: false,
+      lockCode: 'HISTORICAL_CYCLE_CONFIRMED',
+      lockReason:
+        'EPC đã được xác nhận ở chu kỳ đối soát trước (Lịch sử) — bị khóa, không thể hủy xác nhận.',
+    };
+  }
+
+  // Block EPCs already mapped / consumed downstream in Product EPC Master
+  const canonical = normalizeCanonicalBatchEpc(member.canonicalEpcCode);
+  const mappedProductEpc = dataset.epcs.find(
+    (e) =>
+      e.sourceBatchTagId === member.tagId ||
+      normalizeCanonicalBatchEpc(e.epcCode) === canonical
+  );
+  if (mappedProductEpc) {
+    return {
+      tagId: member.tagId,
+      canonicalEpcCode: member.canonicalEpcCode,
+      eligible: false,
+      lockCode: 'DOWNSTREAM_PRODUCT_EPC',
+      lockReason:
+        'EPC đã được gán sản phẩm / nhập kho — bị khóa, không thể hủy xác nhận.',
+    };
+  }
+
+  // Block EPCs currently assigned in active (DRAFT or COMPLETED) P10 supplier receiving documents
+  const activeReceivingDocs = (dataset.receivingDocuments ?? [])
+    .filter(isSupplierReceivingDocument)
+    .filter((doc) => doc.status !== SupplierReceivingStatus.CANCELLED);
+
+  for (const pn of activeReceivingDocs) {
+    const inPending = pn.receiptLines.some((line) =>
+      line.pendingAcceptedEpcs.some(
+        (acc) =>
+          acc.sourceBatchTagId === member.tagId ||
+          normalizeCanonicalBatchEpc(acc.canonicalEpcCode) === canonical
+      )
+    );
+    const inCommitted =
+      pn.completionEvidence?.committedMappedEpcs.some(
+        (m) =>
+          m.sourceBatchTagId === member.tagId ||
+          normalizeCanonicalBatchEpc(m.canonicalEpcCode) === canonical
+      ) ?? false;
+
+    if (inPending || inCommitted) {
+      return {
+        tagId: member.tagId,
+        canonicalEpcCode: member.canonicalEpcCode,
+        eligible: false,
+        lockCode: 'DOWNSTREAM_P10_MAPPED',
+        lockReason: `EPC đang được sử dụng trên phiếu nhập ${pn.documentCode} (P10) — bị khóa, không thể hủy xác nhận.`,
+      };
+    }
+  }
+
+  // Determine exact prior receipt state (must be CREATED, CANCELLED_BY_BATCH, or LOST)
+  let priorState: BatchTagReceiptState | null =
+    member.previousStateBeforeConfirmation;
+  if (!priorState || !RESTORABLE_PRIOR_RECEIPT_STATES.has(priorState)) {
+    const activeValidRec = [...batch.recordedValidResults]
+      .reverse()
+      .find((r) => r.tagId === member.tagId && !r.revokedByOperationId);
+    if (
+      activeValidRec &&
+      RESTORABLE_PRIOR_RECEIPT_STATES.has(activeValidRec.previousReceiptState)
+    ) {
+      priorState = activeValidRec.previousReceiptState;
+    }
+  }
+
+  if (!priorState || !RESTORABLE_PRIOR_RECEIPT_STATES.has(priorState)) {
+    return {
+      tagId: member.tagId,
+      canonicalEpcCode: member.canonicalEpcCode,
+      eligible: false,
+      lockCode: 'UNKNOWN_PRIOR_STATE',
+      lockReason:
+        'Không xác định được trạng thái trước khi xác nhận để hoàn tác an toàn.',
+    };
+  }
+
+  return {
+    tagId: member.tagId,
+    canonicalEpcCode: member.canonicalEpcCode,
+    eligible: true,
+    restoredReceiptState: priorState,
+  };
+}
+
+export interface RevokeBatchConfirmedTagsParams {
+  batchId: string;
+  activeWarehouseId: string;
+  tagIds: string[];
+  operationId?: string;
+  expectedReconciliationRevision?: number;
+  expectedSelectionSignature?: string;
+  actor?: PermissionCheckInputActor;
+}
+
+export interface RevokeBatchConfirmedTagsResult {
+  success: boolean;
+  alreadyApplied?: boolean;
+  revokedCount: number;
+  revokedTagIds: string[];
+  revocationRecord?: BatchReceiptRevocationRecord;
+  batch?: EpcBatchDocument;
+  blockedItems?: BatchTagRevocationEligibility[];
+  errorCode?:
+    | 'PERMISSION_DENIED'
+    | 'BATCH_NOT_FOUND'
+    | 'INVALID_WAREHOUSE'
+    | 'INVALID_BATCH_STATUS'
+    | 'EMPTY_SELECTION'
+    | 'STALE_SELECTION'
+    | 'INELIGIBLE_SELECTION'
+    | 'PERSISTENCE_FAILED'
+    | 'COMMIT_FAILED';
+  errorMessage?: string;
+  persistenceOutcome?: PersistenceOutcome;
+}
+
+/**
+ * Atomically revokes RECEIPT_CONFIRMED state for one or more current-cycle EPC tags
+ * in a RECONCILING batch, restoring each tag's exact prior receipt state
+ * (CREATED | CANCELLED_BY_BATCH | LOST), preserving original confirmation history,
+ * and appending explicit revocation evidence.
+ *
+ * Strictly rejects partial revocation: if ANY selected tag is ineligible (historical,
+ * P10-mapped, downstream-consumed, or non-confirmed), the ENTIRE transaction rolls back.
+ */
+export function revokeBatchConfirmedTags(
+  repo: MockDomainRepository,
+  params: RevokeBatchConfirmedTagsParams
+): RevokeBatchConfirmedTagsResult {
+  const perm = checkActorPermission(
+    params.actor,
+    AppCapability.RECONCILE_EPC_BATCH,
+    params.activeWarehouseId
+  );
+  if (!perm.allowed) {
+    return {
+      success: false,
+      revokedCount: 0,
+      revokedTagIds: [],
+      errorCode: 'PERMISSION_DENIED',
+      errorMessage:
+        perm.message ?? 'Tài khoản không có quyền đối soát lô EPC.',
+    };
+  }
+
+  const uniqueTagIds = Array.from(
+    new Set(params.tagIds.map((id) => id.trim()).filter(Boolean))
+  );
+  if (uniqueTagIds.length === 0) {
+    return {
+      success: false,
+      revokedCount: 0,
+      revokedTagIds: [],
+      errorCode: 'EMPTY_SELECTION',
+      errorMessage: 'Vui lòng chọn ít nhất 1 EPC hợp lệ để hủy xác nhận.',
+    };
+  }
+
+  const opId =
+    params.operationId?.trim() ||
+    `OP-P8-REV-${params.batchId}-${Date.now()}`;
+  const nowIso = new Date().toISOString();
+
+  let updatedBatch: EpcBatchDocument | undefined;
+  let createdRecord: BatchReceiptRevocationRecord | undefined;
+  let alreadyApplied = false;
+  let blockedItems: BatchTagRevocationEligibility[] | undefined;
+  let failureCode: RevokeBatchConfirmedTagsResult['errorCode'];
+
+  const commitResult = repo.commitDomainUpdateWithResult(
+    (working) => {
+      const idx = working.epcBatches.findIndex((b) => b.id === params.batchId);
+      if (idx < 0) {
+        failureCode = 'BATCH_NOT_FOUND';
+        throw new Error('Không tìm thấy lô EPC.');
+      }
+
+      const live = working.epcBatches[idx];
+      if (!isEpcBatchDocument(live)) {
+        failureCode = 'BATCH_NOT_FOUND';
+        throw new Error('Dữ liệu lô EPC không hợp lệ.');
+      }
+
+      if (live.warehouseId !== params.activeWarehouseId) {
+        failureCode = 'INVALID_WAREHOUSE';
+        throw new Error('Lô EPC không thuộc kho đang làm việc.');
+      }
+
+      const existingHistory = live.receiptRevocationHistory ?? [];
+      const priorOp = existingHistory.find((r) => r.operationId === opId);
+      if (priorOp) {
+        alreadyApplied = true;
+        updatedBatch = live;
+        createdRecord = priorOp;
+        return working;
+      }
+
+      if (live.status !== EpcBatchStatus.RECONCILING) {
+        failureCode = 'INVALID_BATCH_STATUS';
+        throw new Error(
+          live.status === EpcBatchStatus.COMPLETED
+            ? 'Lô EPC đã hoàn thành — không thể hủy xác nhận EPC.'
+            : 'Chỉ có thể hủy xác nhận EPC khi lô đang ở trạng thái Đang đối soát.'
+        );
+      }
+
+      const currentRevision = getBatchReconciliationRevision(live);
+      if (
+        typeof params.expectedReconciliationRevision === 'number' &&
+        params.expectedReconciliationRevision !== currentRevision
+      ) {
+        failureCode = 'STALE_SELECTION';
+        throw new Error(
+          'Chu kỳ đối soát của lô EPC đã thay đổi. Vui lòng kiểm tra lại danh sách trước khi hủy xác nhận.'
+        );
+      }
+
+      if (params.expectedSelectionSignature) {
+        const liveSig = buildBulkSelectionSignature(uniqueTagIds);
+        if (liveSig !== params.expectedSelectionSignature) {
+          failureCode = 'STALE_SELECTION';
+          throw new Error(
+            'Danh sách EPC đã chọn không khớp với xác nhận trước đó. Vui lòng chọn lại.'
+          );
+        }
+      }
+
+      // Evaluate EVERY selected tag atomically — zero partial revocation allowed
+      const evaluations = uniqueTagIds.map((tagId) =>
+        evaluateBatchTagRevocationEligibility(working, live, tagId)
+      );
+      const ineligible = evaluations.filter((e) => !e.eligible);
+      if (ineligible.length > 0) {
+        blockedItems = ineligible;
+        const hasOnlyNotConfirmed = ineligible.every(
+          (e) => e.lockCode === 'NOT_CONFIRMED' || e.lockCode === 'TAG_NOT_FOUND'
+        );
+        failureCode = hasOnlyNotConfirmed
+          ? 'STALE_SELECTION'
+          : 'INELIGIBLE_SELECTION';
+        throw new Error(
+          ineligible[0].lockReason ??
+            `Có ${ineligible.length} EPC không đủ điều kiện hủy xác nhận.`
+        );
+      }
+
+      const evalByTagId = new Map(evaluations.map((e) => [e.tagId, e]));
+      const revocationItems: BatchReceiptRevocationItem[] = [];
+
+      const nextMemberships = live.expectedEpcMemberships.map((member) => {
+        const ev = evalByTagId.get(member.tagId);
+        if (!ev || !ev.restoredReceiptState) {
+          return member;
+        }
+        revocationItems.push({
+          tagId: member.tagId,
+          canonicalEpcCode: member.canonicalEpcCode,
+          previousStateBeforeRevocation: BatchTagReceiptState.RECEIPT_CONFIRMED,
+          restoredReceiptState: ev.restoredReceiptState,
+          originalConfirmedSessionId: member.confirmedSessionId,
+          originalConfirmedAt: member.confirmedAt,
+        });
+        return {
+          ...member,
+          receiptState: ev.restoredReceiptState,
+          confirmedAt: null,
+          confirmedSessionId: null,
+          previousStateBeforeConfirmation: null,
+          confirmedInRevision: null,
+        };
+      });
+
+      // Preserve original confirmation history — mark active valid records with revocation reference
+      const revokedTagIdSet = new Set(uniqueTagIds);
+      const nextValidResults = live.recordedValidResults.map((rec) => {
+        if (revokedTagIdSet.has(rec.tagId) && !rec.revokedByOperationId) {
+          return {
+            ...rec,
+            revokedByOperationId: opId,
+            revokedAt: nowIso,
+          };
+        }
+        return rec;
+      });
+
+      const revocationRecord: BatchReceiptRevocationRecord = {
+        revocationId: `REV-${live.id}-${existingHistory.length + 1}`,
+        operationId: opId,
+        batchId: live.id,
+        reconciliationRevision: currentRevision,
+        revokedAt: nowIso,
+        revokedById: perm.resolvedActorId,
+        revokedByName: perm.resolvedActorName,
+        policyAuthority: 'BOUNDED_PROTOTYPE_POLICY_P8_RECEIPT_REVOCATION_V1.0',
+        items: revocationItems,
+      };
+
+      const nextDoc: EpcBatchDocument = {
+        ...live,
+        updatedAt: nowIso,
+        expectedEpcMemberships: nextMemberships,
+        recordedValidResults: nextValidResults,
+        receiptRevocationHistory: [...existingHistory, revocationRecord],
+      };
+
+      updatedBatch = nextDoc;
+      createdRecord = revocationRecord;
+      working.epcBatches[idx] = nextDoc;
+
+      appendAuditEvent(working, {
+        eventId: `AUD-P8-REV-${opId}`,
+        eventType: 'EPC_BATCH_RECEIPT_REVOKED',
+        moduleId: 'P8',
+        warehouseId: live.warehouseId,
+        actorId: perm.resolvedActorId,
+        actorName: perm.resolvedActorName,
+        actorRole: perm.resolvedRole,
+        entityType: 'EPC_BATCH',
+        entityId: live.id,
+        documentCode: live.documentCode,
+        beforeState: {
+          revokedCount: revocationItems.length,
+          tagIds: uniqueTagIds,
+        },
+        afterState: {
+          revocationId: revocationRecord.revocationId,
+          reconciliationRevision: currentRevision,
+          restoredStates: revocationItems.map((i) => ({
+            tagId: i.tagId,
+            epcCode: i.canonicalEpcCode,
+            restoredReceiptState: i.restoredReceiptState,
+          })),
+        },
+        summary: `Hủy xác nhận nhận ${revocationItems.length} EPC trong ${live.documentCode} (chu kỳ #${currentRevision}) và khôi phục trạng thái trước khi xác nhận.`,
+        occurredAt: nowIso,
+      });
+
+      return working;
+    },
+    { requireDurablePersistence: true }
+  );
+
+  if (!commitResult.committed || !updatedBatch) {
+    const isPersistenceFailure =
+      !failureCode && commitResult.rejectionCode === 'PERSISTENCE_FAILED';
+
+    if (isPersistenceFailure) {
+      return {
+        success: false,
+        revokedCount: 0,
+        revokedTagIds: [],
+        errorCode: 'PERSISTENCE_FAILED',
+        errorMessage:
+          'Không thể lưu thao tác hủy xác nhận EPC vào bộ nhớ thiết bị. Trạng thái lô EPC vẫn được giữ nguyên.',
+        persistenceOutcome: commitResult.persistenceOutcome,
+      };
+    }
+
+    return {
+      success: false,
+      revokedCount: 0,
+      revokedTagIds: [],
+      blockedItems,
+      errorCode: failureCode ?? 'COMMIT_FAILED',
+      errorMessage:
+        commitResult.updaterError ??
+        'Không thể hủy xác nhận các EPC đã chọn.',
+      persistenceOutcome: commitResult.persistenceOutcome,
+    };
+  }
+
+  const finalRevokedTagIds =
+    createdRecord?.items.map((i) => i.tagId) ?? uniqueTagIds;
+
+  return {
+    success: true,
+    alreadyApplied,
+    revokedCount: finalRevokedTagIds.length,
+    revokedTagIds: finalRevokedTagIds,
+    revocationRecord: createdRecord,
+    batch: updatedBatch,
+    persistenceOutcome: commitResult.persistenceOutcome,
+  };
+}
+
+

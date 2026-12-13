@@ -1,4 +1,9 @@
+import { Ban, CheckCircle2, Save } from 'lucide-react';
 import React from 'react';
+import {
+  FloatingActionItem,
+  GlobalFloatingActionMenu,
+} from '../../../components/shared/GlobalFloatingActionMenu';
 
 export interface ReceivingActionFooterProps {
   canComplete: boolean;
@@ -6,13 +11,15 @@ export interface ReceivingActionFooterProps {
   blockingHelperText?: string | null;
   onSaveDraft: () => void;
   onComplete: () => void;
+  /** Phase 07 R2.5: Only persisted receiving drafts may show "Hủy phiếu" inside FAB */
+  canCancelDraft?: boolean;
+  onCancelDraft?: () => void;
+  /** Hide FAB while confirmation/loading/error dialogs are open. */
+  hidden?: boolean;
 }
 
 /**
- * Updated 29/04 RFID Receiving Editor Sticky Action Footer (Nodes 2682:2, 2682:134, 2682:355).
- * Two equal-width 48px actions:
- * - Left: Lưu tạm (Black #000000, white text)
- * - Right: Hoàn thành (Blue #155DFC when enabled, #D1D5DC / #6A7282 when disabled)
+ * Phase 07 R2.4 & R2.5 — P2 RFID Receiving Action Menu (GlobalFloatingActionMenu).
  */
 export const ReceivingActionFooter: React.FC<ReceivingActionFooterProps> = ({
   canComplete,
@@ -20,37 +27,58 @@ export const ReceivingActionFooter: React.FC<ReceivingActionFooterProps> = ({
   blockingHelperText,
   onSaveDraft,
   onComplete,
+  canCancelDraft = false,
+  onCancelDraft,
+  hidden = false,
 }) => {
-  return (
-    <div className="sticky bottom-0 z-20 bg-white border-t border-[#E5E7EB] px-[16px] pt-[12px] pb-[max(16px,env(safe-area-inset-bottom))]">
-      {!canComplete && blockingHelperText && (
-        <p className="mb-[10px] text-[12px] leading-[17px] text-[#C10007] text-center">
-          {blockingHelperText}
-        </p>
-      )}
-      <div className="grid grid-cols-2 gap-[12px]">
-        <button
-          type="button"
-          onClick={onSaveDraft}
-          disabled={isBusy}
-          className="h-[48px] rounded-[14px] bg-[#000000] text-white text-[15px] font-semibold hover:bg-[#1F2937] active:bg-[#111827] disabled:opacity-50 transition-colors cursor-pointer"
-        >
-          Lưu tạm
-        </button>
+  const actions: FloatingActionItem[] = [
+    {
+      id: 'p2-complete',
+      label: 'Hoàn thành',
+      icon: <CheckCircle2 className="w-[18px] h-[18px]" />,
+      onClick: onComplete,
+      variant: 'primary',
+      disabled: !canComplete || isBusy,
+      disabledReason: !canComplete
+        ? blockingHelperText ?? 'Chưa đủ điều kiện hoàn thành phiếu nhận'
+        : undefined,
+    },
+    {
+      id: 'p2-save-draft',
+      label: 'Lưu tạm',
+      icon: <Save className="w-[18px] h-[18px]" />,
+      onClick: onSaveDraft,
+      variant: 'dark',
+      disabled: isBusy,
+    },
+  ];
 
-        <button
-          type="button"
-          onClick={onComplete}
-          disabled={!canComplete || isBusy}
-          className={
-            canComplete && !isBusy
-              ? 'h-[48px] rounded-[14px] bg-[#155DFC] text-white text-[15px] font-semibold hover:bg-[#1447E6] active:bg-[#193CB8] transition-colors cursor-pointer'
-              : 'h-[48px] rounded-[14px] bg-[#D1D5DC] text-[#6A7282] text-[15px] font-semibold cursor-not-allowed'
-          }
+  if (canCancelDraft && onCancelDraft) {
+    actions.push({
+      id: 'p2-cancel-draft',
+      label: 'Hủy phiếu',
+      icon: <Ban className="w-[18px] h-[18px]" />,
+      onClick: onCancelDraft,
+      variant: 'destructive',
+      disabled: isBusy,
+    });
+  }
+
+  return (
+    <>
+      {!canComplete && blockingHelperText && (
+        <div
+          role="alert"
+          className="mx-[16px] mb-[12px] rounded-[10px] border border-[#FECACA] bg-[#FEF2F2] px-[12px] py-[8px] text-[12px] leading-[17px] text-[#C10007] text-center font-medium"
         >
-          Hoàn thành
-        </button>
-      </div>
-    </div>
+          {blockingHelperText}
+        </div>
+      )}
+      <GlobalFloatingActionMenu
+        actions={actions}
+        hidden={hidden}
+        ariaLabel="Thao tác phiếu nhận hàng"
+      />
+    </>
   );
 };

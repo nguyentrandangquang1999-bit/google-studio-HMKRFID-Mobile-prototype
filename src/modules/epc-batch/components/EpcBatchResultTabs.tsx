@@ -11,8 +11,8 @@ interface EpcBatchResultTabsProps {
 }
 
 /**
- * Three-tab EPC reconciliation bar (Chưa quét | Quét hợp lệ | Quét không hợp lệ)
- * with semantic counter badges beneath each label and blue active underline (Section XV & XVIII).
+ * Three-tab EPC reconciliation bar (Chưa quét | Hợp lệ | Không hợp lệ)
+ * Canonical labels per HUMAN_BA_GLOBAL_EPC_LIST_OVERRIDE_V1.0 (HUMAN_BA_UX_OVERRIDE).
  */
 export const EpcBatchResultTabs: React.FC<EpcBatchResultTabsProps> = ({
   activeTab,
@@ -35,13 +35,13 @@ export const EpcBatchResultTabs: React.FC<EpcBatchResultTabsProps> = ({
     },
     {
       key: 'VALID',
-      label: 'Quét hợp lệ',
+      label: 'Hợp lệ',
       count: validCount,
       badgeClass: 'bg-[#DCFCE7] text-[#008236]',
     },
     {
       key: 'INVALID',
-      label: 'Quét không hợp lệ',
+      label: 'Không hợp lệ',
       count: invalidCount,
       badgeClass: 'bg-[#FFE2E2] text-[#C10007]',
     },

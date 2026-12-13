@@ -1,12 +1,55 @@
-import { AlertCircle, CheckCircle2, Radio, SlidersHorizontal, X } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowLeft,
+  CheckCircle2,
+  Info,
+  Radio,
+  SlidersHorizontal,
+  Trash2,
+  X,
+} from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import { CompactSaveIndicator } from '../../../components/shared/DraftRecoveryControls';
+import {
+  EpcBulkDeleteConfirmationDialog,
+  EpcBulkSelectionBar,
+  EpcInlineFeedbackToast,
+  EpcListSearchBar,
+  EpcSearchEmptyState,
+  EpcValidBulkRemoveConfirmationDialog,
+  useEpcFeedbackToast,
+} from '../../../components/shared/EpcListStandardControls';
+import {
+  EpcSortFilterSheet,
+  formatActiveEpcSortLabel,
+  useScopedEpcPresentation,
+} from '../../../components/shared/EpcSortFilterControls';
+import {
+  GlobalFloatingActionItem,
+  GlobalFloatingActionMenu,
+} from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
 import {
   EpcBatchStatus,
   RecordedBatchValidResult,
 } from '../../../domain/models/epcBatch';
+import {
+  buildBulkSelectionSignature,
+  computeSelectAllState,
+  countSelectedVisibleIds,
+  findSiblingTabEpcMatch,
+  toggleSelectAllVisibleIds,
+  toggleSingleEpcSelection,
+} from '../../../services/utils/epcListUtils';
+import {
+  buildPresentationScopeKey,
+  EpcSortableDescriptor,
+  getAvailableEpcFilterGroups,
+  getAvailableEpcSortOptions,
+  processEpcListPresentation,
+} from '../../../services/utils/epcSortFilterUtils';
 import { useActorPermission } from '../../../state/auth/ActorPermissionContext';
 import {
   EpcBatchCompletionDialog,
@@ -25,6 +68,10 @@ import { EpcBatchTagCard } from '../components/EpcBatchTagCard';
 import { P8_ROUTE_PATHS } from '../p8Routes';
 import { evaluateBatchCompletionEligibility } from '../services/batchCompletionService';
 import { calculateBatchPersistedCounters } from '../services/batchCounterCalculator';
+import {
+  BatchTagRevocationEligibility,
+  evaluateBatchTagRevocationEligibility,
+} from '../services/batchReconciliationService';
 import { evaluateBatchMembershipIntegrity } from '../services/batchTagEligibilityPolicy';
 import { useEpcBatch } from '../state/EpcBatchContext';
 import { EpcBatchCompletedScreen } from './EpcBatchCompletedScreen';
@@ -33,7 +80,12 @@ import { EpcBatchCompletedScreen } from './EpcBatchCompletedScreen';
  * P8 Batch Detail Screen — Routes cleanly between:
  * - RECONCILING Detail (Sources 1251:120, 1251:220, 1251:251, 1251:900, 1251:1016,
  *   1251:1147, 1251:1219, 1251:1395, 1251:1530, 1251:1557)
- * - COMPLETED Read-Only Detail (Source 1251:1411 via EpcBatchCompletedScreen)
+ * - COMPLETED Read-Only Detail (Source 452:1625 via EpcBatchCompletedScreen)
+ *
+ * Enhanced with HUMAN_BA_GLOBAL_EPC_LIST_OVERRIDE_V1.0 controls (HUMAN_BA_UX_OVERRIDE):
+ * - Canonical 3-tab labels: Chưa quét | Hợp lệ | Không hợp lệ.
+ * - Unified EPC Search Bar, #01 sequence numbers preserved during search, Copy EPC on every row.
+ * - 3-state Search-Scoped Checkbox / Select All & atomic Bulk Delete Confirmation on INVALID tab ONLY.
  */
 export const EpcBatchDetailScreen: React.FC<ModuleRouteRendererProps> = ({
   activeWarehouse,
@@ -45,6 +97,8 @@ export const EpcBatchDetailScreen: React.FC<ModuleRouteRendererProps> = ({
     detailInitialTab,
     setDetailInitialTab,
     resolveActiveBatchInvalidObservation,
+    resolveActiveBatchInvalidObservations,
+    revokeActiveBatchConfirmedTags,
     completeActiveBatch,
     simulateNextCompletionFailure,
     setSimulateNextCompletionFailure,
@@ -64,6 +118,43 @@ export const EpcBatchDetailScreen: React.FC<ModuleRouteRendererProps> = ({
   );
   const [showPrototypeTools, setShowPrototypeTools] = useState(false);
 
+  // Global EPC List UX states (HUMAN_BA_UX_OVERRIDE + R2.6 Sort/Filter) — ALWAYS declared before early returns
+  const [selectedInvalidObsIds, setSelectedInvalidObsIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [bulkDeleteConfirmOpen, setBulkDeleteConfirmOpen] = useState(false);
+  const [selectedValidTagIds, setSelectedValidTagIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [validBulkRemoveConfirmOpen, setValidBulkRemoveConfirmOpen] =
+    useState(false);
+  const scopeKey = buildPresentationScopeKey({
+    moduleId: 'P8',
+    warehouseId: activeWarehouse.id,
+    documentId: activeBatch?.id ?? null,
+    tabId: activeTab,
+  });
+  const {
+    searchQuery,
+    searchMode,
+    sortKey,
+    filters,
+    activeSortFilterCount,
+    setManualSearchQuery,
+    applyQrSearchResult,
+    clearSearch,
+    applySortAndFilters,
+    resetSortAndFilters,
+    qrOpenToken,
+    requestOpenQrScanner,
+  } = useScopedEpcPresentation(scopeKey, () => {
+    setSelectedInvalidObsIds(new Set());
+    setSelectedValidTagIds(new Set());
+  });
+  const [qrModalOpen, setQrModalOpen] = useState(false);
+  const [sortFilterSheetOpen, setSortFilterSheetOpen] = useState(false);
+  const { toast, showFeedback } = useEpcFeedbackToast();
+
   const pendingCompletionSignatureRef = useRef<string | undefined>(undefined);
   const pendingCompletionRequestIdRef = useRef<string>('');
   const completionSeqRef = useRef(0);
@@ -71,15 +162,46 @@ export const EpcBatchDetailScreen: React.FC<ModuleRouteRendererProps> = ({
 
   useEffect(() => {
     setActiveTab(detailInitialTab);
+    setSelectedInvalidObsIds(new Set());
+    setSelectedValidTagIds(new Set());
   }, [detailInitialTab, activeBatch?.id]);
+
+  useEffect(() => {
+    setSelectedInvalidObsIds(new Set());
+    setSelectedValidTagIds(new Set());
+  }, [searchQuery, sortKey, filters, activeTab]);
+
+  const handleTabChange = (nextTab: EpcBatchTabKey) => {
+    setActiveTab(nextTab);
+    setSelectedInvalidObsIds(new Set());
+    setSelectedValidTagIds(new Set());
+  };
+
+  const handleSearchChange = (nextQuery: string) => {
+    setManualSearchQuery(nextQuery);
+    setSelectedInvalidObsIds(new Set());
+    setSelectedValidTagIds(new Set());
+  };
+
+  const handleQrSearchResult = (epcCode: string) => {
+    applyQrSearchResult(epcCode);
+    setSelectedInvalidObsIds(new Set());
+    setSelectedValidTagIds(new Set());
+  };
+
+  const handleClearSearch = () => {
+    clearSearch();
+    setSelectedInvalidObsIds(new Set());
+    setSelectedValidTagIds(new Set());
+  };
 
   const handleBackToList = () => {
     setDetailInitialTab('UNSCANNED');
     onNavigate(P8_ROUTE_PATHS.LIST);
   };
 
-  // Compute counters, membership integrity, eligibility, and memoized valid list BEFORE early returns
-  // so React hook order never varies when activeBatch transitions from RECONCILING -> COMPLETED (P8-F01/P8-F02 safeguard).
+  // Compute counters, membership integrity, eligibility, and filtered lists BEFORE early returns
+  // so React hook order never varies when activeBatch transitions from RECONCILING -> COMPLETED.
   const counters = useMemo(
     () => (activeBatch ? calculateBatchPersistedCounters(activeBatch) : null),
     [activeBatch]
@@ -106,10 +228,14 @@ export const EpcBatchDetailScreen: React.FC<ModuleRouteRendererProps> = ({
 
   // Valid EPC list synchronized strictly with persisted confirmed memberships
   const validDisplayList = useMemo<RecordedBatchValidResult[]>(() => {
-    if (!activeBatch || !counters) return [];
-    const byTagId = new Map(
-      activeBatch.recordedValidResults.map((r) => [r.tagId, r])
-    );
+    const batch = activeBatch;
+    if (!batch || !counters) return [];
+    const byTagId = new Map<string, RecordedBatchValidResult>();
+    for (const r of batch.recordedValidResults) {
+      if (!r.revokedByOperationId) {
+        byTagId.set(r.tagId, r);
+      }
+    }
     return counters.confirmedMemberships.map((m) => {
       const rec = byTagId.get(m.tagId);
       if (rec) return rec;
@@ -126,6 +252,235 @@ export const EpcBatchDetailScreen: React.FC<ModuleRouteRendererProps> = ({
       };
     });
   }, [activeBatch, counters]);
+
+  // Phase 07 R2.5: Current-cycle receipt revocation eligibility for visible valid EPC rows
+  const validEligibilityByTagId = useMemo(() => {
+    const map = new Map<string, BatchTagRevocationEligibility>();
+    if (activeBatch) {
+      for (const rec of validDisplayList) {
+        map.set(
+          rec.tagId,
+          evaluateBatchTagRevocationEligibility(dataset, activeBatch, rec.tagId)
+        );
+      }
+    }
+    return map;
+  }, [dataset, activeBatch, validDisplayList]);
+
+  const unscannedDescriptor = useMemo<
+    EpcSortableDescriptor<NonNullable<typeof counters>['unscannedMemberships'][number]>
+  >(
+    () => ({
+      getId: (m) => m.tagId,
+      getEpcCode: (m) => m.canonicalEpcCode,
+      getLifecycleState: (m) => m.receiptState,
+    }),
+    []
+  );
+
+  const validDescriptor = useMemo<EpcSortableDescriptor<RecordedBatchValidResult>>(
+    () => ({
+      getId: (rec) => rec.recordId,
+      getEpcCode: (rec) => rec.canonicalEpcCode,
+      getScannedAt: (rec) => rec.recordedAt,
+      getActionability: (rec) =>
+        validEligibilityByTagId.get(rec.tagId)?.eligible
+          ? 'REMOVABLE'
+          : 'LOCKED',
+      getLifecycleState: (rec) => rec.previousReceiptState,
+    }),
+    [validEligibilityByTagId]
+  );
+
+  const invalidDescriptor = useMemo<
+    EpcSortableDescriptor<NonNullable<typeof counters>['unresolvedInvalidObservations'][number]>
+  >(
+    () => ({
+      getId: (obs) => obs.observationId,
+      getEpcCode: (obs) => obs.canonicalEpcCode,
+      getScannedAt: (obs) => obs.recordedAt,
+      getInvalidReason: (obs) => obs.reason,
+    }),
+    []
+  );
+
+  const filteredUnscannedRows = useMemo(
+    () =>
+      processEpcListPresentation({
+        items: counters?.unscannedMemberships ?? [],
+        descriptor: unscannedDescriptor,
+        searchQuery,
+        searchMode,
+        sortKey,
+        filters,
+      }).visibleRows,
+    [counters?.unscannedMemberships, unscannedDescriptor, searchQuery, searchMode, sortKey, filters]
+  );
+
+  const filteredValidRows = useMemo(
+    () =>
+      processEpcListPresentation({
+        items: validDisplayList,
+        descriptor: validDescriptor,
+        searchQuery,
+        searchMode,
+        sortKey,
+        filters,
+      }).visibleRows,
+    [validDisplayList, validDescriptor, searchQuery, searchMode, sortKey, filters]
+  );
+
+  const filteredInvalidRows = useMemo(
+    () =>
+      processEpcListPresentation({
+        items: counters?.unresolvedInvalidObservations ?? [],
+        descriptor: invalidDescriptor,
+        searchQuery,
+        searchMode,
+        sortKey,
+        filters,
+      }).visibleRows,
+    [counters?.unresolvedInvalidObservations, invalidDescriptor, searchQuery, searchMode, sortKey, filters]
+  );
+
+  const activeSortOptions = useMemo(() => {
+    if (activeTab === 'UNSCANNED') {
+      return getAvailableEpcSortOptions(
+        counters?.unscannedMemberships ?? [],
+        unscannedDescriptor
+      );
+    }
+    if (activeTab === 'VALID') {
+      return getAvailableEpcSortOptions(validDisplayList, validDescriptor);
+    }
+    return getAvailableEpcSortOptions(
+      counters?.unresolvedInvalidObservations ?? [],
+      invalidDescriptor
+    );
+  }, [
+    activeTab,
+    counters?.unscannedMemberships,
+    counters?.unresolvedInvalidObservations,
+    validDisplayList,
+    unscannedDescriptor,
+    validDescriptor,
+    invalidDescriptor,
+  ]);
+
+  const activeFilterGroups = useMemo(() => {
+    if (activeTab === 'UNSCANNED') {
+      return getAvailableEpcFilterGroups(
+        counters?.unscannedMemberships ?? [],
+        unscannedDescriptor
+      );
+    }
+    if (activeTab === 'VALID') {
+      return getAvailableEpcFilterGroups(validDisplayList, validDescriptor);
+    }
+    return getAvailableEpcFilterGroups(
+      counters?.unresolvedInvalidObservations ?? [],
+      invalidDescriptor
+    );
+  }, [
+    activeTab,
+    counters?.unscannedMemberships,
+    counters?.unresolvedInvalidObservations,
+    validDisplayList,
+    unscannedDescriptor,
+    validDescriptor,
+    invalidDescriptor,
+  ]);
+
+  const qrCandidates = useMemo(() => {
+    const all = [
+      ...(counters?.unscannedMemberships ?? []).map((m) => m.canonicalEpcCode),
+      ...validDisplayList.map((r) => r.canonicalEpcCode),
+      ...(counters?.unresolvedInvalidObservations ?? []).map(
+        (o) => o.canonicalEpcCode
+      ),
+    ];
+    return Array.from(new Set(all));
+  }, [
+    counters?.unscannedMemberships,
+    validDisplayList,
+    counters?.unresolvedInvalidObservations,
+  ]);
+
+  const siblingTabMatch = useMemo(() => {
+    if (!searchQuery.trim()) return null;
+    const allTabs: {
+      tabId: EpcBatchTabKey;
+      tabLabel: string;
+      epcCodes: string[];
+    }[] = [
+      {
+        tabId: 'UNSCANNED',
+        tabLabel: 'Chưa quét',
+        epcCodes: (counters?.unscannedMemberships ?? []).map(
+          (m) => m.canonicalEpcCode
+        ),
+      },
+      {
+        tabId: 'VALID',
+        tabLabel: 'Hợp lệ',
+        epcCodes: validDisplayList.map((r) => r.canonicalEpcCode),
+      },
+      {
+        tabId: 'INVALID',
+        tabLabel: 'Không hợp lệ',
+        epcCodes: (counters?.unresolvedInvalidObservations ?? []).map(
+          (o) => o.canonicalEpcCode
+        ),
+      },
+    ];
+    return findSiblingTabEpcMatch(
+      searchQuery,
+      allTabs.filter((t) => t.tabId !== activeTab)
+    );
+  }, [
+    searchQuery,
+    activeTab,
+    counters?.unscannedMemberships,
+    validDisplayList,
+    counters?.unresolvedInvalidObservations,
+  ]);
+
+  const visibleInvalidObsIds = useMemo(
+    () => filteredInvalidRows.map((row) => row.item.observationId),
+    [filteredInvalidRows]
+  );
+
+  const selectAllState = useMemo(
+    () => computeSelectAllState(visibleInvalidObsIds, selectedInvalidObsIds),
+    [visibleInvalidObsIds, selectedInvalidObsIds]
+  );
+
+  const selectedVisibleInvalidCount = useMemo(
+    () => countSelectedVisibleIds(visibleInvalidObsIds, selectedInvalidObsIds),
+    [visibleInvalidObsIds, selectedInvalidObsIds]
+  );
+
+  const visibleEligibleValidTagIds = useMemo(
+    () =>
+      filteredValidRows
+        .filter((row) => validEligibilityByTagId.get(row.item.tagId)?.eligible)
+        .map((row) => row.item.tagId),
+    [filteredValidRows, validEligibilityByTagId]
+  );
+
+  const lockedVisibleValidCount =
+    filteredValidRows.length - visibleEligibleValidTagIds.length;
+
+  const validSelectAllState = useMemo(
+    () => computeSelectAllState(visibleEligibleValidTagIds, selectedValidTagIds),
+    [visibleEligibleValidTagIds, selectedValidTagIds]
+  );
+
+  const selectedVisibleValidCount = useMemo(
+    () =>
+      countSelectedVisibleIds(visibleEligibleValidTagIds, selectedValidTagIds),
+    [visibleEligibleValidTagIds, selectedValidTagIds]
+  );
 
   if (!activeBatch || !counters) {
     return (
@@ -177,7 +532,58 @@ export const EpcBatchDetailScreen: React.FC<ModuleRouteRendererProps> = ({
       setInlineActionError(
         res.errorMessage ?? 'Không thể xóa kết quả EPC không hợp lệ.'
       );
+      return;
     }
+    setSelectedInvalidObsIds((prev) => {
+      const next = new Set(prev);
+      next.delete(observationId);
+      return next;
+    });
+    showFeedback('Đã xóa 1 EPC lỗi.', true);
+  };
+
+  const handleConfirmBulkDelete = () => {
+    const targets = visibleInvalidObsIds.filter((id) =>
+      selectedInvalidObsIds.has(id)
+    );
+    setBulkDeleteConfirmOpen(false);
+    if (targets.length === 0) return;
+
+    setInlineActionError(null);
+    const res = resolveActiveBatchInvalidObservations(targets);
+    if (!res.success) {
+      setInlineActionError(
+        res.errorMessage ??
+          'Không thể xóa hàng loạt EPC không hợp lệ. Dữ liệu cũ vẫn được giữ nguyên.'
+      );
+      return;
+    }
+    setSelectedInvalidObsIds(new Set());
+    showFeedback(`Đã xóa ${res.resolvedCount} EPC lỗi.`, true);
+  };
+
+  const handleConfirmValidBulkRevoke = () => {
+    const targets = visibleEligibleValidTagIds.filter((id) =>
+      selectedValidTagIds.has(id)
+    );
+    setValidBulkRemoveConfirmOpen(false);
+    if (targets.length === 0) return;
+
+    setInlineActionError(null);
+    const signature = buildBulkSelectionSignature(targets);
+    const res = revokeActiveBatchConfirmedTags(targets, signature);
+    if (!res.success) {
+      setInlineActionError(
+        res.errorMessage ??
+          'Không thể hủy xác nhận các EPC đã chọn. Dữ liệu lô EPC vẫn được giữ nguyên.'
+      );
+      return;
+    }
+    setSelectedValidTagIds(new Set());
+    showFeedback(
+      `Đã hủy xác nhận ${res.revokedCount} EPC hợp lệ và khôi phục trạng thái trước quét.`,
+      true
+    );
   };
 
   const executeCompletionCommit = (partialConfirmed: boolean) => {
@@ -231,6 +637,20 @@ export const EpcBatchDetailScreen: React.FC<ModuleRouteRendererProps> = ({
     setFailureError(null);
   };
 
+  const currentTabTotalCount =
+    activeTab === 'UNSCANNED'
+      ? counters.unscannedMemberships.length
+      : activeTab === 'VALID'
+        ? validDisplayList.length
+        : counters.unresolvedInvalidObservations.length;
+
+  const currentTabVisibleCount =
+    activeTab === 'UNSCANNED'
+      ? filteredUnscannedRows.length
+      : activeTab === 'VALID'
+        ? filteredValidRows.length
+        : filteredInvalidRows.length;
+
   const sourceNodeId =
     counters.confirmedCount === 0 && counters.unresolvedInvalidCount === 0
       ? '1251:120'
@@ -277,6 +697,14 @@ export const EpcBatchDetailScreen: React.FC<ModuleRouteRendererProps> = ({
           batch={activeBatch}
           expectedCount={counters.expectedCount}
         />
+
+        {/* Phase 07 R2.6 (Góp ý #8): Compact inline Official Committed Indicator */}
+        <div className="bg-white border-b border-[#E5E7EB] px-[16px] py-[10px]">
+          <CompactSaveIndicator
+            status="OFFICIAL_COMMITTED"
+            lastBusinessSavedAt={activeBatch.updatedAt}
+          />
+        </div>
 
         {/* Section 03 — Bulk Scan Action */}
         <section className="bg-white border-b border-[#E5E7EB] px-[16px] py-[14px] space-y-[10px]">
@@ -344,13 +772,35 @@ export const EpcBatchDetailScreen: React.FC<ModuleRouteRendererProps> = ({
 
           <EpcBatchResultTabs
             activeTab={activeTab}
-            onChangeTab={setActiveTab}
+            onChangeTab={handleTabChange}
             unscannedCount={counters.unscannedCount}
             validCount={counters.confirmedCount}
             invalidCount={counters.unresolvedInvalidCount}
           />
 
           <div className="bg-[#F9FAFB] px-[16px] py-[14px] space-y-[10px]">
+            <EpcInlineFeedbackToast toast={toast} />
+
+            {/* Unified EPC Search Bar + QR Search + Sort/Filter for current tab */}
+            {currentTabTotalCount > 0 && (
+              <EpcListSearchBar
+                value={searchQuery}
+                onChange={handleSearchChange}
+                searchMode={searchMode}
+                onQrScanResult={handleQrSearchResult}
+                qrCandidates={qrCandidates}
+                qrContextLabel={activeBatch.documentCode}
+                onQrScannerOpenChange={setQrModalOpen}
+                openQrTrigger={qrOpenToken}
+                visibleCount={currentTabVisibleCount}
+                totalCount={currentTabTotalCount}
+                onOpenSortFilter={() => setSortFilterSheetOpen(true)}
+                activeSortFilterCount={activeSortFilterCount}
+                sortFilterActiveLabel={formatActiveEpcSortLabel(sortKey)}
+                onResetSortFilter={resetSortAndFilters}
+              />
+            )}
+
             {activeTab === 'UNSCANNED' && (
               <>
                 {counters.unscannedMemberships.length === 0 ? (
@@ -364,13 +814,33 @@ export const EpcBatchDetailScreen: React.FC<ModuleRouteRendererProps> = ({
                       Tất cả EPC trong lô đã được xác nhận nhận
                     </p>
                   </div>
+                ) : filteredUnscannedRows.length === 0 ? (
+                  <EpcSearchEmptyState
+                    onClearSearch={handleClearSearch}
+                    onRescanQr={requestOpenQrScanner}
+                    activeTabLabel="Chưa quét"
+                    siblingTabHint={
+                      siblingTabMatch
+                        ? {
+                            tabLabel: siblingTabMatch.tabLabel,
+                            matchCount: siblingTabMatch.matchCount,
+                            onSwitchTab: () =>
+                              handleTabChange(
+                                siblingTabMatch.tabId as EpcBatchTabKey
+                              ),
+                          }
+                        : null
+                    }
+                  />
                 ) : (
-                  counters.unscannedMemberships.map((member) => (
+                  filteredUnscannedRows.map(({ item: member, sequenceLabel }) => (
                     <EpcBatchTagCard
                       key={member.tagId}
                       variant="UNSCANNED"
+                      sequenceLabel={sequenceLabel}
                       epcCode={member.canonicalEpcCode}
                       receiptState={member.receiptState}
+                      onCopyFeedback={showFeedback}
                     />
                   ))
                 )}
@@ -384,14 +854,76 @@ export const EpcBatchDetailScreen: React.FC<ModuleRouteRendererProps> = ({
                     Chưa có EPC hợp lệ được ghi nhận trong lô này.
                   </div>
                 ) : (
-                  validDisplayList.map((rec) => (
-                    <EpcBatchTagCard
-                      key={rec.recordId}
-                      variant="VALID_RECORDED"
-                      epcCode={rec.canonicalEpcCode}
-                      previousReceiptState={rec.previousReceiptState}
-                    />
-                  ))
+                  <>
+                    {filteredValidRows.length > 0 && (
+                      <EpcBulkSelectionBar
+                        variant="valid"
+                        selectAllState={validSelectAllState}
+                        selectedCount={selectedVisibleValidCount}
+                        visibleCount={visibleEligibleValidTagIds.length}
+                        lockedCount={lockedVisibleValidCount}
+                        onToggleSelectAll={() =>
+                          setSelectedValidTagIds((prev) =>
+                            toggleSelectAllVisibleIds(
+                              visibleEligibleValidTagIds,
+                              prev
+                            )
+                          )
+                        }
+                        onDeleteSelected={() =>
+                          setValidBulkRemoveConfirmOpen(true)
+                        }
+                        hideInlineDeleteButton
+                      />
+                    )}
+
+                    {filteredValidRows.length === 0 ? (
+                      <EpcSearchEmptyState
+                        onClearSearch={handleClearSearch}
+                        onRescanQr={requestOpenQrScanner}
+                        activeTabLabel="Hợp lệ"
+                        siblingTabHint={
+                          siblingTabMatch
+                            ? {
+                                tabLabel: siblingTabMatch.tabLabel,
+                                matchCount: siblingTabMatch.matchCount,
+                                onSwitchTab: () =>
+                                  handleTabChange(
+                                    siblingTabMatch.tabId as EpcBatchTabKey
+                                  ),
+                              }
+                            : null
+                        }
+                      />
+                    ) : (
+                      filteredValidRows.map(({ item: rec, sequenceLabel }) => {
+                        const elig = validEligibilityByTagId.get(rec.tagId);
+                        const isEligible = Boolean(elig?.eligible);
+                        return (
+                          <EpcBatchTagCard
+                            key={rec.recordId}
+                            variant="VALID_RECORDED"
+                            sequenceLabel={sequenceLabel}
+                            epcCode={rec.canonicalEpcCode}
+                            previousReceiptState={rec.previousReceiptState}
+                            selectable
+                            selected={
+                              isEligible && selectedValidTagIds.has(rec.tagId)
+                            }
+                            selectionDisabled={!isEligible}
+                            lockedReason={elig?.lockReason}
+                            onToggleSelect={() => {
+                              if (!isEligible) return;
+                              setSelectedValidTagIds((prev) =>
+                                toggleSingleEpcSelection(rec.tagId, prev)
+                              );
+                            }}
+                            onCopyFeedback={showFeedback}
+                          />
+                        );
+                      })
+                    )}
+                  </>
                 )}
               </>
             )}
@@ -405,7 +937,7 @@ export const EpcBatchDetailScreen: React.FC<ModuleRouteRendererProps> = ({
                   >
                     {hasResolvedAnyInvalid || counters.confirmedCount > 0 ? (
                       <p className="text-[14px] font-semibold text-[#008236]">
-                        ✓ Đã xử lý hết EPC không hợp lệ
+                        ✓ Đã xử lý hết EPC không hợp lệ.
                       </p>
                     ) : (
                       <p className="text-[13px] text-[#6A7282]">
@@ -414,17 +946,64 @@ export const EpcBatchDetailScreen: React.FC<ModuleRouteRendererProps> = ({
                     )}
                   </div>
                 ) : (
-                  counters.unresolvedInvalidObservations.map((obs) => (
-                    <EpcBatchTagCard
-                      key={obs.observationId}
-                      variant="INVALID_RECORDED"
-                      epcCode={obs.canonicalEpcCode}
-                      reason={obs.reason}
-                      onDelete={() =>
-                        handleDeleteInvalidObservation(obs.observationId)
-                      }
-                    />
-                  ))
+                  <>
+                    {/* 3-State Select All & Bulk Delete Bar strictly scoped to current visible invalid rows */}
+                    {visibleInvalidObsIds.length > 0 && (
+                      <EpcBulkSelectionBar
+                        selectAllState={selectAllState}
+                        selectedCount={selectedVisibleInvalidCount}
+                        visibleCount={visibleInvalidObsIds.length}
+                        onToggleSelectAll={() =>
+                          setSelectedInvalidObsIds((prev) =>
+                            toggleSelectAllVisibleIds(visibleInvalidObsIds, prev)
+                          )
+                        }
+                        onDeleteSelected={() => setBulkDeleteConfirmOpen(true)}
+                        hideInlineDeleteButton
+                      />
+                    )}
+
+                    {filteredInvalidRows.length === 0 ? (
+                      <EpcSearchEmptyState
+                        onClearSearch={handleClearSearch}
+                        onRescanQr={requestOpenQrScanner}
+                        activeTabLabel="Không hợp lệ"
+                        siblingTabHint={
+                          siblingTabMatch
+                            ? {
+                                tabLabel: siblingTabMatch.tabLabel,
+                                matchCount: siblingTabMatch.matchCount,
+                                onSwitchTab: () =>
+                                  handleTabChange(
+                                    siblingTabMatch.tabId as EpcBatchTabKey
+                                  ),
+                              }
+                            : null
+                        }
+                      />
+                    ) : (
+                      filteredInvalidRows.map(({ item: obs, sequenceLabel }) => (
+                        <EpcBatchTagCard
+                          key={obs.observationId}
+                          variant="INVALID_RECORDED"
+                          sequenceLabel={sequenceLabel}
+                          epcCode={obs.canonicalEpcCode}
+                          reason={obs.reason}
+                          selectable
+                          selected={selectedInvalidObsIds.has(obs.observationId)}
+                          onToggleSelect={() =>
+                            setSelectedInvalidObsIds((prev) =>
+                              toggleSingleEpcSelection(obs.observationId, prev)
+                            )
+                          }
+                          onDelete={() =>
+                            handleDeleteInvalidObservation(obs.observationId)
+                          }
+                          onCopyFeedback={showFeedback}
+                        />
+                      ))
+                    )}
+                  </>
                 )}
               </>
             )}
@@ -465,37 +1044,112 @@ export const EpcBatchDetailScreen: React.FC<ModuleRouteRendererProps> = ({
             </div>
           )}
         </div>
+        {/* Inline completion readiness hint (stays visible outside collapsed FAB) */}
+        {!eligibility.allowed && eligibility.reason && (
+          <div className="px-[16px] pt-[12px]">
+            <div
+              role="note"
+              className="rounded-[10px] bg-[#FFFBEB] border border-[#FDE68A] px-[12px] py-[10px] flex items-start gap-[8px] text-[12px] text-[#92400E]"
+            >
+              <Info size={15} className="shrink-0 mt-[1px]" aria-hidden="true" />
+              <span>{eligibility.reason}</span>
+            </div>
+          </div>
+        )}
       </div>
 
-      {/* Section 05 — Sticky Action Footer */}
-      <footer className="sticky bottom-0 z-20 bg-white border-t border-[#E5E7EB] px-[16px] py-[12px] space-y-[8px]">
-        {!eligibility.allowed && eligibility.reason && (
-          <p className="text-[12px] text-[#6A7282] text-center leading-[16px]">
-            {eligibility.reason}
-          </p>
-        )}
+      {/* Section 05 — Global Floating Action Menu */}
+      <GlobalFloatingActionMenu
+        actions={[
+          {
+            id: 'complete-batch',
+            label: 'Hoàn thành Lô',
+            tone: 'success',
+            icon: <CheckCircle2 size={17} aria-hidden="true" />,
+            disabled: !eligibility.allowed,
+            disabledReason: !eligibility.allowed
+              ? eligibility.reason
+              : undefined,
+            onClick: handleTapCompleteBatch,
+          },
+          ...(activeTab === 'VALID' && selectedVisibleValidCount > 0
+            ? [
+                {
+                  id: 'revoke-selected-valid',
+                  label: `Xóa đã chọn (${selectedVisibleValidCount})`,
+                  tone: 'danger' as const,
+                  icon: <Trash2 size={17} aria-hidden="true" />,
+                  onClick: () => setValidBulkRemoveConfirmOpen(true),
+                } satisfies GlobalFloatingActionItem,
+              ]
+            : []),
+          ...(activeTab === 'INVALID' && selectedVisibleInvalidCount > 0
+            ? [
+                {
+                  id: 'delete-selected',
+                  label: `Xóa đã chọn (${selectedVisibleInvalidCount})`,
+                  tone: 'danger' as const,
+                  icon: <Trash2 size={17} aria-hidden="true" />,
+                  onClick: () => setBulkDeleteConfirmOpen(true),
+                } satisfies GlobalFloatingActionItem,
+              ]
+            : []),
+          {
+            id: 'back-to-list',
+            label: 'Quay lại',
+            tone: 'neutral',
+            icon: <ArrowLeft size={17} aria-hidden="true" />,
+            onClick: handleBackToList,
+          },
+        ]}
+        selectionBadgeCount={
+          activeTab === 'INVALID'
+            ? selectedVisibleInvalidCount
+            : activeTab === 'VALID'
+              ? selectedVisibleValidCount
+              : 0
+        }
+        hidden={
+          bulkDeleteConfirmOpen ||
+          validBulkRemoveConfirmOpen ||
+          scanMethodOpen ||
+          partialDialogOpen ||
+          completingLoading ||
+          failureError !== null ||
+          qrModalOpen ||
+          sortFilterSheetOpen
+        }
+      />
 
-        <button
-          type="button"
-          disabled={!eligibility.allowed}
-          onClick={handleTapCompleteBatch}
-          className={`w-full h-[48px] rounded-[10px] text-[15px] font-semibold transition-colors ${
-            eligibility.allowed
-              ? 'bg-[#00A63E] hover:bg-[#008236] text-white cursor-pointer'
-              : 'bg-[#E5E7EB] text-[#99A1AF] cursor-not-allowed'
-          }`}
-        >
-          Hoàn thành Lô
-        </button>
+      <EpcSortFilterSheet
+        open={sortFilterSheetOpen}
+        onClose={() => setSortFilterSheetOpen(false)}
+        sortOptions={activeSortOptions}
+        filterGroups={activeFilterGroups}
+        appliedSortKey={sortKey}
+        appliedFilters={filters}
+        onApply={applySortAndFilters}
+      />
 
-        <button
-          type="button"
-          onClick={handleBackToList}
-          className="w-full h-[46px] rounded-[10px] bg-white border border-[#D1D5DC] hover:bg-[#F9FAFB] text-[#364153] text-[14px] font-semibold transition-colors cursor-pointer"
-        >
-          Quay lại
-        </button>
-      </footer>
+      {/* Bulk Invalid EPC Delete Confirmation Dialog (HUMAN_BA_UX_OVERRIDE) */}
+      <EpcBulkDeleteConfirmationDialog
+        open={bulkDeleteConfirmOpen}
+        selectedCount={selectedVisibleInvalidCount}
+        onCancel={() => setBulkDeleteConfirmOpen(false)}
+        onConfirm={handleConfirmBulkDelete}
+      />
+
+      {/* Bulk Valid EPC Current-Cycle Receipt Revocation Confirmation Dialog (Phase 07 R2.5) */}
+      <EpcValidBulkRemoveConfirmationDialog
+        open={validBulkRemoveConfirmOpen}
+        selectedCount={selectedVisibleValidCount}
+        title="Xác nhận xóa EPC hợp lệ (Hủy xác nhận nhận)"
+        bodyText={`Bạn có chắc muốn gỡ ${selectedVisibleValidCount} EPC hợp lệ khỏi danh sách đã xác nhận của chu kỳ đối soát hiện tại?`}
+        subNote="Các EPC sẽ được khôi phục về đúng trạng thái trước khi xác nhận (Đã tạo / Hủy (Lô) / Mất) để có thể quét lại. Lịch sử xác nhận cũ được bảo toàn kèm nhật ký hoàn tác. Không xóa mã EPC khỏi hệ thống."
+        confirmLabel="Xác nhận xóa"
+        onCancel={() => setValidBulkRemoveConfirmOpen(false)}
+        onConfirm={handleConfirmValidBulkRevoke}
+      />
 
       {/* Modal 1: Scan Method Selector (1251:220) */}
       <EpcBatchScanMethodDialog

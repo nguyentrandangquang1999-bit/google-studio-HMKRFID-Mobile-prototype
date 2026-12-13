@@ -17,6 +17,7 @@
 
 import {
   AlertTriangle,
+  ArrowLeft,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -25,12 +26,38 @@ import {
   ListChecks,
   Radio,
   Save,
+  XCircle,
 } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import {
+  CompactSaveIndicator,
+  DraftRecoveryDialog,
+} from '../../../components/shared/DraftRecoveryControls';
+import {
+  DraftCancellationConfirmationDialog,
+  EpcSearchEmptyState,
+} from '../../../components/shared/EpcListStandardControls';
+import {
+  SkuListSearchFilterBar,
+  SkuSortFilterSheet,
+  useScopedSkuPresentation,
+} from '../../../components/shared/EpcSortFilterControls';
+import {
+  GlobalFloatingActionItem,
+  GlobalFloatingActionMenu,
+} from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
 import {
+  buildPresentationScopeKey,
+  processSkuListPresentation,
+  SKU_SORT_LABELS,
+  SkuFilterTag,
+  SkuSortKey,
+} from '../../../services/utils/epcSortFilterUtils';
+import {
+  getPackingListStatusLabel,
   isPackingListDocument,
   SupplierReceivingLine,
   SupplierReceivingStatus,
@@ -63,7 +90,10 @@ import {
   evaluateReceivingCompletionEligibility,
   RETURN_RETAGGING_EXCESS_BLOCK_MESSAGE,
 } from '../services/supplierReceivingCompletionService';
-import { revalidateDraftAgainstLiveDataset } from '../services/supplierReceivingDraftService';
+import {
+  buildP10CancellationReviewSignature,
+  revalidateDraftAgainstLiveDataset,
+} from '../services/supplierReceivingDraftService';
 import { usePackingReceiving } from '../state/PackingReceivingContext';
 
 export const SupplierReceivingEditorScreen: React.FC<
@@ -74,21 +104,36 @@ export const SupplierReceivingEditorScreen: React.FC<
     dataset,
     receivingDocuments,
     workingReceipt,
+    isWorkingReceiptPersistedDraft,
     receiptEntryOrigin,
     selectPackingList,
     setPlDetailBackOrigin,
     selectActiveReceiptLine,
     saveCurrentDraft,
+    cancelCurrentDraftReceipt,
     completeCurrentReceipt,
     showToast,
     simulateNextCommitFailure,
     setSimulateNextCommitFailure,
+    saveIndicatorState,
+    pendingRecovery,
+    restorePendingRecovery,
+    discardPendingRecovery,
+    dismissRecoveryDialog,
+    retrySaveRecovery,
   } = usePackingReceiving();
 
   const [rfidTab, setRfidTab] = useState<RfidReceivingSkuTab>('UNSCANNED');
   const [nonRfidTab, setNonRfidTab] =
     useState<NonRfidReceivingSkuTab>('UNENTERED');
   const [draftDialogOpen, setDraftDialogOpen] = useState(false);
+  const [cancelDraftDialogOpen, setCancelDraftDialogOpen] = useState(false);
+  const [cancelReviewSignature, setCancelReviewSignature] = useState<
+    string | null
+  >(null);
+  const [cancelExpectedUpdatedAt, setCancelExpectedUpdatedAt] = useState<
+    string | null
+  >(null);
   const [completeDialogOpen, setCompleteDialogOpen] = useState(false);
   const [reviewedSignature, setReviewedSignature] = useState<string>('');
   const [pendingOperationId, setPendingOperationId] = useState<string>('');
@@ -111,27 +156,30 @@ export const SupplierReceivingEditorScreen: React.FC<
 
   const isCompleted =
     workingReceipt?.status === SupplierReceivingStatus.COMPLETED;
+  const isCancelled =
+    workingReceipt?.status === SupplierReceivingStatus.CANCELLED;
+  const isReadOnly = isCompleted || isCancelled;
   const isRfid = workingReceipt?.receivingType === SupplierReceivingType.RFID;
   const plType = sourcePl?.packingListType ?? 'NEW_GOODS';
 
   const completionEval = useMemo(() => {
-    if (!workingReceipt || isCompleted) return null;
+    if (!workingReceipt || isReadOnly) return null;
     return evaluateReceivingCompletionEligibility(
       dataset,
       workingReceipt,
       activeWarehouse.id,
       activeActor
     );
-  }, [dataset, workingReceipt, activeWarehouse.id, activeActor, isCompleted]);
+  }, [dataset, workingReceipt, activeWarehouse.id, activeActor, isReadOnly]);
 
   const draftRevalidation = useMemo(() => {
-    if (!workingReceipt || isCompleted) return null;
+    if (!workingReceipt || isReadOnly) return null;
     return revalidateDraftAgainstLiveDataset(
       dataset,
       workingReceipt,
       activeWarehouse.id
     );
-  }, [dataset, workingReceipt, activeWarehouse.id, isCompleted]);
+  }, [dataset, workingReceipt, activeWarehouse.id, isReadOnly]);
 
   const committedLines = useMemo(() => {
     if (!workingReceipt || !isCompleted) return [];
@@ -143,7 +191,7 @@ export const SupplierReceivingEditorScreen: React.FC<
     const unscanned: SupplierReceivingLine[] = [];
     const valid: SupplierReceivingLine[] = [];
     const invalid: SupplierReceivingLine[] = [];
-    if (workingReceipt && !isCompleted && isRfid) {
+    if (workingReceipt && !isReadOnly && isRfid) {
       for (const line of workingReceipt.receiptLines) {
         const cls = classifyRfidSkuLine(line);
         if (cls === 'INVALID') invalid.push(line);
@@ -152,13 +200,13 @@ export const SupplierReceivingEditorScreen: React.FC<
       }
     }
     return { unscanned, valid, invalid };
-  }, [workingReceipt, isCompleted, isRfid]);
+  }, [workingReceipt, isReadOnly, isRfid]);
 
   const nonRfidGroups = useMemo(() => {
     const unentered: SupplierReceivingLine[] = [];
     const matched: SupplierReceivingLine[] = [];
     const mismatched: SupplierReceivingLine[] = [];
-    if (workingReceipt && !isCompleted && !isRfid) {
+    if (workingReceipt && !isReadOnly && !isRfid) {
       for (const line of workingReceipt.receiptLines) {
         const rem =
           plSummary?.lineTotalsById.get(line.packingListLineId)
@@ -170,7 +218,22 @@ export const SupplierReceivingEditorScreen: React.FC<
       }
     }
     return { unentered, matched, mismatched };
-  }, [workingReceipt, isCompleted, isRfid, plSummary]);
+  }, [workingReceipt, isReadOnly, isRfid, plSummary]);
+
+  const skuPresentationScopeKey = buildPresentationScopeKey({
+    moduleId: 'P10_EDITOR_SKU',
+    warehouseId: activeWarehouse.id,
+    documentId: workingReceipt?.id ?? 'NEW_RECEIPT',
+    tabId: isCompleted
+      ? 'COMPLETED'
+      : isCancelled
+        ? 'CANCELLED'
+        : isRfid
+          ? `RFID_${rfidTab}`
+          : `NON_RFID_${nonRfidTab}`,
+  });
+  const skuPresentation = useScopedSkuPresentation(skuPresentationScopeKey);
+  const [skuFilterSheetOpen, setSkuFilterSheetOpen] = useState(false);
 
   if (!workingReceipt) {
     return (
@@ -295,13 +358,62 @@ export const SupplierReceivingEditorScreen: React.FC<
             </section>
           )}
 
-          {/* Committed Affected SKU Lines ONLY */}
-          <section className="space-y-[10px]">
-            <h2 className="text-[14px] font-semibold text-[#101828]">
-              Danh sách SKUs đã nhập ({committedLines.length})
-            </h2>
+          {/* Committed Affected SKU Lines ONLY (Read-Only Sort & Filter supported) */}
+          {(() => {
+            const committedSortOptions: Array<{ key: SkuSortKey; label: string }> = [
+              { key: 'DEFAULT', label: SKU_SORT_LABELS.DEFAULT },
+              { key: 'SKU_ASC', label: SKU_SORT_LABELS.SKU_ASC },
+              { key: 'SKU_DESC', label: SKU_SORT_LABELS.SKU_DESC },
+              { key: 'NAME_ASC', label: SKU_SORT_LABELS.NAME_ASC },
+              { key: 'EXPECTED_DESC', label: SKU_SORT_LABELS.EXPECTED_DESC },
+              { key: 'ACTUAL_DESC', label: SKU_SORT_LABELS.ACTUAL_DESC },
+              { key: 'DISCREPANCY_DESC', label: SKU_SORT_LABELS.DISCREPANCY_DESC },
+            ];
+            const committedFilterTags: SkuFilterTag[] = ['MATCHED', 'EXCESS', 'SHORTAGE'];
+            const presentedCommitted = processSkuListPresentation({
+              items: committedLines,
+              descriptor: {
+                getId: (cl) => cl.packingListLineId,
+                getSkuCode: (cl) => cl.skuCode,
+                getProductName: (cl) => cl.productName,
+                getExpectedCount: (cl) => cl.expectedQuantity,
+                getActualCount: (cl) => cl.committedQuantity,
+                getExcessCount: (cl) => cl.excessQuantity,
+                getMissingCount: (cl) =>
+                  Math.max(0, cl.expectedQuantity - cl.resultingCumulativeReceived),
+              },
+              searchQuery: skuPresentation.searchQuery,
+              sortKey: skuPresentation.sortKey,
+              filters: skuPresentation.filters,
+            });
+            return (
+              <section className="space-y-[10px]">
+                <h2 className="text-[14px] font-semibold text-[#101828]">
+                  Danh sách SKUs đã nhập ({committedLines.length})
+                </h2>
 
-            {committedLines.map((cl) => (
+                {committedLines.length > 0 && (
+                  <SkuListSearchFilterBar
+                    value={skuPresentation.searchQuery}
+                    onChange={skuPresentation.setSearchQuery}
+                    totalCount={presentedCommitted.totalCount}
+                    visibleCount={presentedCommitted.visibleCount}
+                    activeSortFilterCount={skuPresentation.activeSortFilterCount}
+                    activeSortKey={skuPresentation.sortKey}
+                    onOpenSortFilter={() => setSkuFilterSheetOpen(true)}
+                    onResetSortFilter={skuPresentation.resetSortAndFilters}
+                  />
+                )}
+
+                {presentedCommitted.visibleItems.length === 0 && committedLines.length > 0 ? (
+                  <EpcSearchEmptyState
+                    onClearSearch={() => {
+                      skuPresentation.clearSearch();
+                      skuPresentation.resetSortAndFilters();
+                    }}
+                  />
+                ) : (
+                  presentedCommitted.visibleItems.map((cl) => (
               <button
                 key={cl.packingListLineId}
                 type="button"
@@ -366,20 +478,435 @@ export const SupplierReceivingEditorScreen: React.FC<
                   </p>
                 )}
               </button>
-            ))}
-          </section>
+                  ))
+                )}
+
+                <SkuSortFilterSheet
+                  open={skuFilterSheetOpen}
+                  onClose={() => setSkuFilterSheetOpen(false)}
+                  sortOptions={committedSortOptions}
+                  availableFilterTags={committedFilterTags}
+                  appliedSortKey={skuPresentation.sortKey}
+                  appliedFilters={skuPresentation.filters}
+                  onApply={skuPresentation.applySortAndFilters}
+                />
+              </section>
+            );
+          })()}
         </main>
 
-        {/* Read-only Sticky Footer (NO Hoàn thành / NO Mở lại) */}
-        <footer className="sticky bottom-0 left-0 right-0 bg-white border-t border-[#E5E7EB] p-[12px] px-[16px]">
-          <button
-            type="button"
-            onClick={navigateBackToOrigin}
-            className="w-full min-h-[42px] rounded-[8px] border border-[#D1D5DC] bg-white hover:bg-[#F9FAFB] text-[14px] font-semibold text-[#101828] cursor-pointer"
+        {/* Read-only Global Floating Action Menu (NO Hoàn thành / NO Mở lại) */}
+        <GlobalFloatingActionMenu
+          actions={[
+            {
+              id: 'back-to-origin',
+              label: 'Quay lại',
+              tone: 'neutral',
+              icon: <ArrowLeft size={17} aria-hidden="true" />,
+              onClick: navigateBackToOrigin,
+            },
+          ]}
+          hidden={skuFilterSheetOpen}
+        />
+      </MobileAppShell>
+    );
+  }
+
+  // ============================================================================
+  // STRICTLY READ-ONLY CANCELLED DETAIL VIEW (Phase 07 R2.5 & R2.6 R26-F02)
+  // Reads EXCLUSIVELY from frozen cancellationSnapshot — NEVER live Packing List!
+  // ============================================================================
+  if (isCancelled) {
+    const snap = workingReceipt.cancellationSnapshot;
+    const frozenData = snap?.frozenData;
+    const hasFullHistoricalSnapshot = Boolean(
+      frozenData?.frozenSkuLines && frozenData.frozenSkuLines.length > 0
+    );
+    const frozenSkuLines = frozenData?.frozenSkuLines ?? null;
+    const fallbackReceiptLines =
+      frozenData?.receiptLines ?? workingReceipt.receiptLines;
+    const frozenTotalUnits =
+      frozenData?.pendingTotalUnits ??
+      frozenData?.totalPendingSessionUnits ??
+      getWorkingReceiptTotalUnits(workingReceipt);
+    const frozenValue =
+      frozenData?.pendingTotalValue ??
+      frozenData?.pendingReceiptValue ??
+      computeWorkingReceiptValue(workingReceipt);
+    const frozenWarehouseName =
+      frozenData?.warehouseName ?? frozenData?.warehouseId ?? workingReceipt.warehouseId;
+    const frozenPlTypeLabel =
+      frozenData?.packingListType === 'RETURN_RETAGGING'
+        ? 'Hàng hoàn dán lại nhãn'
+        : frozenData?.packingListType === 'NEW_GOODS'
+          ? 'Hàng mới'
+          : 'Không có dữ liệu tại thời điểm hủy.';
+    const frozenPlStatusLabel = frozenData?.packingListStatusAtCancellation
+      ? getPackingListStatusLabel(frozenData.packingListStatusAtCancellation)
+      : 'Không có dữ liệu tại thời điểm hủy.';
+    const frozenCreatedAt =
+      frozenData?.documentCreatedAt ?? workingReceipt.createdAt;
+    const hasFrozenPlCumulative =
+      typeof frozenData?.packingListCumulativeExpectedAtCancellation === 'number' &&
+      typeof frozenData?.packingListCumulativeReceivedAtCancellation === 'number';
+    const displayLineCount = frozenSkuLines
+      ? frozenSkuLines.length
+      : fallbackReceiptLines.length;
+
+    return (
+      <MobileAppShell
+        screenId="P10-RECEIPT-CANCELLED"
+        sourceNodeId="HUMAN_BA_R26_CANCELLATION_INTEGRITY_V1.0"
+      >
+        <AppHeader
+          title={`Chi tiết ${workingReceipt.documentCode}`}
+          onBack={navigateBackToOrigin}
+          backAriaLabel="Quay lại danh sách"
+        />
+
+        <main className="flex-1 bg-[#F9FAFB] p-[16px] pb-[96px] space-y-[14px]">
+          {/* Cancelled Metadata Card — Strictly from Frozen Snapshot */}
+          <section className="rounded-[12px] border border-[#FECACA] bg-white p-[14px] space-y-[10px]">
+            <div className="flex items-start justify-between gap-[8px]">
+              <div className="min-w-0">
+                <p className="text-[16px] font-semibold text-[#101828]">
+                  {workingReceipt.documentCode}
+                </p>
+                <p className="text-[13px] text-[#4A5565] truncate">
+                  Từ {frozenData?.packingListCode ?? workingReceipt.packingListCode} •{' '}
+                  {frozenData?.supplierName ?? workingReceipt.supplierName}
+                </p>
+              </div>
+              <div className="flex items-center gap-[6px] shrink-0">
+                <SupplierReceivingTypeBadge
+                  type={frozenData?.receivingType ?? workingReceipt.receivingType}
+                />
+                <SupplierReceivingStatusBadge status={workingReceipt.status} />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-[10px] pt-[8px] border-t border-[#F3F4F6] text-[12px]">
+              <div>
+                <span className="text-[#6A7282] block">Kho nhập</span>
+                <span className="font-medium text-[#101828]">
+                  {frozenWarehouseName}
+                </span>
+              </div>
+              <div className="text-right">
+                <span className="text-[#6A7282] block">Loại Packing List</span>
+                <span className="font-medium text-[#101828]">
+                  {frozenPlTypeLabel}
+                </span>
+              </div>
+              <div>
+                <span className="text-[#6A7282] block">Trạng thái PL lúc hủy</span>
+                <span className="font-medium text-[#101828]">
+                  {frozenPlStatusLabel}
+                </span>
+              </div>
+              <div className="text-right">
+                <span className="text-[#6A7282] block">Lũy kế PL lúc hủy</span>
+                <span className="font-medium text-[#101828] tabular-nums">
+                  {hasFrozenPlCumulative
+                    ? `${frozenData!.packingListCumulativeReceivedAtCancellation}/${frozenData!.packingListCumulativeExpectedAtCancellation}`
+                    : 'Không có dữ liệu tại thời điểm hủy.'}
+                </span>
+              </div>
+              <div>
+                <span className="text-[#6A7282] block">Ngày tạo phiếu</span>
+                <span className="font-medium text-[#101828] tabular-nums">
+                  {formatIsoDateTimeShort(frozenCreatedAt)}
+                </span>
+              </div>
+              <div className="text-right">
+                <span className="text-[#6A7282] block">Ngày hủy</span>
+                <span className="font-semibold text-[#C10007] tabular-nums">
+                  {formatIsoDateTimeShort(
+                    workingReceipt.cancelledAt ?? snap?.cancelledAt
+                  )}
+                </span>
+              </div>
+              <div>
+                <span className="text-[#6A7282] block">Người hủy</span>
+                <span className="font-medium text-[#101828]">
+                  {workingReceipt.cancelledByName ?? snap?.cancelledByName ?? '-'}
+                </span>
+              </div>
+              <div className="text-right">
+                <span className="text-[#6A7282] block">
+                  {isRfid
+                    ? 'SL EPC ghi nhận trước khi hủy'
+                    : 'SL SP ghi nhận trước khi hủy'}
+                </span>
+                <span className="font-semibold text-[#101828] tabular-nums">
+                  {frozenTotalUnits} {isRfid ? 'EPC' : 'SP'}
+                </span>
+              </div>
+              <div className="col-span-2 flex items-center justify-between pt-[6px] border-t border-[#F3F4F6]">
+                <span className="text-[#6A7282]">Trị giá phiên trước khi hủy</span>
+                <span className="font-semibold text-[#101828] tabular-nums">
+                  {formatVndCurrency(frozenValue)}
+                </span>
+              </div>
+            </div>
+          </section>
+
+          {/* Non-Completion Disclaimer */}
+          <section
+            role="note"
+            className="rounded-[12px] border border-[#FECACA] bg-[#FEF2F2] p-[12px] space-y-[4px] text-[12px] text-[#9F1239]"
           >
-            Quay lại
-          </button>
-        </footer>
+            <p className="font-semibold text-[#C10007]">
+              Phiếu nhập đã hủy — Dữ liệu lịch sử đã đóng băng (Chỉ đọc)
+            </p>
+            <p className="leading-[18px]">
+              {snap?.nonCompletionDisclaimer ??
+                'Phiếu nhập hàng này đã được hủy từ trạng thái Tạm. Không ghi nhận hoàn thành, không cập nhật tồn kho hay lũy kế Phiếu đóng gói nguồn, và không thể mở lại.'}
+            </p>
+            {snap && snap.preservedAutoFixIds.length > 0 && (
+              <p className="text-[11px] text-[#7F1D1D]">
+                Đã bảo toàn {snap.preservedAutoFixIds.length} bản ghi tự động xử lý EPC Mất (Auto-Fix) đã ghi nhận trước khi hủy.
+              </p>
+            )}
+            {!hasFullHistoricalSnapshot && (
+              <p className="text-[11px] text-[#9A3412] pt-[2px]">
+                Bản lưu hủy cũ: Không có dữ liệu tại thời điểm hủy cho một số chỉ số lũy kế Packing List.
+              </p>
+            )}
+          </section>
+
+          {/* Frozen SKU Lines (Strictly Read-Only drill-down + Read-Only Sort & Filter) */}
+          {(() => {
+            const cancelledSortOptions: Array<{ key: SkuSortKey; label: string }> = [
+              { key: 'DEFAULT', label: SKU_SORT_LABELS.DEFAULT },
+              { key: 'SKU_ASC', label: SKU_SORT_LABELS.SKU_ASC },
+              { key: 'SKU_DESC', label: SKU_SORT_LABELS.SKU_DESC },
+              { key: 'NAME_ASC', label: SKU_SORT_LABELS.NAME_ASC },
+              { key: 'ACTUAL_DESC', label: SKU_SORT_LABELS.ACTUAL_DESC },
+              ...(isRfid
+                ? [{ key: 'INVALID_DESC' as SkuSortKey, label: SKU_SORT_LABELS.INVALID_DESC }]
+                : []),
+            ];
+            const cancelledFilterTags: SkuFilterTag[] = isRfid ? ['HAS_INVALID'] : [];
+            const presentedFrozen = frozenSkuLines
+              ? processSkuListPresentation({
+                  items: frozenSkuLines,
+                  descriptor: {
+                    getId: (s) => s.packingListLineId,
+                    getSkuCode: (s) => s.skuCode,
+                    getProductName: (s) => s.productName,
+                    getExpectedCount: (s) => s.expectedQuantity,
+                    getActualCount: (s) =>
+                      isRfid ? s.acceptedEpcCount : s.sessionQuantity,
+                    getValidCount: (s) => s.acceptedEpcCount,
+                    getInvalidCount: (s) => s.invalidObservationCount,
+                  },
+                  searchQuery: skuPresentation.searchQuery,
+                  sortKey: skuPresentation.sortKey,
+                  filters: skuPresentation.filters,
+                })
+              : null;
+            const presentedFallback = !frozenSkuLines
+              ? processSkuListPresentation({
+                  items: fallbackReceiptLines,
+                  descriptor: {
+                    getId: (l) => l.packingListLineId,
+                    getSkuCode: (l) => l.skuCode,
+                    getProductName: (l) => l.productName,
+                    getActualCount: (l) =>
+                      isRfid ? l.pendingAcceptedEpcs.length : l.sessionQuantity,
+                    getValidCount: (l) => l.pendingAcceptedEpcs.length,
+                    getInvalidCount: (l) => getUnresolvedInvalidCount(l),
+                  },
+                  searchQuery: skuPresentation.searchQuery,
+                  sortKey: skuPresentation.sortKey,
+                  filters: skuPresentation.filters,
+                })
+              : null;
+            const visibleCancelledCount = presentedFrozen
+              ? presentedFrozen.visibleCount
+              : (presentedFallback?.visibleCount ?? 0);
+
+            return (
+              <section className="space-y-[10px]">
+                <h2 className="text-[14px] font-semibold text-[#101828]">
+                  Danh sách SKUs đã đóng băng ({displayLineCount})
+                </h2>
+
+                {displayLineCount > 0 && (
+                  <SkuListSearchFilterBar
+                    value={skuPresentation.searchQuery}
+                    onChange={skuPresentation.setSearchQuery}
+                    totalCount={displayLineCount}
+                    visibleCount={visibleCancelledCount}
+                    activeSortFilterCount={skuPresentation.activeSortFilterCount}
+                    activeSortKey={skuPresentation.sortKey}
+                    onOpenSortFilter={() => setSkuFilterSheetOpen(true)}
+                    onResetSortFilter={skuPresentation.resetSortAndFilters}
+                  />
+                )}
+
+                {visibleCancelledCount === 0 && displayLineCount > 0 ? (
+                  <EpcSearchEmptyState
+                    onClearSearch={() => {
+                      skuPresentation.clearSearch();
+                      skuPresentation.resetSortAndFilters();
+                    }}
+                  />
+                ) : presentedFrozen
+                  ? presentedFrozen.visibleItems.map((skuLine) => (
+                  <button
+                    key={skuLine.packingListLineId}
+                    type="button"
+                    onClick={() => {
+                      selectActiveReceiptLine(skuLine.packingListLineId);
+                      onNavigate(
+                        isRfid
+                          ? P10_ROUTE_PATHS.EPC_DETAIL
+                          : P10_ROUTE_PATHS.QUANTITY_INPUT
+                      );
+                    }}
+                    className="w-full text-left rounded-[12px] border border-[#E5E7EB] bg-white p-[14px] hover:border-[#9CA3AF] transition-colors cursor-pointer space-y-[8px]"
+                  >
+                    <div className="flex items-start justify-between gap-[8px]">
+                      <div className="min-w-0">
+                        <p className="text-[14px] font-semibold text-[#101828]">
+                          {skuLine.skuCode}
+                        </p>
+                        <p className="text-[13px] text-[#4A5565] truncate">
+                          {skuLine.productName}
+                        </p>
+                      </div>
+                      <ChevronRight
+                        size={18}
+                        className="text-[#99A1AF] shrink-0 mt-[2px]"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-4 gap-[6px] pt-[6px] border-t border-[#F3F4F6] text-[11px] text-center">
+                      <div>
+                        <span className="text-[#6A7282] block">Dự kiến</span>
+                        <span className="font-semibold text-[#101828] tabular-nums">
+                          {skuLine.expectedQuantity}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-[#6A7282] block">Lũy kế lúc hủy</span>
+                        <span className="font-semibold text-[#008236] tabular-nums">
+                          {skuLine.cumulativeReceivedAtCancellation}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-[#6A7282] block">Còn lại lúc hủy</span>
+                        <span className="font-semibold text-[#155DFC] tabular-nums">
+                          {skuLine.remainingAtCancellation}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-[#6A7282] block">Trước hủy</span>
+                        <span className="font-semibold text-[#101828] tabular-nums">
+                          {skuLine.sessionQuantity}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between pt-[6px] border-t border-[#F3F4F6] text-[12px]">
+                      <span className="text-[#6A7282]">
+                        {isRfid
+                          ? `SL EPC ghi nhận trước khi hủy: ${skuLine.acceptedEpcCount} · Lỗi: ${skuLine.invalidObservationCount}`
+                          : `SL ghi nhận trước khi hủy: ${skuLine.sessionQuantity} SP`}
+                      </span>
+                      <span className="font-medium text-[#155DFC]">
+                        Xem chi tiết →
+                      </span>
+                    </div>
+
+                    {skuLine.returnAllocationReference?.returnSourceReference && (
+                      <p className="text-[11px] text-[#4A5565]">
+                        Nguồn hoàn: {skuLine.returnAllocationReference.returnSourceReference} (Tối đa: {skuLine.returnAllocationReference.maxAllowedQuantity ?? 0})
+                      </p>
+                    )}
+                  </button>
+                ))
+              : (presentedFallback?.visibleItems ?? []).map((line) => {
+                  const acceptedCount = line.pendingAcceptedEpcs.length;
+                  const invalidCount = getUnresolvedInvalidCount(line);
+                  const qty = isRfid ? acceptedCount : line.sessionQuantity;
+
+                  return (
+                    <button
+                      key={line.packingListLineId}
+                      type="button"
+                      onClick={() => {
+                        selectActiveReceiptLine(line.packingListLineId);
+                        onNavigate(
+                          isRfid
+                            ? P10_ROUTE_PATHS.EPC_DETAIL
+                            : P10_ROUTE_PATHS.QUANTITY_INPUT
+                        );
+                      }}
+                      className="w-full text-left rounded-[12px] border border-[#E5E7EB] bg-white p-[14px] hover:border-[#9CA3AF] transition-colors cursor-pointer space-y-[8px]"
+                    >
+                      <div className="flex items-start justify-between gap-[8px]">
+                        <div className="min-w-0">
+                          <p className="text-[14px] font-semibold text-[#101828]">
+                            {line.skuCode}
+                          </p>
+                          <p className="text-[13px] text-[#4A5565] truncate">
+                            {line.productName}
+                          </p>
+                        </div>
+                        <ChevronRight
+                          size={18}
+                          className="text-[#99A1AF] shrink-0 mt-[2px]"
+                        />
+                      </div>
+
+                      <p className="text-[11px] text-[#9A3412]">
+                        Dự kiến / Lũy kế PL: Không có dữ liệu tại thời điểm hủy.
+                      </p>
+
+                      <div className="flex items-center justify-between pt-[6px] border-t border-[#F3F4F6] text-[12px]">
+                        <span className="text-[#6A7282]">
+                          {isRfid
+                            ? `SL EPC ghi nhận trước khi hủy: ${acceptedCount} · Lỗi: ${invalidCount}`
+                            : `SL ghi nhận trước khi hủy: ${qty} SP`}
+                        </span>
+                        <span className="font-medium text-[#155DFC]">
+                          Xem chi tiết →
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+
+                <SkuSortFilterSheet
+                  open={skuFilterSheetOpen}
+                  onClose={() => setSkuFilterSheetOpen(false)}
+                  sortOptions={cancelledSortOptions}
+                  availableFilterTags={cancelledFilterTags}
+                  appliedSortKey={skuPresentation.sortKey}
+                  appliedFilters={skuPresentation.filters}
+                  onApply={skuPresentation.applySortAndFilters}
+                />
+              </section>
+            );
+          })()}
+        </main>
+
+        {/* Strictly Read-Only FAB (Quay lại only — ZERO edit/scan/cancel/reopen actions) */}
+        <GlobalFloatingActionMenu
+          actions={[
+            {
+              id: 'back-to-origin',
+              label: 'Quay lại',
+              tone: 'neutral',
+              icon: <ArrowLeft size={17} aria-hidden="true" />,
+              onClick: navigateBackToOrigin,
+            },
+          ]}
+          hidden={skuFilterSheetOpen}
+        />
       </MobileAppShell>
     );
   }
@@ -455,6 +982,37 @@ export const SupplierReceivingEditorScreen: React.FC<
     onNavigate(P10_ROUTE_PATHS.RECEIVING_DOCUMENTS);
   };
 
+  const handleOpenCancelDraftDialog = () => {
+    setActionError(null);
+    const sig = buildP10CancellationReviewSignature({
+      receiptId: workingReceipt.id,
+      baseUpdatedAt: workingReceipt.updatedAt,
+      receiptLines: workingReceipt.receiptLines,
+    });
+    setCancelReviewSignature(sig);
+    setCancelExpectedUpdatedAt(workingReceipt.updatedAt);
+    setCancelDraftDialogOpen(true);
+  };
+
+  const handleConfirmCancelDraft = () => {
+    setCancelDraftDialogOpen(false);
+    setActionError(null);
+    const res = cancelCurrentDraftReceipt({
+      reviewedPayloadSignature: cancelReviewSignature ?? undefined,
+      expectedBaseUpdatedAt: cancelExpectedUpdatedAt ?? undefined,
+    });
+    if (!res.success) {
+      setActionError(
+        res.message ?? 'Không thể hủy phiếu nhập tạm. Dữ liệu vẫn được giữ nguyên.'
+      );
+      return;
+    }
+    showToast(
+      `Đã hủy phiếu nhập ${res.document?.documentCode ?? workingReceipt.documentCode}`,
+      'info'
+    );
+  };
+
   // FINAL-F04: Non-RFID Editor maps to Figma V2 node 1829:1167
   const sourceNodeId = isRfid ? '1829:2' : '1829:1167';
 
@@ -468,6 +1026,15 @@ export const SupplierReceivingEditorScreen: React.FC<
       />
 
       <main className="flex-1 bg-[#F9FAFB] p-[16px] pb-[118px] space-y-[14px]">
+        {/* Góp ý #8 Compact Save Indicator */}
+        <CompactSaveIndicator
+          status={saveIndicatorState.status}
+          lastBusinessSavedAt={saveIndicatorState.lastBusinessSavedAt}
+          recoverySavedAt={saveIndicatorState.recoverySavedAt}
+          errorMessage={saveIndicatorState.errorMessage}
+          onRetryRecoverySave={retrySaveRecovery}
+        />
+
         {/* Header Metadata Summary */}
         <section className="rounded-[12px] border border-[#E5E7EB] bg-white p-[14px] space-y-[10px]">
           <div className="flex items-start justify-between gap-[8px]">
@@ -662,14 +1229,85 @@ export const SupplierReceivingEditorScreen: React.FC<
             </div>
           )}
 
-          {/* SKU Cards */}
-          {visibleLines.length === 0 ? (
-            <div className="rounded-[12px] border border-[#E5E7EB] bg-white p-[20px] text-center text-[13px] text-[#6A7282]">
-              Không có SKU nào trong mục này.
-            </div>
-          ) : (
-            <div className="space-y-[10px]">
-              {visibleLines.map((line) => {
+          {/* SKU Search, Sort & Filter Toolbar */}
+          {(() => {
+            const draftSortOptions: Array<{ key: SkuSortKey; label: string }> = [
+              { key: 'DEFAULT', label: SKU_SORT_LABELS.DEFAULT },
+              { key: 'SKU_ASC', label: SKU_SORT_LABELS.SKU_ASC },
+              { key: 'SKU_DESC', label: SKU_SORT_LABELS.SKU_DESC },
+              { key: 'NAME_ASC', label: SKU_SORT_LABELS.NAME_ASC },
+              { key: 'EXPECTED_DESC', label: SKU_SORT_LABELS.EXPECTED_DESC },
+              { key: 'ACTUAL_DESC', label: SKU_SORT_LABELS.ACTUAL_DESC },
+              { key: 'DISCREPANCY_DESC', label: SKU_SORT_LABELS.DISCREPANCY_DESC },
+              ...(isRfid
+                ? [{ key: 'INVALID_DESC' as SkuSortKey, label: SKU_SORT_LABELS.INVALID_DESC }]
+                : []),
+            ];
+            const draftFilterTags: SkuFilterTag[] = isRfid
+              ? ['HAS_INVALID', 'EXCESS', 'SHORTAGE', 'MATCHED']
+              : ['EXCESS', 'SHORTAGE', 'MATCHED'];
+            const presentedDraft = processSkuListPresentation({
+              items: visibleLines,
+              descriptor: {
+                getId: (l) => l.packingListLineId,
+                getSkuCode: (l) => l.skuCode,
+                getProductName: (l) => l.productName,
+                getExpectedCount: (l) =>
+                  plSummary?.lineTotalsById.get(l.packingListLineId)?.expectedQuantity ?? 0,
+                getActualCount: (l) =>
+                  isRfid ? l.pendingAcceptedEpcs.length : l.sessionQuantity,
+                getValidCount: (l) => l.pendingAcceptedEpcs.length,
+                getInvalidCount: (l) => getUnresolvedInvalidCount(l),
+                getExcessCount: (l) => {
+                  const rem =
+                    plSummary?.lineTotalsById.get(l.packingListLineId)?.remainingQuantity ?? 0;
+                  const q = isRfid ? l.pendingAcceptedEpcs.length : l.sessionQuantity;
+                  return Math.max(0, q - rem);
+                },
+                getMissingCount: (l) => {
+                  const rem =
+                    plSummary?.lineTotalsById.get(l.packingListLineId)?.remainingQuantity ?? 0;
+                  const q = isRfid ? l.pendingAcceptedEpcs.length : l.sessionQuantity;
+                  return Math.max(0, rem - q);
+                },
+              },
+              searchQuery: skuPresentation.searchQuery,
+              sortKey: skuPresentation.sortKey,
+              filters: skuPresentation.filters,
+            });
+            const hasSearchOrFilter =
+              skuPresentation.searchQuery.trim().length > 0 ||
+              skuPresentation.activeSortFilterCount > 0;
+
+            return (
+              <>
+                {visibleLines.length > 0 && (
+                  <SkuListSearchFilterBar
+                    value={skuPresentation.searchQuery}
+                    onChange={skuPresentation.setSearchQuery}
+                    totalCount={presentedDraft.totalCount}
+                    visibleCount={presentedDraft.visibleCount}
+                    activeSortFilterCount={skuPresentation.activeSortFilterCount}
+                    activeSortKey={skuPresentation.sortKey}
+                    onOpenSortFilter={() => setSkuFilterSheetOpen(true)}
+                    onResetSortFilter={skuPresentation.resetSortAndFilters}
+                  />
+                )}
+
+                {visibleLines.length === 0 ? (
+                  <div className="rounded-[12px] border border-[#E5E7EB] bg-white p-[20px] text-center text-[13px] text-[#6A7282]">
+                    Không có SKU nào trong mục này.
+                  </div>
+                ) : presentedDraft.visibleItems.length === 0 && hasSearchOrFilter ? (
+                  <EpcSearchEmptyState
+                    onClearSearch={() => {
+                      skuPresentation.clearSearch();
+                      skuPresentation.resetSortAndFilters();
+                    }}
+                  />
+                ) : (
+                  <div className="space-y-[10px]">
+                    {presentedDraft.visibleItems.map((line) => {
                 const totals = plSummary?.lineTotalsById.get(
                   line.packingListLineId
                 );
@@ -870,9 +1508,22 @@ export const SupplierReceivingEditorScreen: React.FC<
                   </button>
                 );
               })}
-            </div>
-          )}
-        </section>
+                    </div>
+                  )}
+
+                  <SkuSortFilterSheet
+                    open={skuFilterSheetOpen}
+                    onClose={() => setSkuFilterSheetOpen(false)}
+                    sortOptions={draftSortOptions}
+                    availableFilterTags={draftFilterTags}
+                    appliedSortKey={skuPresentation.sortKey}
+                    appliedFilters={skuPresentation.filters}
+                    onApply={skuPresentation.applySortAndFilters}
+                  />
+                </>
+              );
+            })()}
+          </section>
 
         {/* Collapsible Prototype QC Helper (rollback simulation) */}
         <section className="rounded-[10px] border border-[#E5E7EB] bg-white overflow-hidden">
@@ -903,29 +1554,57 @@ export const SupplierReceivingEditorScreen: React.FC<
         </section>
       </main>
 
-      {/* Sticky Footer: Lưu tạm + Hoàn thành Phiếu Nhập */}
-      <footer className="sticky bottom-0 left-0 right-0 bg-white border-t border-[#E5E7EB] p-[12px] px-[16px] grid grid-cols-5 gap-[10px]">
-        <button
-          type="button"
-          onClick={() => setDraftDialogOpen(true)}
-          className="col-span-2 min-h-[42px] px-[10px] rounded-[8px] border border-[#D1D5DC] bg-white hover:bg-[#F9FAFB] text-[13px] font-semibold text-[#101828] flex items-center justify-center gap-[6px] cursor-pointer whitespace-nowrap"
-        >
-          <Save size={15} />
-          <span>Lưu tạm</span>
-        </button>
-        <button
-          type="button"
-          disabled={!canComplete}
-          onClick={handleOpenCompleteDialog}
-          className={`col-span-3 min-h-[42px] px-[10px] rounded-[8px] text-[13px] font-semibold flex items-center justify-center whitespace-nowrap transition-colors ${
-            canComplete
-              ? 'bg-[#155DFC] hover:bg-[#1447E6] text-white cursor-pointer'
-              : 'bg-[#E5E7EB] text-[#99A1AF] cursor-not-allowed'
-          }`}
-        >
-          Hoàn thành Phiếu Nhập
-        </button>
-      </footer>
+      {/* Global Floating Action Menu: Hoàn thành Phiếu Nhập + Lưu tạm + Hủy phiếu (persisted DRAFT only) */}
+      <GlobalFloatingActionMenu
+        actions={[
+          {
+            id: 'complete-receipt',
+            label: 'Hoàn thành Phiếu Nhập',
+            tone: 'primary',
+            icon: <CheckCircle2 size={17} aria-hidden="true" />,
+            disabled: !canComplete,
+            disabledReason: !canComplete
+              ? (completionEval?.blockMessage ??
+                'Phiếu nhập chưa đủ điều kiện hoàn thành.')
+              : undefined,
+            onClick: handleOpenCompleteDialog,
+          },
+          {
+            id: 'save-draft',
+            label: 'Lưu tạm',
+            tone: 'neutral',
+            icon: <Save size={17} aria-hidden="true" />,
+            onClick: () => setDraftDialogOpen(true),
+          },
+          ...(isWorkingReceiptPersistedDraft
+            ? [
+                {
+                  id: 'cancel-draft-receipt',
+                  label: 'Hủy phiếu',
+                  tone: 'danger' as const,
+                  icon: <XCircle size={17} aria-hidden="true" />,
+                  onClick: handleOpenCancelDraftDialog,
+                } satisfies GlobalFloatingActionItem,
+              ]
+            : []),
+        ]}
+        hidden={
+          draftDialogOpen ||
+          completeDialogOpen ||
+          cancelDraftDialogOpen ||
+          skuFilterSheetOpen ||
+          Boolean(pendingRecovery)
+        }
+      />
+
+      <DraftRecoveryDialog
+        open={Boolean(pendingRecovery)}
+        checkpoint={pendingRecovery?.checkpoint ?? null}
+        compatibility={pendingRecovery?.compatibility ?? null}
+        onRestore={restorePendingRecovery}
+        onConfirmDiscard={discardPendingRecovery}
+        onCloseKeepRecovery={dismissRecoveryDialog}
+      />
 
       <ReceivingSaveDraftDialog
         open={draftDialogOpen}
@@ -946,6 +1625,16 @@ export const SupplierReceivingEditorScreen: React.FC<
         excessLines={completionEval?.excessLines ?? []}
         onConfirm={handleConfirmComplete}
         onCancel={() => setCompleteDialogOpen(false)}
+      />
+
+      {/* Draft Cancellation Confirmation Dialog (HUMAN_BA_DRAFT_DOCUMENT_CANCELLATION_V1.0) */}
+      <DraftCancellationConfirmationDialog
+        open={cancelDraftDialogOpen}
+        documentCode={workingReceipt.documentCode}
+        documentLabel="phiếu nhập hàng"
+        impactDescription={`Chỉ hủy phiếu nhập tạm ${workingReceipt.documentCode}. Phiếu đóng gói nguồn ${workingReceipt.packingListCode}, số lượng lũy kế PL, tồn kho và phân bổ hàng hoàn sẽ không bị thay đổi.`}
+        onCancel={() => setCancelDraftDialogOpen(false)}
+        onConfirm={handleConfirmCancelDraft}
       />
     </MobileAppShell>
   );

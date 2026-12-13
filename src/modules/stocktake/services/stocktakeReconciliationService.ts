@@ -365,7 +365,10 @@ export function evaluateLocationConfirmationEligibility(
   if (doc.status !== StocktakeStatus.DRAFT) {
     return {
       allowed: false,
-      reason: 'Phiếu kiểm kê đã hoàn thành, không thể chỉnh sửa.',
+      reason:
+        doc.status === StocktakeStatus.CANCELLED
+          ? 'Phiếu kiểm kê đã bị hủy, không thể chỉnh sửa.'
+          : 'Phiếu kiểm kê đã hoàn thành, không thể chỉnh sửa.',
     };
   }
   if (doc.warehouseId !== activeWarehouseId) {
@@ -506,7 +509,10 @@ export function evaluateDocumentCompletionEligibility(
   if (doc.status !== StocktakeStatus.DRAFT) {
     return {
       allowed: false,
-      reason: 'Phiếu kiểm kê đã ở trạng thái Đã hoàn thành.',
+      reason:
+        doc.status === StocktakeStatus.CANCELLED
+          ? 'Phiếu kiểm kê đã bị hủy và không thể hoàn thành.'
+          : 'Phiếu kiểm kê đã ở trạng thái Đã hoàn thành.',
     };
   }
   if (doc.warehouseId !== activeWarehouseId) {

@@ -1,5 +1,7 @@
 import {
   AlertTriangle,
+  ArrowLeft,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Info,
@@ -8,11 +10,30 @@ import {
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import {
+  CompactSaveIndicator,
+  DraftRecoveryDialog,
+} from '../../../components/shared/DraftRecoveryControls';
+import { DraftCancellationConfirmationDialog } from '../../../components/shared/EpcListStandardControls';
+import {
+  SkuListSearchFilterBar,
+  SkuSortFilterSheet,
+  useScopedSkuPresentation,
+} from '../../../components/shared/EpcSortFilterControls';
+import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import { CANCELLATION_NON_COMPLETION_DISCLAIMER } from '../../../domain/models/documentCancellation';
 import {
   DisposalReasonCode,
   EpcDisposalStatus,
 } from '../../../domain/models/epcDisposal';
+import {
+  buildPresentationScopeKey,
+  processSkuListPresentation,
+  SKU_SORT_LABELS,
+  SkuFilterTag,
+  SkuSortKey,
+} from '../../../services/utils/epcSortFilterUtils';
 import { DisposalConfirmationDialog } from '../components/DisposalConfirmationDialog';
 import { DisposalGroupedSkuCard } from '../components/DisposalGroupedSkuCard';
 import { DisposalLoadingDialog } from '../components/DisposalLoadingDialog';
@@ -48,17 +69,42 @@ export const DisposalDocumentDetailScreen: React.FC<
     setSelectedSkuId,
     updateActiveDraftReason,
     completeActiveDisposal,
+    cancelActiveDisposalDraft,
     simulateNextCompletionFailure,
     setSimulateNextCompletionFailure,
     hasUnsavedCustomReason,
     setHasUnsavedCustomReason,
+    showToast,
+    saveIndicatorState,
+    pendingRecovery,
+    clearActiveDraftReasonRecovery,
+    discardPendingRecovery,
+    dismissRecoveryDialog,
   } = useEpcDisposal();
 
   const [modalPhase, setModalPhase] = useState<CompletionModalPhase>('NONE');
+  const [cancelDraftDialogOpen, setCancelDraftDialogOpen] = useState(false);
   const [completedCodeForSuccess, setCompletedCodeForSuccess] = useState('');
   const [completionErrorMessage, setCompletionErrorMessage] = useState('');
   const [draftActionError, setDraftActionError] = useState<string | null>(null);
   const [qaPanelOpen, setQaPanelOpen] = useState(false);
+  const [skuFilterSheetOpen, setSkuFilterSheetOpen] = useState(false);
+
+  const skuScopeKey = buildPresentationScopeKey({
+    moduleId: 'P7_DETAIL_SKU',
+    warehouseId: activeWarehouse.id,
+    documentId: activeDocument?.id ?? null,
+  });
+  const {
+    searchQuery: skuSearchQuery,
+    sortKey: skuSortKey,
+    filters: skuFilters,
+    activeSortFilterCount: skuActiveFilterCount,
+    setSearchQuery: setSkuSearchQuery,
+    clearSearch: clearSkuSearch,
+    applySortAndFilters: applySkuSortAndFilters,
+    resetSortAndFilters: resetSkuSortAndFilters,
+  } = useScopedSkuPresentation(skuScopeKey);
 
   const pendingStateSignatureRef = useRef<string | undefined>(undefined);
   const submitLockRef = useRef(false);
@@ -75,6 +121,7 @@ export const DisposalDocumentDetailScreen: React.FC<
 
   const isDraft = activeDocument?.status === EpcDisposalStatus.DRAFT;
   const isCompleted = activeDocument?.status === EpcDisposalStatus.COMPLETED;
+  const isCancelled = activeDocument?.status === EpcDisposalStatus.CANCELLED;
 
   const eligibility = useMemo(
     () =>
@@ -100,6 +147,36 @@ export const DisposalDocumentDetailScreen: React.FC<
     if (!activeDocument) return [];
     return groupDisposalLinesBySku(activeDocument, eligibility.revalidation);
   }, [activeDocument, eligibility.revalidation]);
+
+  const skuPresentation = useMemo(
+    () =>
+      processSkuListPresentation({
+        items: skuGroups,
+        descriptor: {
+          getId: (g) => g.skuId,
+          getSkuCode: (g) => g.skuCode,
+          getProductName: (g) => g.productName,
+          getValidCount: (g) => g.epcCount,
+          getInvalidCount: (g) => (g.hasBlockingInvalid ? 1 : 0),
+          getActualCount: (g) => g.epcCount,
+        },
+        searchQuery: skuSearchQuery,
+        sortKey: skuSortKey,
+        filters: skuFilters,
+      }),
+    [skuGroups, skuSearchQuery, skuSortKey, skuFilters]
+  );
+
+  const visibleSkuGroups = skuPresentation.visibleItems;
+  const skuSortOptions: Array<{ key: SkuSortKey; label: string }> = [
+    { key: 'DEFAULT', label: SKU_SORT_LABELS.DEFAULT },
+    { key: 'SKU_ASC', label: SKU_SORT_LABELS.SKU_ASC },
+    { key: 'SKU_DESC', label: SKU_SORT_LABELS.SKU_DESC },
+    { key: 'NAME_ASC', label: SKU_SORT_LABELS.NAME_ASC },
+    { key: 'ACTUAL_DESC', label: SKU_SORT_LABELS.ACTUAL_DESC },
+    { key: 'INVALID_DESC', label: SKU_SORT_LABELS.INVALID_DESC },
+  ];
+  const skuFilterTags: SkuFilterTag[] = isDraft ? ['HAS_INVALID'] : [];
 
   const creatingWarehouseName = useMemo(() => {
     if (!activeDocument) return activeWarehouse.name;
@@ -224,7 +301,13 @@ export const DisposalDocumentDetailScreen: React.FC<
 
   return (
     <MobileAppShell
-      screenId={isCompleted ? 'P7-DISPOSAL-COMPLETED' : 'P7-DISPOSAL-DRAFT'}
+      screenId={
+        isCancelled
+          ? 'P7-DISPOSAL-CANCELLED'
+          : isCompleted
+            ? 'P7-DISPOSAL-COMPLETED'
+            : 'P7-DISPOSAL-DRAFT'
+      }
       sourceNodeId={sourceNodeId}
     >
       <AppHeader
@@ -240,6 +323,16 @@ export const DisposalDocumentDetailScreen: React.FC<
           isDraft ? 'pb-[112px]' : 'pb-[32px]'
         }`}
       >
+        {/* Phase 07 R2.6 (Góp ý #8): Compact inline Save Indicator for DRAFT */}
+        {isDraft && (
+          <CompactSaveIndicator
+            status={saveIndicatorState.status}
+            lastBusinessSavedAt={saveIndicatorState.lastBusinessSavedAt}
+            recoverySavedAt={saveIndicatorState.recoverySavedAt}
+            errorMessage={saveIndicatorState.errorMessage}
+          />
+        )}
+
         {/* Reason Selection Card — DRAFT ONLY */}
         {isDraft && (
           <DisposalReasonSelector
@@ -270,6 +363,21 @@ export const DisposalDocumentDetailScreen: React.FC<
           warehouseName={creatingWarehouseName}
           sourceNodeId={sourceNodeId}
         />
+
+        {/* CANCELLED Frozen Non-Completion Disclaimer (R2.5) */}
+        {isCancelled && (
+          <div
+            role="note"
+            className="rounded-[10px] bg-[#FEF2F2] border border-[#FFC9C9] px-[14px] py-[12px] text-[12px] leading-[18px] text-[#9F0712] flex items-start gap-[8px]"
+          >
+            <Info size={16} className="shrink-0 mt-[1px] text-[#C10007]" aria-hidden="true" />
+            <span>
+              {activeDocument.cancellationSnapshot?.nonCompletionDisclaimer ??
+                CANCELLATION_NON_COMPLETION_DISCLAIMER}{' '}
+              Các EPC trong phiếu không bị xuất hủy và tồn kho không thay đổi.
+            </span>
+          </div>
+        )}
 
         {/* DRAFT Revalidation Blocking Warnings */}
         {isDraft &&
@@ -330,10 +438,23 @@ export const DisposalDocumentDetailScreen: React.FC<
           )}
 
         {/* Grouped SKU List */}
-        <section>
-          <h2 className="text-[16px] font-semibold text-[#101828] mb-[10px] tabular-nums">
+        <section className="space-y-[10px]">
+          <h2 className="text-[16px] font-semibold text-[#101828] tabular-nums">
             Danh sách SKU ({skuGroups.length})
           </h2>
+
+          {skuGroups.length > 0 && (
+            <SkuListSearchFilterBar
+              value={skuSearchQuery}
+              onChange={setSkuSearchQuery}
+              totalCount={skuGroups.length}
+              visibleCount={visibleSkuGroups.length}
+              activeSortFilterCount={skuActiveFilterCount}
+              activeSortKey={skuSortKey}
+              onOpenSortFilter={() => setSkuFilterSheetOpen(true)}
+              onResetSortFilter={resetSkuSortAndFilters}
+            />
+          )}
 
           {skuGroups.length === 0 ? (
             <div className="bg-white border border-dashed border-[#D1D5DC] rounded-[12px] px-[16px] py-[28px] text-center">
@@ -344,9 +465,25 @@ export const DisposalDocumentDetailScreen: React.FC<
                 Không thể hoàn thành phiếu xuất hủy khi danh sách EPC trống.
               </p>
             </div>
+          ) : visibleSkuGroups.length === 0 ? (
+            <div className="bg-white border border-dashed border-[#D1D5DC] rounded-[12px] px-[16px] py-[24px] text-center space-y-[10px]">
+              <p className="text-[13px] text-[#6A7282]">
+                Không tìm thấy SKU phù hợp với từ khóa hoặc bộ lọc hiện tại.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  clearSkuSearch();
+                  resetSkuSortAndFilters();
+                }}
+                className="h-[36px] px-[14px] rounded-[8px] border border-[#155DFC] text-[#155DFC] text-[12px] font-semibold cursor-pointer"
+              >
+                Xóa tìm kiếm &amp; bộ lọc
+              </button>
+            </div>
           ) : (
             <div className="space-y-[10px]">
-              {skuGroups.map((group) => (
+              {visibleSkuGroups.map((group) => (
                 <DisposalGroupedSkuCard
                   key={group.skuId}
                   group={group}
@@ -390,29 +527,98 @@ export const DisposalDocumentDetailScreen: React.FC<
             )}
           </section>
         )}
+        {/* Inline completion readiness hint when disabled (stays visible outside collapsed FAB) */}
+        {isDraft &&
+          !eligibility.allowed &&
+          eligibility.reason &&
+          !eligibility.revalidation?.hasBlockingInvalidLines &&
+          !(eligibility.inventoryPlan && !eligibility.inventoryPlan.valid) && (
+            <div
+              role="note"
+              className="rounded-[10px] bg-[#FFFBEB] border border-[#FDE68A] px-[14px] py-[10px] text-[12px] text-[#92400E] flex items-start gap-[8px]"
+            >
+              <Info size={15} className="shrink-0 mt-[1px]" aria-hidden="true" />
+              <span>{eligibility.reason}</span>
+            </div>
+          )}
       </main>
 
-      {/* Sticky Footer — DRAFT ONLY */}
+      {/* Global Floating Action Menu — DRAFT: Hoàn thành + Hủy phiếu; CANCELLED: Quay lại ONLY */}
       {isDraft && (
-        <footer className="sticky bottom-0 z-20 bg-white border-t border-[#E5E7EB] px-[16px] py-[12px]">
-          {!eligibility.allowed && eligibility.reason && (
-            <p className="mb-[8px] text-[12px] text-[#6A7282] text-center">
-              {eligibility.reason}
-            </p>
-          )}
-          <button
-            type="button"
-            onClick={handleOpenConfirm}
-            disabled={!eligibility.allowed}
-            className={`w-full h-[48px] rounded-[10px] text-[15px] font-semibold transition-colors ${
-              eligibility.allowed
-                ? 'bg-[#00A63E] hover:bg-[#008236] text-white cursor-pointer'
-                : 'bg-[#E5E7EB] text-[#99A1AF] cursor-not-allowed'
-            }`}
-          >
-            Hoàn thành
-          </button>
-        </footer>
+        <GlobalFloatingActionMenu
+          actions={[
+            {
+              id: 'complete-disposal',
+              label: 'Hoàn thành',
+              tone: 'success',
+              icon: <CheckCircle2 size={17} aria-hidden="true" />,
+              disabled: !eligibility.allowed,
+              disabledReason: !eligibility.allowed
+                ? eligibility.reason
+                : undefined,
+              onClick: handleOpenConfirm,
+            },
+            {
+              id: 'cancel-disposal-draft',
+              label: 'Hủy phiếu',
+              tone: 'danger',
+              icon: <XCircle size={17} aria-hidden="true" />,
+              onClick: () => setCancelDraftDialogOpen(true),
+            },
+          ]}
+          hidden={
+            modalPhase !== 'NONE' ||
+            cancelDraftDialogOpen ||
+            skuFilterSheetOpen ||
+            Boolean(pendingRecovery)
+          }
+        />
+      )}
+
+      {isCancelled && (
+        <GlobalFloatingActionMenu
+          actions={[
+            {
+              id: 'cancelled-disposal-back',
+              label: 'Quay lại',
+              tone: 'dark',
+              icon: <ArrowLeft size={17} aria-hidden="true" />,
+              onClick: handleBackToList,
+            },
+          ]}
+          hidden={skuFilterSheetOpen}
+          ariaLabel="Thao tác phiếu xuất hủy đã hủy"
+        />
+      )}
+
+      <SkuSortFilterSheet
+        open={skuFilterSheetOpen}
+        onClose={() => setSkuFilterSheetOpen(false)}
+        sortOptions={skuSortOptions}
+        availableFilterTags={skuFilterTags}
+        appliedSortKey={skuSortKey}
+        appliedFilters={skuFilters}
+        onApply={applySkuSortAndFilters}
+      />
+
+      {/* R2.5 Draft Disposal Cancellation Confirmation Dialog */}
+      {isDraft && (
+        <DraftCancellationConfirmationDialog
+          open={cancelDraftDialogOpen}
+          documentCode={activeDocument.documentCode}
+          documentLabel="phiếu xuất hủy tạm"
+          impactDescription="Phiếu xuất hủy sẽ chuyển sang trạng thái Đã hủy (chỉ đọc vĩnh viễn) và đóng băng dữ liệu hiện có. Không xuất hủy EPC và không làm thay đổi tồn kho."
+          onCancel={() => setCancelDraftDialogOpen(false)}
+          onConfirm={() => {
+            const res = cancelActiveDisposalDraft();
+            setCancelDraftDialogOpen(false);
+            if (res.success) {
+              showToast(res.message);
+            } else {
+              setDraftActionError(res.message);
+            }
+          }}
+        />
       )}
 
       {/* Confirmation Dialog (Source 2885:850) */}
@@ -465,6 +671,33 @@ export const DisposalDocumentDetailScreen: React.FC<
             </button>
           </div>
         </div>
+      )}
+      {/* Phase 07 R2.6 (Góp ý #8): Explicit Draft Recovery Dialog */}
+      {isDraft && (
+        <DraftRecoveryDialog
+          open={Boolean(pendingRecovery)}
+          checkpoint={pendingRecovery?.checkpoint ?? null}
+          compatibility={pendingRecovery?.compatibility ?? null}
+          summaryText={
+            pendingRecovery?.checkpoint.recordedWorkingPayload.customReasonText
+              ? `Lý do xuất hủy chưa lưu: ${pendingRecovery.checkpoint.recordedWorkingPayload.customReasonText}`
+              : 'Có thay đổi lý do xuất hủy chưa lưu.'
+          }
+          onRestore={() => {
+            if (!pendingRecovery) return;
+            const { reasonCode, customReasonText } =
+              pendingRecovery.checkpoint.recordedWorkingPayload;
+            updateActiveDraftReason(
+              reasonCode,
+              customReasonText.trim().length > 0 ? customReasonText : null
+            );
+            clearActiveDraftReasonRecovery();
+            dismissRecoveryDialog();
+            showToast('Đã khôi phục lý do xuất hủy chưa lưu.');
+          }}
+          onConfirmDiscard={discardPendingRecovery}
+          onCloseKeepRecovery={dismissRecoveryDialog}
+        />
       )}
     </MobileAppShell>
   );

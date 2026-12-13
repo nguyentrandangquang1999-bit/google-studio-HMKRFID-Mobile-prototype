@@ -15,14 +15,30 @@ import {
   ensureActorHasCapability,
 } from '../../../domain/models/permissions';
 import {
+  CANCELLATION_NON_COMPLETION_DISCLAIMER,
+  computeCanonicalPayloadSignature,
+  computeCanonicalSelectionSignature,
+  createStableOperationId,
+  DocumentCancellationSnapshot,
+  DraftCancellationBaseResult,
+  R25_SOURCE_AUTHORITIES,
+  R26_SOURCE_AUTHORITIES,
+  ValidEpcBulkRemovalBaseResult,
+} from '../../../domain/models/documentCancellation';
+import {
   isStocktakeDocument,
   isStocktakeFinalized,
+  StocktakeCancellationSnapshotData,
   StocktakeDocument,
   StocktakeLocationAnalysis,
+  StocktakeLocationEntry,
   StocktakeLocationProgressStatus,
   StocktakeStatus,
 } from '../../../domain/models/stocktake';
-import { AutoFixOperationRecord } from '../../../domain/models/types';
+import {
+  AutoFixOperationRecord,
+  SharedDomainDataset,
+} from '../../../domain/models/types';
 import {
   applyAutoFixItemInPlace,
   classifyEpcForAutoFix,
@@ -310,8 +326,14 @@ export function recordAndAnalyzeStocktakeLocation(
   if (targetDoc.status !== StocktakeStatus.DRAFT) {
     return {
       success: false,
-      errorCode: 'STOCKTAKE_NOT_DRAFT',
-      errorMessage: 'Phiếu kiểm kê đã hoàn thành, không thể ghi nhận mới.',
+      errorCode:
+        targetDoc.status === StocktakeStatus.CANCELLED
+          ? 'STOCKTAKE_CANCELLED'
+          : 'STOCKTAKE_NOT_DRAFT',
+      errorMessage:
+        targetDoc.status === StocktakeStatus.CANCELLED
+          ? 'Phiếu kiểm kê đã bị hủy, không thể ghi nhận mới.'
+          : 'Phiếu kiểm kê đã hoàn thành, không thể ghi nhận mới.',
     };
   }
   if (targetDoc.warehouseId !== params.warehouseId) {
@@ -813,6 +835,14 @@ export function completeStocktakeDocument(
     };
   }
 
+  if (existingDoc.status === StocktakeStatus.CANCELLED) {
+    return {
+      success: false,
+      errorCode: 'STOCKTAKE_CANCELLED',
+      errorMessage: 'Phiếu kiểm kê đã bị hủy và không thể hoàn thành hoặc gửi duyệt.',
+    };
+  }
+
   // Strict idempotency: already finalized -> return frozen document untouched
   if (isStocktakeFinalized(existingDoc.status)) {
     return {
@@ -1074,3 +1104,607 @@ export function completeStocktakeDocument(
     persistenceOutcome: commitRes.persistenceOutcome,
   };
 }
+
+export interface P5ValidEpcBulkRemovalResult extends ValidEpcBulkRemovalBaseResult {
+  document?: StocktakeDocument;
+  analysis?: StocktakeLocationAnalysis | null;
+  revertedToNotScanned?: boolean;
+  persistenceOutcome?: PersistenceOutcome;
+}
+
+export interface P5DraftCancellationResult extends DraftCancellationBaseResult {
+  document?: StocktakeDocument;
+  snapshot?: DocumentCancellationSnapshot<StocktakeCancellationSnapshotData>;
+  persistenceOutcome?: PersistenceOutcome;
+}
+
+/**
+ * Pure working-analysis helper for P5 Valid EPC bulk removal (Phase 07 R2.5).
+ * Removes selected canonical valid EPC codes from a location's working analysis and
+ * re-analyzes against the immutable Expected Inventory Snapshot (`locationEntry.expectedEpcs`).
+ * - Removing expected EPCs creates shortage; removing excess EPCs reduces excess without false shortage.
+ * - Removing ALL observed EPCs preserves expected SKU & Snapshot and sets `isZeroCaptureConfirmed = false`
+ *   so unscanned vs explicitly confirmed zero is never conflated.
+ * - Zero `LOST` transition, zero EPC Master or InventoryRecord mutation.
+ */
+export function removeValidEpcsFromWorkingAnalysis(
+  dataset: SharedDomainDataset,
+  doc: StocktakeDocument,
+  locationEntry: StocktakeLocationEntry,
+  workingAnalysis: StocktakeLocationAnalysis,
+  epcCodes: readonly string[],
+  options?: { analyzedAt?: string }
+): {
+  analysis: StocktakeLocationAnalysis;
+  removedCount: number;
+  removedEpcCodes: string[];
+} {
+  if (doc.status !== StocktakeStatus.DRAFT) {
+    return { analysis: workingAnalysis, removedCount: 0, removedEpcCodes: [] };
+  }
+
+  const targetCodes = new Set(
+    epcCodes.map((c) => c.trim().toUpperCase()).filter(Boolean)
+  );
+  if (targetCodes.size === 0) {
+    return { analysis: workingAnalysis, removedCount: 0, removedEpcCodes: [] };
+  }
+
+  const validObservedNormSet = new Set(
+    workingAnalysis.observedEpcs
+      .filter((o) => o.isValid)
+      .map((o) => o.epcCode.trim().toUpperCase())
+  );
+
+  const removedEpcCodes: string[] = [];
+  const remainingCodes = workingAnalysis.rawObservedEpcCodes.filter((raw) => {
+    const norm = raw.trim().toUpperCase();
+    if (targetCodes.has(norm) && validObservedNormSet.has(norm)) {
+      removedEpcCodes.push(raw);
+      return false;
+    }
+    return true;
+  });
+
+  if (removedEpcCodes.length === 0) {
+    return { analysis: workingAnalysis, removedCount: 0, removedEpcCodes: [] };
+  }
+
+  const nextAnalysis = analyzeLocationObservation(
+    dataset,
+    doc,
+    locationEntry,
+    remainingCodes,
+    {
+      isZeroCaptureConfirmed: false,
+      emptyAfterInvalidRemovalConfirmed: false,
+      analyzedAt: options?.analyzedAt ?? new Date().toISOString(),
+    }
+  );
+
+  return {
+    analysis: nextAnalysis,
+    removedCount: removedEpcCodes.length,
+    removedEpcCodes,
+  };
+}
+
+/**
+ * Phase 07 R2.5 — Atomically removes selected VALID observed EPCs from a CONFIRMED location
+ * inside a persisted P5 DRAFT stocktake document.
+ * - Authority: HUMAN_BA_VALID_EPC_BULK_REMOVAL_V1.0.
+ * - Preserves immutable Expected Inventory Snapshot (`locationEntry.expectedEpcs`).
+ * - If all observed EPCs are removed, reverts location to `NOT_SCANNED` (never silently confirms empty/zero!).
+ * - Zero `LOST` transition, zero EPC Master or InventoryRecord mutation.
+ * - Rejects SUBMITTED_FOR_APPROVAL, COMPLETED, CANCELLED documents and stale selections.
+ */
+export function removeValidEpcsFromStocktakeLocation(
+  repository: MockDomainRepository,
+  params: {
+    stocktakeId: string;
+    warehouseId: string;
+    locationId: string;
+    epcCodes: readonly string[];
+    operationId?: string;
+    expectedSelectionSignature?: string;
+    actor?: StocktakeActorInput;
+    updatedAt?: string;
+  }
+): P5ValidEpcBulkRemovalResult {
+  const perm = ensureActorHasCapability(
+    params.actor,
+    AppCapability.STOCKTAKE,
+    params.warehouseId
+  );
+  if (!perm.allowed) {
+    return {
+      success: false,
+      removedCount: 0,
+      removedIds: [],
+      removedEpcCodes: [],
+      errorCode: 'PERMISSION_DENIED',
+      message: perm.message ?? 'Không có quyền thực hiện thao tác kiểm kê.',
+    };
+  }
+  const actor = buildVerifiedStocktakeActor(perm);
+
+  const uniqueTargetCodes = Array.from(
+    new Set(params.epcCodes.map((c) => c.trim().toUpperCase()).filter(Boolean))
+  );
+  if (uniqueTargetCodes.length === 0) {
+    return {
+      success: false,
+      removedCount: 0,
+      removedIds: [],
+      removedEpcCodes: [],
+      errorCode: 'EMPTY_SELECTION',
+      message: 'Vui lòng chọn ít nhất 1 EPC hợp lệ để xóa.',
+    };
+  }
+
+  const opId = params.operationId?.trim() || createStableOperationId('P5-REM');
+  const auditEventId = `AUD-P5-BULK-REM-${opId}`;
+  const preSnap = repository.getSnapshot();
+  const replayEvent = (preSnap.auditEvents ?? []).find(
+    (ev) => ev.eventId === auditEventId
+  );
+  if (replayEvent) {
+    const liveDoc = preSnap.stocktakeDocuments
+      .filter(isStocktakeDocument)
+      .find((d) => d.id === params.stocktakeId);
+    const replayCodes = Array.isArray(replayEvent.afterState?.removedEpcCodes)
+      ? (replayEvent.afterState.removedEpcCodes as string[])
+      : [];
+    const liveLoc = liveDoc?.selectedLocations.find(
+      (l) => l.locationId === params.locationId
+    );
+    return {
+      success: true,
+      idempotentReplay: true,
+      removedCount: replayCodes.length,
+      removedIds: replayCodes,
+      removedEpcCodes: replayCodes,
+      document: liveDoc ? deepClone(liveDoc) : undefined,
+      analysis: liveLoc?.confirmedResult ?? null,
+      revertedToNotScanned:
+        liveLoc?.progressStatus === StocktakeLocationProgressStatus.NOT_SCANNED,
+      operationId: opId,
+      message: `Đã xử lý xóa ${replayCodes.length} EPC hợp lệ khỏi vị trí kiểm kê trước đó.`,
+    };
+  }
+
+  const now = params.updatedAt ?? new Date().toISOString();
+  let updatedDoc: StocktakeDocument | undefined;
+  let updatedAnalysis: StocktakeLocationAnalysis | null = null;
+  let revertedToNotScanned = false;
+  let removedCodes: string[] = [];
+  let failCode: ValidEpcBulkRemovalBaseResult['errorCode'];
+  let failMsg: string | undefined;
+
+  const commitRes = repository.commitDomainUpdateWithResult(
+    (draft) => {
+      const idx = draft.stocktakeDocuments.findIndex(
+        (d) => d.id === params.stocktakeId && isStocktakeDocument(d)
+      );
+      if (idx < 0) {
+        failCode = 'NOT_FOUND';
+        failMsg = 'Không tìm thấy phiếu kiểm kê.';
+        throw new Error(failMsg);
+      }
+
+      const doc = draft.stocktakeDocuments[idx] as StocktakeDocument;
+      if (doc.warehouseId !== params.warehouseId) {
+        failCode = 'PERMISSION_DENIED';
+        failMsg = 'Phiếu kiểm kê không thuộc kho đang làm việc.';
+        throw new Error(failMsg);
+      }
+      if (doc.status !== StocktakeStatus.DRAFT) {
+        failCode = 'INVALID_STATUS';
+        failMsg =
+          doc.status === StocktakeStatus.CANCELLED
+            ? `Phiếu kiểm kê ${doc.documentCode} đã bị hủy, không thể xóa EPC.`
+            : `Phiếu kiểm kê ${doc.documentCode} không ở trạng thái Tạm, không thể xóa EPC.`;
+        throw new Error(failMsg);
+      }
+
+      const locIdx = doc.selectedLocations.findIndex(
+        (l) => l.locationId === params.locationId
+      );
+      if (locIdx < 0) {
+        failCode = 'NOT_FOUND';
+        failMsg = 'Vị trí không thuộc phiếu kiểm kê này.';
+        throw new Error(failMsg);
+      }
+
+      const locEntry = doc.selectedLocations[locIdx];
+      if (
+        locEntry.progressStatus !== StocktakeLocationProgressStatus.CONFIRMED ||
+        !locEntry.confirmedResult
+      ) {
+        failCode = 'INVALID_STATUS';
+        failMsg = 'Vị trí chưa có kết quả xác nhận để xóa EPC.';
+        throw new Error(failMsg);
+      }
+
+      const validObservedByNorm = new Map<string, string>();
+      for (const obs of locEntry.confirmedResult.observedEpcs) {
+        if (obs.isValid) {
+          validObservedByNorm.set(obs.epcCode.trim().toUpperCase(), obs.epcCode);
+        }
+      }
+
+      const matchedCodes: string[] = [];
+      for (const code of uniqueTargetCodes) {
+        const canonical = validObservedByNorm.get(code);
+        if (!canonical) {
+          failCode = 'INELIGIBLE_SELECTION';
+          failMsg = `EPC ${code} không còn nằm trong danh sách EPC hợp lệ của vị trí ${locEntry.binName}. Giao dịch đã bị hủy bỏ nguyên vẹn.`;
+          throw new Error(failMsg);
+        }
+        matchedCodes.push(canonical);
+      }
+
+      if (params.expectedSelectionSignature !== undefined) {
+        const actualSig = computeCanonicalSelectionSignature(
+          matchedCodes.map((c) => c.trim().toUpperCase())
+        );
+        if (actualSig !== params.expectedSelectionSignature.trim()) {
+          failCode = 'STALE_CONFIRMATION';
+          failMsg =
+            'Danh sách EPC đã thay đổi sau khi mở xác nhận. Vui lòng rà soát lại.';
+          throw new Error(failMsg);
+        }
+      }
+
+      const targetSet = new Set(uniqueTargetCodes);
+      const remainingCodes =
+        locEntry.confirmedResult.rawObservedEpcCodes.filter(
+          (raw) => !targetSet.has(raw.trim().toUpperCase())
+        );
+
+      if (remainingCodes.length === 0) {
+        // Removing all actual EPCs preserves immutable expected snapshot and invalidates confirmation
+        // instead of silently confirming an empty zero-capture scan.
+        doc.selectedLocations[locIdx] = {
+          ...locEntry,
+          progressStatus: StocktakeLocationProgressStatus.NOT_SCANNED,
+          confirmedResult: null,
+          confirmedAt: null,
+        };
+        updatedAnalysis = null;
+        revertedToNotScanned = true;
+      } else {
+        const refreshed = analyzeLocationObservation(
+          draft,
+          doc,
+          locEntry,
+          remainingCodes,
+          {
+            isZeroCaptureConfirmed: false,
+            emptyAfterInvalidRemovalConfirmed: false,
+            analyzedAt: now,
+          }
+        );
+        doc.selectedLocations[locIdx] = {
+          ...locEntry,
+          progressStatus: StocktakeLocationProgressStatus.CONFIRMED,
+          confirmedResult: deepClone(refreshed),
+          confirmedAt: now,
+        };
+        updatedAnalysis = deepClone(refreshed);
+        revertedToNotScanned = false;
+      }
+
+      doc.correctionIntents = reconcileDocumentAcrossLocations(
+        draft,
+        doc
+      ).reconciledCorrectionIntents;
+      doc.updatedAt = now;
+
+      removedCodes = matchedCodes;
+      appendAuditEvent(draft, {
+        eventId: auditEventId,
+        eventType: 'STOCKTAKE_VALID_EPCS_BULK_REMOVED',
+        moduleId: 'P5',
+        warehouseId: doc.warehouseId,
+        actorId: actor.id,
+        actorName: actor.displayName,
+        actorRole: actor.role,
+        entityType: 'STOCKTAKE',
+        entityId: doc.id,
+        documentCode: doc.documentCode,
+        afterState: {
+          authority: R25_SOURCE_AUTHORITIES.VALID_EPC_BULK_REMOVAL,
+          locationId: locEntry.locationId,
+          removedCount: removedCodes.length,
+          removedEpcCodes: removedCodes,
+          revertedToNotScanned,
+        },
+        summary: `Xóa ${removedCodes.length} EPC hợp lệ khỏi vị trí ${locEntry.binName} trên phiếu kiểm kê ${doc.documentCode}.`,
+        occurredAt: now,
+      });
+
+      updatedDoc = deepClone(doc);
+      return draft;
+    },
+    { requireDurablePersistence: true }
+  );
+
+  if (!commitRes.committed || !updatedDoc) {
+    const isPersistFail =
+      !failCode && commitRes.rejectionCode === 'PERSISTENCE_FAILED';
+    return {
+      success: false,
+      removedCount: 0,
+      removedIds: [],
+      removedEpcCodes: [],
+      errorCode: isPersistFail
+        ? 'PERSISTENCE_FAILED'
+        : failCode ?? 'VALIDATION_FAILED',
+      message: isPersistFail
+        ? 'Không thể lưu bền vững thay đổi xóa EPC khỏi phiếu kiểm kê.'
+        : failMsg ??
+          commitRes.updaterError ??
+          'Không thể xóa EPC hợp lệ khỏi vị trí kiểm kê.',
+      operationId: opId,
+      persistenceOutcome: commitRes.persistenceOutcome,
+    };
+  }
+
+  return {
+    success: true,
+    removedCount: removedCodes.length,
+    removedIds: removedCodes,
+    removedEpcCodes: removedCodes,
+    document: updatedDoc,
+    analysis: updatedAnalysis,
+    revertedToNotScanned,
+    operationId: opId,
+    message: revertedToNotScanned
+      ? `Đã xóa ${removedCodes.length} EPC hợp lệ. Vị trí chuyển về Chưa quét để quét lại hoặc xác nhận kiểm kê rỗng.`
+      : `Đã xóa ${removedCodes.length} EPC hợp lệ và cập nhật chênh lệch kiểm kê.`,
+    persistenceOutcome: commitRes.persistenceOutcome,
+  };
+}
+
+/**
+ * Phase 07 R2.5 — Atomically cancels a persisted P5 DRAFT stocktake document (`DRAFT -> CANCELLED`).
+ * - Authority: HUMAN_BA_DRAFT_DOCUMENT_CANCELLATION_V1.0.
+ * - Permanently freezes DocumentCancellationSnapshot with immutable Expected Snapshot & observed results.
+ * - ZERO `LOST` transitions, ZERO approval handoff (`NotificationIntent`), ZERO inventory mutations.
+ * - Preserves committed Auto-Fix references without reversing them.
+ * - Rejects SUBMITTED_FOR_APPROVAL, COMPLETED, and already CANCELLED documents (idempotent on same opId).
+ */
+export function buildP5CancellationReviewSignature(doc: StocktakeDocument): string {
+  const locParts = doc.selectedLocations
+    .map((l) => {
+      const obsValid = l.confirmedResult?.acceptedEpcIds.length ?? 0;
+      const obsInv = l.confirmedResult?.invalidEpcCodes.length ?? 0;
+      return `LOC:${l.locationId}:${l.progressStatus}:V=${obsValid}:I=${obsInv}`;
+    })
+    .sort();
+  return computeCanonicalPayloadSignature([
+    `P5-CANCEL:${doc.id}`,
+    `REV:${doc.updatedAt}`,
+    ...locParts,
+  ]);
+}
+
+export function cancelStocktakeDocument(
+  repository: MockDomainRepository,
+  params: {
+    stocktakeId: string;
+    warehouseId: string;
+    expectedBaseUpdatedAt?: string | null;
+    reviewedPayloadSignature?: string;
+    cancellationOperationId?: string;
+    actor?: StocktakeActorInput;
+    nowIso?: string;
+  }
+): P5DraftCancellationResult {
+  const perm = ensureActorHasCapability(
+    params.actor,
+    AppCapability.STOCKTAKE,
+    params.warehouseId
+  );
+  if (!perm.allowed) {
+    return {
+      success: false,
+      errorCode: 'PERMISSION_DENIED',
+      message: perm.message ?? 'Không có quyền hủy phiếu kiểm kê.',
+    };
+  }
+  const actor = buildVerifiedStocktakeActor(perm);
+
+  const opId =
+    params.cancellationOperationId?.trim() ||
+    createStableOperationId('CANCEL-P5');
+  const now = params.nowIso ?? new Date().toISOString();
+
+  const preSnap = repository.getSnapshot();
+  const preDoc = preSnap.stocktakeDocuments
+    .filter(isStocktakeDocument)
+    .find((d) => d.id === params.stocktakeId);
+
+  if (
+    preDoc &&
+    preDoc.status === StocktakeStatus.CANCELLED &&
+    preDoc.cancellationOperationId === opId
+  ) {
+    return {
+      success: true,
+      idempotentReplay: true,
+      document: deepClone(preDoc),
+      snapshot: preDoc.cancellationSnapshot ?? undefined,
+      cancellationOperationId: opId,
+      message: `Phiếu kiểm kê ${preDoc.documentCode} đã được hủy trước đó.`,
+    };
+  }
+
+  let cancelledDoc: StocktakeDocument | undefined;
+  let frozenSnapshot:
+    | DocumentCancellationSnapshot<StocktakeCancellationSnapshotData>
+    | undefined;
+  let failCode: DraftCancellationBaseResult['errorCode'];
+  let failMsg: string | undefined;
+
+  const commitRes = repository.commitDomainUpdateWithResult(
+    (draft) => {
+      const idx = draft.stocktakeDocuments.findIndex(
+        (d) => d.id === params.stocktakeId && isStocktakeDocument(d)
+      );
+      if (idx < 0) {
+        failCode = 'NOT_FOUND';
+        failMsg = 'Không tìm thấy phiếu kiểm kê cần hủy.';
+        throw new Error(failMsg);
+      }
+
+      const doc = draft.stocktakeDocuments[idx] as StocktakeDocument;
+      if (doc.warehouseId !== params.warehouseId) {
+        failCode = 'PERMISSION_DENIED';
+        failMsg = 'Phiếu kiểm kê không thuộc kho đang làm việc.';
+        throw new Error(failMsg);
+      }
+
+      if (
+        doc.status === StocktakeStatus.CANCELLED &&
+        doc.cancellationOperationId === opId
+      ) {
+        cancelledDoc = deepClone(doc);
+        frozenSnapshot = doc.cancellationSnapshot ?? undefined;
+        return draft;
+      }
+
+      if (doc.status !== StocktakeStatus.DRAFT) {
+        failCode = 'INVALID_STATUS';
+        failMsg =
+          doc.status === StocktakeStatus.CANCELLED
+            ? `Phiếu kiểm kê ${doc.documentCode} đã bị hủy trước đó.`
+            : `Chỉ có thể hủy phiếu kiểm kê ở trạng thái Tạm. Phiếu ${doc.documentCode} đã hoàn thành hoặc đã gửi duyệt.`;
+        throw new Error(failMsg);
+      }
+
+      if (
+        params.expectedBaseUpdatedAt &&
+        doc.updatedAt !== params.expectedBaseUpdatedAt
+      ) {
+        failCode = 'STALE_CONFIRMATION';
+        failMsg =
+          'Phiếu kiểm kê đã được cập nhật trước khi xác nhận hủy. Vui lòng xem lại dữ liệu mới nhất.';
+        throw new Error(failMsg);
+      }
+
+      if (params.reviewedPayloadSignature) {
+        const expectedSig = buildP5CancellationReviewSignature(doc);
+        if (expectedSig !== params.reviewedPayloadSignature) {
+          failCode = 'STALE_CONFIRMATION';
+          failMsg =
+            'Dữ liệu kiểm kê đã thay đổi sau khi mở xác nhận hủy. Vui lòng xác nhận lại.';
+          throw new Error(failMsg);
+        }
+      }
+
+      const hasAnyConfirmed = doc.selectedLocations.some(
+        (l) => l.progressStatus === StocktakeLocationProgressStatus.CONFIRMED
+      );
+      const summaryAtCancellation = hasAnyConfirmed
+        ? reconcileDocumentAcrossLocations(draft, doc)
+        : null;
+
+      const preservedAutoFixIds = (draft.autoFixOperations ?? [])
+        .filter((op) => op.relatedDocumentId === doc.id)
+        .map((op) => op.autoFixId);
+
+      const snapshot: DocumentCancellationSnapshot<StocktakeCancellationSnapshotData> =
+        {
+          cancellationOperationId: opId,
+          documentId: doc.id,
+          documentCode: doc.documentCode,
+          documentType: 'STOCKTAKE',
+          warehouseId: doc.warehouseId,
+          previousStatus: StocktakeStatus.DRAFT,
+          resultingStatus: 'CANCELLED',
+          cancelledAt: now,
+          cancelledById: actor.id,
+          cancelledByName: actor.displayName,
+          sourceDocumentReferences: {
+            warehouseId: doc.warehouseId,
+          },
+          preservedAutoFixIds,
+          nonCompletionDisclaimer: CANCELLATION_NON_COMPLETION_DISCLAIMER,
+          frozenData: {
+            snapshotCapturedAt: doc.snapshotCapturedAt,
+            selectedLocations: deepClone(doc.selectedLocations),
+            correctionIntents: deepClone(doc.correctionIntents),
+            summaryAtCancellation: summaryAtCancellation
+              ? deepClone(summaryAtCancellation)
+              : null,
+          },
+        };
+
+      doc.status = StocktakeStatus.CANCELLED;
+      doc.updatedAt = now;
+      doc.cancelledAt = now;
+      doc.cancelledById = actor.id;
+      doc.cancelledByName = actor.displayName;
+      doc.cancellationOperationId = opId;
+      doc.cancellationSnapshot = snapshot;
+
+      appendAuditEvent(draft, {
+        eventId: `AUD-P5-CANCEL-${opId}`,
+        eventType: 'STOCKTAKE_DRAFT_CANCELLED',
+        moduleId: 'P5',
+        warehouseId: doc.warehouseId,
+        actorId: actor.id,
+        actorName: actor.displayName,
+        actorRole: actor.role,
+        entityType: 'STOCKTAKE',
+        entityId: doc.id,
+        documentCode: doc.documentCode,
+        beforeState: { status: StocktakeStatus.DRAFT },
+        afterState: {
+          status: StocktakeStatus.CANCELLED,
+          authority: R25_SOURCE_AUTHORITIES.DRAFT_DOCUMENT_CANCELLATION,
+          cancellationOperationId: opId,
+          preservedAutoFixCount: preservedAutoFixIds.length,
+        },
+        summary: `Hủy phiếu kiểm kê tạm ${doc.documentCode} (${doc.selectedLocations.length} vị trí).`,
+        occurredAt: now,
+      });
+
+      cancelledDoc = deepClone(doc);
+      frozenSnapshot = snapshot;
+      return draft;
+    },
+    { requireDurablePersistence: true }
+  );
+
+  if (!commitRes.committed || !cancelledDoc) {
+    const isPersistFail =
+      !failCode && commitRes.rejectionCode === 'PERSISTENCE_FAILED';
+    return {
+      success: false,
+      errorCode: isPersistFail
+        ? 'PERSISTENCE_FAILED'
+        : failCode ?? 'VALIDATION_FAILED',
+      message: isPersistFail
+        ? 'Không thể lưu bền vững thao tác hủy phiếu kiểm kê.'
+        : failMsg ??
+          commitRes.updaterError ??
+          'Không thể hủy phiếu kiểm kê tạm.',
+      cancellationOperationId: opId,
+      persistenceOutcome: commitRes.persistenceOutcome,
+    };
+  }
+
+  return {
+    success: true,
+    idempotentReplay: false,
+    document: cancelledDoc,
+    snapshot: frozenSnapshot,
+    cancellationOperationId: opId,
+    message: `Đã hủy phiếu kiểm kê ${cancelledDoc.documentCode}.`,
+    persistenceOutcome: commitRes.persistenceOutcome,
+  };
+}
+

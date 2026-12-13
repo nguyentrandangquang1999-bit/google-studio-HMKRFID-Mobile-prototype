@@ -1,6 +1,7 @@
 import { AlertTriangle, ArrowLeft, Check, Info, MapPin } from 'lucide-react';
 import React, { useMemo } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
+import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
 import { StocktakeSkuAnalysisGroup } from '../../../domain/models/stocktake';
 import { StocktakeGroupedSkuCard } from '../components/StocktakeGroupedSkuCard';
@@ -84,6 +85,13 @@ export const StocktakeSummaryScreen: React.FC<ModuleRouteRendererProps> = ({
       stocktakeId: activeDocument.id,
       locationId,
       skuKey: group.skuKey,
+      isLocationScanned: true,
+      initialTab:
+        group.discrepancyKind === 'SHORTAGE'
+          ? 'MISSING'
+          : group.discrepancyKind === 'EXCESS'
+            ? 'EXCESS'
+            : 'ACTUAL',
       initialShortageTab:
         group.discrepancyKind === 'SHORTAGE' ? 'MISSING' : 'ACTUAL',
     });
@@ -293,18 +301,22 @@ export const StocktakeSummaryScreen: React.FC<ModuleRouteRendererProps> = ({
             </div>
           )}
         </section>
+        <div className="h-[72px]" aria-hidden="true" />
       </div>
 
-      {/* Read-Only Sticky Footer — ONLY "Quay lại" (no Xác nhận, no Approval CTA) */}
-      <footer className="sticky bottom-0 z-10 bg-white border-t border-[#E5E5E5] px-[16px] py-[12px]">
-        <button
-          type="button"
-          onClick={handleBackToList}
-          className="w-full h-[46px] rounded-[12px] border border-[#D4D4D4] bg-white text-[#171717] text-[15px] font-medium hover:bg-[#F5F5F5] cursor-pointer"
-        >
-          Quay lại
-        </button>
-      </footer>
+      {/* R2.4 Global Floating Action Menu — Read-Only Quay lại */}
+      <GlobalFloatingActionMenu
+        actions={[
+          {
+            id: 'p5-summary-back',
+            label: 'Quay lại',
+            icon: <ArrowLeft className="w-[17px] h-[17px]" />,
+            onClick: handleBackToList,
+            variant: 'dark',
+          },
+        ]}
+        ariaLabel="Thao tác tổng hợp kiểm kê"
+      />
     </div>
     </MobileAppShell>
   );

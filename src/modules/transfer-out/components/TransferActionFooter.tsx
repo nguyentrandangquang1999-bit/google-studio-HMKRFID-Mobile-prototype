@@ -1,4 +1,9 @@
+import { Ban, CheckCircle2, Save } from 'lucide-react';
 import React from 'react';
+import {
+  FloatingActionItem,
+  GlobalFloatingActionMenu,
+} from '../../../components/shared/GlobalFloatingActionMenu';
 
 export interface TransferActionFooterProps {
   isEmpty: boolean;
@@ -6,16 +11,21 @@ export interface TransferActionFooterProps {
   hasInvalidEpcs: boolean;
   onSaveDraft: () => void;
   onComplete: () => void;
-  /** Updated 29/04 geometry (48px height, 14px radius) for RFID states */
+  /** Phase 07 R2.5: Persisted DRAFT documents only may show "Hủy phiếu" inside FAB */
+  canCancelDraft?: boolean;
+  onCancelDraft?: () => void;
+  /** Updated 29/04 geometry flag preserved for compatibility */
   updatedGeometry?: boolean;
   isBusy?: boolean;
+  /** Hide FAB while a confirmation dialog or modal is open */
+  hidden?: boolean;
 }
 
 /**
- * Sticky bottom action footer for P1 Create / Edit Transfer screens.
- * - Empty state: single full-width disabled "Hoàn thành" + helper "Vui lòng thêm ít nhất 1 hàng hóa".
- * - Populated state: "Lưu tạm" (#000000) + "Hoàn thành" (#155DFC enabled / #D1D5DC disabled).
- * - Shows "Vui lòng xử lý EPC không hợp lệ để hoàn thành" strictly while invalid EPCs exist.
+ * Phase 07 R2.4 & R2.5 — P1 Transfer Action Menu (GlobalFloatingActionMenu).
+ * Authorities:
+ * - HUMAN_BA_GLOBAL_FLOATING_ACTION_MENU_V1.0
+ * - HUMAN_BA_DRAFT_DOCUMENT_CANCELLATION_V1.0
  */
 export const TransferActionFooter: React.FC<TransferActionFooterProps> = ({
   isEmpty,
@@ -23,58 +33,68 @@ export const TransferActionFooter: React.FC<TransferActionFooterProps> = ({
   hasInvalidEpcs,
   onSaveDraft,
   onComplete,
-  updatedGeometry = true,
+  canCancelDraft = false,
+  onCancelDraft,
   isBusy = false,
+  hidden = false,
 }) => {
-  const btnHeight = updatedGeometry ? 'h-[48px]' : 'h-[44px]';
-  const btnRadius = updatedGeometry ? 'rounded-[14px]' : 'rounded-[10px]';
+  const completeDisabledReason = isEmpty
+    ? 'Vui lòng thêm ít nhất 1 hàng hóa'
+    : hasInvalidEpcs
+      ? 'Vui lòng xử lý EPC không hợp lệ để hoàn thành'
+      : !canComplete
+        ? 'Chưa đủ điều kiện hoàn thành phiếu chuyển'
+        : undefined;
+
+  const actions: FloatingActionItem[] = [
+    {
+      id: 'p1-complete',
+      label: 'Hoàn thành',
+      icon: <CheckCircle2 className="w-[18px] h-[18px]" />,
+      onClick: onComplete,
+      variant: 'primary',
+      disabled: isEmpty || !canComplete || isBusy,
+      disabledReason: completeDisabledReason,
+    },
+  ];
+
+  if (!isEmpty) {
+    actions.push({
+      id: 'p1-save-draft',
+      label: 'Lưu tạm',
+      icon: <Save className="w-[18px] h-[18px]" />,
+      onClick: onSaveDraft,
+      variant: 'dark',
+      disabled: isBusy,
+    });
+  }
+
+  if (canCancelDraft && onCancelDraft) {
+    actions.push({
+      id: 'p1-cancel-draft',
+      label: 'Hủy phiếu',
+      icon: <Ban className="w-[18px] h-[18px]" />,
+      onClick: onCancelDraft,
+      variant: 'destructive',
+      disabled: isBusy,
+    });
+  }
 
   return (
-    <div className="sticky bottom-0 z-20 bg-white border-t border-[#E5E7EB] px-[16px] py-[14px]">
-      {isEmpty ? (
-        <div className="space-y-[8px]">
-          <button
-            type="button"
-            disabled
-            className={`w-full ${btnHeight} ${btnRadius} bg-[#D1D5DC] text-[#6A7282] text-[15px] font-semibold flex items-center justify-center cursor-not-allowed`}
-          >
-            Hoàn thành
-          </button>
-          <p className="text-center text-[12px] leading-[16px] text-[#6A7282]">
-            Vui lòng thêm ít nhất 1 hàng hóa
-          </p>
-        </div>
-      ) : (
-        <div className="space-y-[8px]">
-          <div className="grid grid-cols-2 gap-[12px]">
-            <button
-              type="button"
-              disabled={isBusy}
-              onClick={onSaveDraft}
-              className={`${btnHeight} ${btnRadius} bg-[#000000] text-white text-[15px] font-semibold flex items-center justify-center hover:bg-[#1E2939] active:bg-[#101828] disabled:opacity-50 transition-colors cursor-pointer`}
-            >
-              Lưu tạm
-            </button>
-            <button
-              type="button"
-              disabled={!canComplete || isBusy}
-              onClick={onComplete}
-              className={`${btnHeight} ${btnRadius} text-[15px] font-semibold flex items-center justify-center transition-colors ${
-                canComplete && !isBusy
-                  ? 'bg-[#155DFC] text-white hover:bg-[#1447E6] active:bg-[#193CB8] cursor-pointer'
-                  : 'bg-[#D1D5DC] text-[#6A7282] cursor-not-allowed'
-              }`}
-            >
-              Hoàn thành
-            </button>
-          </div>
-          {hasInvalidEpcs && (
-            <p className="text-center text-[12px] font-medium leading-[16px] text-[#C10007]">
-              Vui lòng xử lý EPC không hợp lệ để hoàn thành
-            </p>
-          )}
+    <>
+      {hasInvalidEpcs && !isEmpty && (
+        <div
+          role="alert"
+          className="mx-[16px] mb-[12px] rounded-[10px] border border-[#FECACA] bg-[#FEF2F2] px-[12px] py-[8px] text-center text-[12px] font-medium leading-[16px] text-[#C10007]"
+        >
+          Vui lòng xử lý EPC không hợp lệ để hoàn thành
         </div>
       )}
-    </div>
+      <GlobalFloatingActionMenu
+        actions={actions}
+        hidden={hidden}
+        ariaLabel="Thao tác phiếu chuyển hàng"
+      />
+    </>
   );
 };

@@ -8,7 +8,10 @@ import { AppCapability } from '../../../domain/models/permissions';
 import { useActorPermission } from '../../../state/auth/ActorPermissionContext';
 import { DisposalDocumentCard } from '../components/DisposalDocumentCard';
 import { P7_ROUTE_PATHS } from '../p7Routes';
-import { filterDisposalDocuments } from '../services/disposalSelectors';
+import {
+  DisposalListStatusTab,
+  filterDisposalDocumentsWithCounts,
+} from '../services/disposalSelectors';
 import { useEpcDisposal } from '../state/EpcDisposalContext';
 
 /**
@@ -27,6 +30,8 @@ export const EpcDisposalListScreen: React.FC<ModuleRouteRendererProps> = ({
     disposalDocuments,
     listSearchQuery,
     setListSearchQuery,
+    listStatusTab,
+    setListStatusTab,
     resetCreateSetup,
     openDisposalDocument,
     toastMessage,
@@ -53,14 +58,31 @@ export const EpcDisposalListScreen: React.FC<ModuleRouteRendererProps> = ({
     [disposalDocuments, activeWarehouse.id]
   );
 
-  const filteredDocs = useMemo(
+  const filteredResult = useMemo(
     () =>
-      filterDisposalDocuments(disposalDocuments, {
+      filterDisposalDocumentsWithCounts(disposalDocuments, {
         activeWarehouseId: activeWarehouse.id,
         searchQuery: listSearchQuery,
+        statusTab: listStatusTab,
       }),
-    [disposalDocuments, activeWarehouse.id, listSearchQuery]
+    [disposalDocuments, activeWarehouse.id, listSearchQuery, listStatusTab]
   );
+  const filteredDocs = filteredResult.items;
+
+  const statusTabs: Array<{
+    key: DisposalListStatusTab;
+    label: string;
+    count: number;
+  }> = [
+    { key: 'ALL', label: 'Tất cả', count: filteredResult.allCount },
+    { key: 'DRAFT', label: 'Tạm', count: filteredResult.draftCount },
+    {
+      key: 'COMPLETED',
+      label: 'Hoàn thành',
+      count: filteredResult.completedCount,
+    },
+    { key: 'CANCELLED', label: 'Đã hủy', count: filteredResult.cancelledCount },
+  ];
 
   const handleOpenCreate = () => {
     setFabOpen(false);
@@ -87,32 +109,67 @@ export const EpcDisposalListScreen: React.FC<ModuleRouteRendererProps> = ({
         sourceReference="2885:390"
       />
 
-      {/* Search bar (02/06 Remastered: search only, no filter button, no status tabs) */}
-      <div className="bg-white border-b border-[#E5E7EB] px-[16px] py-[12px]">
-        <div className="relative">
-          <Search
-            size={18}
-            className="pointer-events-none absolute left-[14px] top-1/2 -translate-y-1/2 text-[#99A1AF]"
-            aria-hidden="true"
-          />
-          <input
-            type="text"
-            value={listSearchQuery}
-            onChange={(e) => setListSearchQuery(e.target.value)}
-            placeholder="Tìm theo mã phiếu..."
-            aria-label="Tìm theo mã phiếu"
-            className="w-full h-[46px] pl-[42px] pr-[38px] rounded-[10px] bg-white border border-[#D1D5DC] text-[14px] text-[#101828] placeholder:text-[#99A1AF] focus:outline-none focus:ring-2 focus:ring-[#155DFC]/30 focus:border-[#155DFC]"
-          />
-          {hasSearchQuery && (
-            <button
-              type="button"
-              onClick={() => setListSearchQuery('')}
-              aria-label="Xóa từ khóa tìm kiếm"
-              className="absolute right-[8px] top-1/2 -translate-y-1/2 w-[30px] h-[30px] rounded-full flex items-center justify-center text-[#6A7282] hover:bg-[#F3F4F6] cursor-pointer"
-            >
-              <X size={16} aria-hidden="true" />
-            </button>
-          )}
+      {/* Search bar + R2.5 Status Tabs (Tất cả / Tạm / Hoàn thành / Đã hủy) */}
+      <div className="bg-white border-b border-[#E5E7EB]">
+        <div className="px-[16px] pt-[12px] pb-[10px]">
+          <div className="relative">
+            <Search
+              size={18}
+              className="pointer-events-none absolute left-[14px] top-1/2 -translate-y-1/2 text-[#99A1AF]"
+              aria-hidden="true"
+            />
+            <input
+              type="text"
+              value={listSearchQuery}
+              onChange={(e) => setListSearchQuery(e.target.value)}
+              placeholder="Tìm theo mã phiếu..."
+              aria-label="Tìm theo mã phiếu"
+              className="w-full h-[46px] pl-[42px] pr-[38px] rounded-[10px] bg-white border border-[#D1D5DC] text-[14px] text-[#101828] placeholder:text-[#99A1AF] focus:outline-none focus:ring-2 focus:ring-[#155DFC]/30 focus:border-[#155DFC]"
+            />
+            {hasSearchQuery && (
+              <button
+                type="button"
+                onClick={() => setListSearchQuery('')}
+                aria-label="Xóa từ khóa tìm kiếm"
+                className="absolute right-[8px] top-1/2 -translate-y-1/2 w-[30px] h-[30px] rounded-full flex items-center justify-center text-[#6A7282] hover:bg-[#F3F4F6] cursor-pointer"
+              >
+                <X size={16} aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div
+          role="tablist"
+          aria-label="Lọc trạng thái phiếu xuất hủy"
+          className="flex items-center overflow-x-auto px-[8px] gap-[4px]"
+        >
+          {statusTabs.map((tab) => {
+            const isActive = listStatusTab === tab.key;
+            return (
+              <button
+                key={tab.key}
+                type="button"
+                role="tab"
+                aria-selected={isActive}
+                onClick={() => setListStatusTab(tab.key)}
+                className={`relative shrink-0 flex-1 py-[9px] px-[8px] text-[13px] font-medium flex items-center justify-center gap-[4px] whitespace-nowrap transition-colors cursor-pointer ${
+                  isActive
+                    ? 'text-[#155DFC] font-semibold'
+                    : 'text-[#6A7282] hover:text-[#101828]'
+                }`}
+              >
+                <span>{tab.label}</span>
+                <span className="tabular-nums">({tab.count})</span>
+                {isActive && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute bottom-0 left-[6px] right-[6px] h-[2px] bg-[#155DFC] rounded-full"
+                  />
+                )}
+              </button>
+            );
+          })}
         </div>
       </div>
 
@@ -169,16 +226,22 @@ export const EpcDisposalListScreen: React.FC<ModuleRouteRendererProps> = ({
               Không tìm thấy phiếu xuất hủy phù hợp
             </h2>
             <p className="mt-[4px] text-[13px] text-[#6A7282]">
-              Không có phiếu nào khớp với “{listSearchQuery.trim()}” tại{' '}
-              {activeWarehouse.name}.
+              {hasSearchQuery
+                ? `Không có phiếu nào khớp với “${listSearchQuery.trim()}” tại ${activeWarehouse.name}.`
+                : `Chưa có phiếu xuất hủy nào thuộc tab này tại ${activeWarehouse.name}.`}
             </p>
-            <button
-              type="button"
-              onClick={() => setListSearchQuery('')}
-              className="mt-[14px] h-[40px] px-[16px] rounded-[10px] bg-white border border-[#D1D5DC] text-[13px] font-semibold text-[#364153] hover:bg-[#F3F4F6] cursor-pointer"
-            >
-              Xóa tìm kiếm
-            </button>
+            {(hasSearchQuery || listStatusTab !== 'ALL') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setListSearchQuery('');
+                  setListStatusTab('ALL');
+                }}
+                className="mt-[14px] h-[40px] px-[16px] rounded-[10px] bg-white border border-[#D1D5DC] text-[13px] font-semibold text-[#364153] hover:bg-[#F3F4F6] cursor-pointer"
+              >
+                Đặt lại tìm kiếm &amp; bộ lọc
+              </button>
+            )}
           </div>
         ) : (
           <div className="space-y-[12px]">

@@ -8,6 +8,7 @@ import {
 import React, { useMemo, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import { UnsavedWorkflowRecoveryBanner } from '../../../components/shared/DraftRecoveryControls';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
 import {
   TransferDocument,
@@ -50,6 +51,9 @@ export const TransferOutboundListScreen: React.FC<ModuleRouteRendererProps> = ({
     openReadOnlyDetail,
     toastMessage,
     clearToast,
+    unsavedNewRecoveries,
+    resumeUnsavedNewRecovery,
+    discardUnsavedNewRecovery,
   } = useTransferWorkflow();
 
   const [filterSheetOpen, setFilterSheetOpen] = useState(false);
@@ -130,6 +134,7 @@ export const TransferOutboundListScreen: React.FC<ModuleRouteRendererProps> = ({
       { key: 'ALL', label: 'Tất cả', count: filtered.allCount },
       { key: 'DRAFT', label: 'Tạm', count: filtered.draftCount },
       { key: 'IN_TRANSIT', label: 'Đang đi', count: filtered.inTransitCount },
+      { key: 'CANCELLED', label: 'Đã hủy', count: filtered.cancelledCount },
     ];
 
   const firstDoc = filtered.items[0];
@@ -222,8 +227,8 @@ export const TransferOutboundListScreen: React.FC<ModuleRouteRendererProps> = ({
           </div>
         )}
 
-        {/* Status Tabs: Tất cả / Tạm / Đang đi */}
-        <div role="tablist" className="grid grid-cols-3 px-[8px]">
+        {/* Status Tabs: Tất cả / Tạm / Đang đi / Đã hủy */}
+        <div role="tablist" className="grid grid-cols-4 px-[6px]">
           {statusTabs.map((tab) => {
             const isActive = listStatusTab === tab.key;
             return (
@@ -233,7 +238,7 @@ export const TransferOutboundListScreen: React.FC<ModuleRouteRendererProps> = ({
                 role="tab"
                 aria-selected={isActive}
                 onClick={() => setListStatusTab(tab.key)}
-                className={`relative py-[10px] px-[4px] text-[13px] font-medium flex items-center justify-center gap-[4px] transition-colors cursor-pointer ${
+                className={`relative py-[10px] px-[2px] text-[12px] font-medium flex items-center justify-center gap-[3px] transition-colors cursor-pointer whitespace-nowrap ${
                   isActive
                     ? 'text-[#155DFC] font-semibold'
                     : 'text-[#4A5565] hover:text-[#101828]'
@@ -282,6 +287,21 @@ export const TransferOutboundListScreen: React.FC<ModuleRouteRendererProps> = ({
 
       {/* List Body */}
       <main className="flex-1 px-[16px] pt-[14px] pb-[96px] space-y-[12px]">
+        {/* Phase 07 R2.6 (AC-29): Unsaved New Transfer Recovery Discovery Banner */}
+        {unsavedNewRecoveries.map((cp) => (
+          <UnsavedWorkflowRecoveryBanner
+            key={cp.recoveryId}
+            checkpoint={cp}
+            title="Có phiếu chuyển hàng chưa lưu tạm"
+            onResume={() => {
+              if (resumeUnsavedNewRecovery(cp.recoveryId)) {
+                onNavigate(P1_ROUTE_PATHS.EDITOR);
+              }
+            }}
+            onDiscard={() => discardUnsavedNewRecovery(cp.recoveryId)}
+          />
+        ))}
+
         {warehouseDocsCount === 0 ? (
           <div
             data-source-node-id="192:369"

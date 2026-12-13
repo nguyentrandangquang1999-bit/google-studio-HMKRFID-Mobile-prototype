@@ -17,6 +17,7 @@ import {
 import React, { useMemo, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import { UnsavedWorkflowRecoveryBanner } from '../../../components/shared/DraftRecoveryControls';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
 import {
   SupplierReceivingStatus,
@@ -56,6 +57,9 @@ export const SupplierReceivingListScreen: React.FC<
     openNewReceiptFromPackingList,
     toast,
     dismissToast,
+    unsavedNewRecoveries,
+    resumeUnsavedNewRecovery,
+    discardUnsavedNewRecovery,
   } = usePackingReceiving();
 
   const [filters, setFilters] = useState<ReceivingListFilters>(
@@ -97,7 +101,10 @@ export const SupplierReceivingListScreen: React.FC<
     const completed = warehouseReceipts.filter(
       (r) => r.status === SupplierReceivingStatus.COMPLETED
     ).length;
-    return { all: warehouseReceipts.length, draft, completed };
+    const cancelled = warehouseReceipts.filter(
+      (r) => r.status === SupplierReceivingStatus.CANCELLED
+    ).length;
+    return { all: warehouseReceipts.length, draft, completed, cancelled };
   }, [warehouseReceipts]);
 
   const suppliers = useMemo(() => {
@@ -235,7 +242,11 @@ export const SupplierReceivingListScreen: React.FC<
             </button>
           </div>
 
-          <div className="grid grid-cols-3 gap-[6px]">
+          <div
+            role="tablist"
+            aria-label="Lọc theo trạng thái phiếu nhập"
+            className="flex items-center gap-[6px] overflow-x-auto pb-[2px]"
+          >
             {(
               [
                 { id: 'ALL', label: `Tất cả (${counts.all})` },
@@ -247,6 +258,10 @@ export const SupplierReceivingListScreen: React.FC<
                   id: SupplierReceivingStatus.COMPLETED,
                   label: `Hoàn thành (${counts.completed})`,
                 },
+                {
+                  id: SupplierReceivingStatus.CANCELLED,
+                  label: `Đã hủy (${counts.cancelled})`,
+                },
               ] as const
             ).map((tab) => {
               const active = filters.statusTab === tab.id;
@@ -254,12 +269,16 @@ export const SupplierReceivingListScreen: React.FC<
                 <button
                   key={tab.id}
                   type="button"
+                  role="tab"
+                  aria-selected={active}
                   onClick={() =>
                     setFilters((p) => ({ ...p, statusTab: tab.id }))
                   }
-                  className={`min-h-[34px] px-[6px] rounded-[8px] text-[12px] font-medium transition-colors cursor-pointer truncate ${
+                  className={`min-h-[34px] px-[10px] rounded-[8px] text-[12px] font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                     active
-                      ? 'bg-[#155DFC] text-white'
+                      ? tab.id === SupplierReceivingStatus.CANCELLED
+                        ? 'bg-[#DC2626] text-white'
+                        : 'bg-[#155DFC] text-white'
                       : 'bg-[#F3F4F6] text-[#4A5565] hover:bg-[#E5E7EB]'
                   }`}
                 >
@@ -272,6 +291,21 @@ export const SupplierReceivingListScreen: React.FC<
 
         {/* Receiving Documents List */}
         <div className="flex-1 p-[16px] space-y-[12px]">
+          {/* Phase 07 R2.6 (AC-29): Unsaved New Receipt Recovery Discovery Banner */}
+          {unsavedNewRecoveries.map((cp) => (
+            <UnsavedWorkflowRecoveryBanner
+              key={cp.recoveryId}
+              checkpoint={cp}
+              title="Có phiếu nhập hàng chưa lưu tạm"
+              onResume={() => {
+                if (resumeUnsavedNewRecovery(cp.recoveryId)) {
+                  onNavigate(P10_ROUTE_PATHS.RECEIPT_DETAIL);
+                }
+              }}
+              onDiscard={() => discardUnsavedNewRecovery(cp.recoveryId)}
+            />
+          ))}
+
           {visibleReceipts.length === 0 ? (
             <div className="rounded-[12px] border border-[#E5E7EB] bg-white p-[24px] text-center space-y-[8px]">
               <div className="w-[44px] h-[44px] rounded-full bg-[#F3F4F6] text-[#6A7282] mx-auto flex items-center justify-center">
@@ -325,9 +359,23 @@ export const SupplierReceivingListScreen: React.FC<
 
                   <div className="grid grid-cols-2 gap-[8px] pt-[8px] border-t border-[#F3F4F6] text-[12px]">
                     <div>
-                      <span className="text-[#6A7282] block">Ngày tạo</span>
-                      <span className="font-medium text-[#101828]">
-                        {formatIsoDateShort(doc.createdAt)}
+                      <span className="text-[#6A7282] block">
+                        {doc.status === SupplierReceivingStatus.CANCELLED
+                          ? 'Ngày hủy'
+                          : 'Ngày tạo'}
+                      </span>
+                      <span
+                        className={`font-medium ${
+                          doc.status === SupplierReceivingStatus.CANCELLED
+                            ? 'text-[#C10007]'
+                            : 'text-[#101828]'
+                        }`}
+                      >
+                        {formatIsoDateShort(
+                          doc.status === SupplierReceivingStatus.CANCELLED
+                            ? (doc.cancelledAt ?? doc.updatedAt)
+                            : doc.createdAt
+                        )}
                       </span>
                     </div>
                     <div className="text-right">
@@ -335,7 +383,12 @@ export const SupplierReceivingListScreen: React.FC<
                         Trị giá phiếu nhập
                       </span>
                       <span className="font-semibold text-[#101828]">
-                        {formatVndCurrency(receiptVal)}
+                        {formatVndCurrency(
+                          doc.status === SupplierReceivingStatus.CANCELLED
+                            ? (doc.cancellationSnapshot?.frozenData
+                                .pendingReceiptValue ?? receiptVal)
+                            : receiptVal
+                        )}
                       </span>
                     </div>
                   </div>

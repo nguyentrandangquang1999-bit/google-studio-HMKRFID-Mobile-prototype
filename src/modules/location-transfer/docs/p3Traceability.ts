@@ -350,3 +350,41 @@ export const P3_UNRESOLVED_PRODUCTION_RULES: readonly string[] = [
   '14. Whether internal location movement history is exposed in another module.',
   '15. Actual backend transaction concurrency control and RFID handheld SDK integration.',
 ];
+
+export interface P3HumanBaUxOverrideRecord {
+  overrideId: string;
+  classification: 'HUMAN_BA_UX_OVERRIDE';
+  introducedInVersion: string;
+  appliesToScreens: readonly string[];
+  canonicalTabLabels: readonly ['Chưa quét', 'Hợp lệ', 'Không hợp lệ'];
+  summary: string;
+  preservedInvariants: readonly string[];
+}
+
+/**
+ * Phase 07 R2.2 Human BA UX Override for P3 Location Transfer (`v2.0.2`).
+ * Preserves all 27 historical Figma source nodes & decisions above while documenting
+ * the approved post-destination 3-tab result panel and merged Global/Local scan flow.
+ */
+export const P3_R22_UX_ENHANCEMENT_OVERRIDE: P3HumanBaUxOverrideRecord = {
+  overrideId: 'HUMAN_BA_P3_DESTINATION_RESULT_TABS_V1.0',
+  classification: 'HUMAN_BA_UX_OVERRIDE',
+  introducedInVersion: '2.0.2',
+  appliesToScreens: [
+    'LocationTransferSetupScreen',
+    'LocationTransferResultScreen',
+    'LocationTransferResultPanel',
+    'LocationEpcDetailScreen',
+    'LocationRfidScannerScreen',
+  ],
+  canonicalTabLabels: ['Chưa quét', 'Hợp lệ', 'Không hợp lệ'],
+  summary:
+    'Displays the 3-tab EPC Result Panel (Chưa quét / Hợp lệ / Không hợp lệ) immediately after selecting a valid leaf destination via Dropdown or QR; supports Global and Local RFID scan merging without duplicating EPCs or fabricating expected unscanned EPC identities.',
+  preservedInvariants: [
+    'Chưa quét never fabricates expected EPC codes or dumps warehouse stock.',
+    'Chưa quét never blocks Hoàn thành & Chuyển when validCount > 0 and invalidCount === 0.',
+    'Exclusive Mixed SKU grouping preserved (invalidCount > 0 stays in Không hợp lệ).',
+    'Standardized EPC Search Bar, Sequence Badge (#01..), Raw EPC Copy, and Search-Scoped Bulk Delete Invalid EPC applied on LocationEpcDetailScreen.',
+  ],
+};
+

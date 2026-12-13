@@ -1,9 +1,44 @@
-import { AlertTriangle, Trash2 } from 'lucide-react';
-import React, { useMemo, useState } from 'react';
+import { AlertTriangle, CheckCircle2, Trash2, X } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import {
+  EpcBulkDeleteConfirmationDialog,
+  EpcBulkSelectionBar,
+  EpcCopyButton,
+  EpcInlineFeedbackToast,
+  EpcListSearchBar,
+  EpcSearchEmptyState,
+  EpcSelectionCheckbox,
+  EpcSequenceBadge,
+  EpcValidBulkRemoveConfirmationDialog,
+  useEpcFeedbackToast,
+} from '../../../components/shared/EpcListStandardControls';
+import {
+  EpcSortFilterSheet,
+  formatActiveEpcSortLabel,
+  useScopedEpcPresentation,
+} from '../../../components/shared/EpcSortFilterControls';
+import {
+  GlobalFloatingActionItem,
+  GlobalFloatingActionMenu,
+} from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import { computeCanonicalSelectionSignature } from '../../../domain/models/documentCancellation';
 import { EpcDisposalStatus } from '../../../domain/models/epcDisposal';
+import {
+  computeSelectAllState,
+  countSelectedVisibleIds,
+  toggleSelectAllVisibleIds,
+  toggleSingleEpcSelection,
+} from '../../../services/utils/epcListUtils';
+import {
+  buildPresentationScopeKey,
+  EpcSortableDescriptor,
+  getAvailableEpcFilterGroups,
+  getAvailableEpcSortOptions,
+  processEpcListPresentation,
+} from '../../../services/utils/epcSortFilterUtils';
 import { P7_ROUTE_PATHS } from '../p7Routes';
 import {
   getDisposalLifecycleLabel,
@@ -14,10 +49,11 @@ import { useEpcDisposal } from '../state/EpcDisposalContext';
 
 /**
  * P7 EPC Detail List by SKU Screen — Source 2885:754 (DRAFT editable) & COMPLETED read-only.
- * - DRAFT: displays valid/drifted EPC rows with red Trash button to remove from draft only
- *   (never touches EPC Master or Inventory).
- * - COMPLETED: strictly read-only, hides Trash icon, shows frozen historical evidence.
- * - Sticky footer: "Đóng" (50px, white outlined).
+ * Enhanced with HUMAN_BA_GLOBAL_EPC_LIST_OVERRIDE_V1.0 controls (HUMAN_BA_UX_OVERRIDE):
+ * - Unified EPC Search Bar, #01 sequence numbers preserved during search, Copy EPC on every row.
+ * - DRAFT: keeps single red Trash button on lines; when drifted invalid EPCs exist, adds
+ *   3-state Checkbox / Select All & atomic Bulk Delete Confirmation backed by removeEpcsFromActiveDraft (AC-21).
+ * - COMPLETED: strictly read-only — ZERO Checkboxes, ZERO Bulk Delete, ZERO Trash button.
  */
 export const DisposalEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
   onNavigate,
@@ -27,18 +63,51 @@ export const DisposalEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
     activeDocument,
     selectedSkuId,
     removeEpcFromActiveDraft,
+    removeEpcsFromActiveDraft,
   } = useEpcDisposal();
 
   const [removeError, setRemoveError] = useState<string | null>(null);
-  const isDraft = activeDocument?.status === EpcDisposalStatus.DRAFT;
+  const [selectedEpcIds, setSelectedEpcIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const scopeKey = buildPresentationScopeKey({
+    moduleId: 'P7',
+    warehouseId: activeDocument?.warehouseId ?? null,
+    documentId: activeDocument?.id ?? null,
+    subScopeId: selectedSkuId ?? 'NONE',
+  });
+  const {
+    searchQuery,
+    searchMode,
+    sortKey,
+    filters,
+    activeSortFilterCount,
+    setManualSearchQuery,
+    applyQrSearchResult,
+    clearSearch,
+    applySortAndFilters,
+    resetSortAndFilters,
+    qrOpenToken,
+    requestOpenQrScanner,
+  } = useScopedEpcPresentation(scopeKey, () => setSelectedEpcIds(new Set()));
+  const [qrModalOpen, setQrModalOpen] = useState(false);
+  const [sortFilterSheetOpen, setSortFilterSheetOpen] = useState(false);
+  const [bulkDeleteConfirmOpen, setBulkDeleteConfirmOpen] = useState(false);
+  const [clearedInvalidBanner, setClearedInvalidBanner] = useState(false);
+  const { toast, showFeedback } = useEpcFeedbackToast();
 
-  const handleRemoveEpc = (epcId: string) => {
+  const isDraft = activeDocument?.status === EpcDisposalStatus.DRAFT;
+  const isCancelled = activeDocument?.status === EpcDisposalStatus.CANCELLED;
+
+  // Clear selection when SKU, document, search, sort, or filters change
+  useEffect(() => {
+    setSelectedEpcIds(new Set());
+  }, [selectedSkuId, activeDocument?.id, searchQuery, sortKey, filters]);
+
+  useEffect(() => {
+    setClearedInvalidBanner(false);
     setRemoveError(null);
-    const res = removeEpcFromActiveDraft(epcId);
-    if (!res.success && res.errorMessage) {
-      setRemoveError(res.errorMessage);
-    }
-  };
+  }, [selectedSkuId, activeDocument?.id]);
 
   const revalidation = useMemo(() => {
     if (!activeDocument || !isDraft) return undefined;
@@ -68,9 +137,179 @@ export const DisposalEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
     [activeDocument]
   );
 
+  const epcDescriptor = useMemo<
+    EpcSortableDescriptor<NonNullable<typeof skuGroup>['lines'][number]>
+  >(
+    () => ({
+      getId: (line) => line.epcId,
+      getEpcCode: (line) => line.epcCode,
+      getScannedAt: (line) => line.recordedAt,
+      getLifecycleState: (line) => {
+        const reval = revalByEpcId.get(line.epcId);
+        const evidence = evidenceByEpcId.get(line.epcId);
+        const lc = isDraft
+          ? reval?.currentLifecycle ?? line.observedLifecycle
+          : evidence?.previousLifecycle ?? line.observedLifecycle;
+        return getDisposalLifecycleLabel(lc);
+      },
+      getInvalidReason: (line) => {
+        if (!isDraft) return null;
+        const reval = revalByEpcId.get(line.epcId);
+        return reval && !reval.isStillValid
+          ? reval.invalidReason ?? 'Không còn hợp lệ'
+          : null;
+      },
+    }),
+    [isDraft, revalByEpcId, evidenceByEpcId]
+  );
+
+  const epcPresentation = useMemo(
+    () =>
+      processEpcListPresentation({
+        items: skuGroup?.lines ?? [],
+        descriptor: epcDescriptor,
+        searchQuery,
+        searchMode,
+        sortKey,
+        filters,
+      }),
+    [skuGroup?.lines, epcDescriptor, searchQuery, searchMode, sortKey, filters]
+  );
+
+  const filteredLines = epcPresentation.visibleRows;
+  const sortOptions = useMemo(
+    () => getAvailableEpcSortOptions(skuGroup?.lines ?? [], epcDescriptor),
+    [skuGroup?.lines, epcDescriptor]
+  );
+  const filterGroups = useMemo(
+    () => getAvailableEpcFilterGroups(skuGroup?.lines ?? [], epcDescriptor),
+    [skuGroup?.lines, epcDescriptor]
+  );
+
+  const qrCandidates = useMemo(
+    () => (skuGroup?.lines ?? []).map((line) => line.epcCode),
+    [skuGroup?.lines]
+  );
+
+  const totalDriftedInvalidCount = useMemo(() => {
+    if (!isDraft || !skuGroup) return 0;
+    return skuGroup.lines.filter((line) => {
+      const reval = revalByEpcId.get(line.epcId);
+      return Boolean(reval && !reval.isStillValid);
+    }).length;
+  }, [isDraft, skuGroup, revalByEpcId]);
+
+  // R2.5: In editable DRAFT mode, EVERY visible EPC row (valid or drifted invalid) is eligible for bulk removal
+  const visibleEditableIds = useMemo(() => {
+    if (!isDraft) return [];
+    return filteredLines.map(({ item }) => item.epcId);
+  }, [isDraft, filteredLines]);
+
+  const selectAllState = useMemo(
+    () => computeSelectAllState(visibleEditableIds, selectedEpcIds),
+    [visibleEditableIds, selectedEpcIds]
+  );
+
+  const selectedVisibleIds = useMemo(
+    () => visibleEditableIds.filter((id) => selectedEpcIds.has(id)),
+    [visibleEditableIds, selectedEpcIds]
+  );
+
+  const selectedVisibleCount = useMemo(
+    () => countSelectedVisibleIds(visibleEditableIds, selectedEpcIds),
+    [visibleEditableIds, selectedEpcIds]
+  );
+
+  const selectedIncludesValid = useMemo(
+    () =>
+      selectedVisibleIds.some((id) => {
+        const reval = revalByEpcId.get(id);
+        return !reval || reval.isStillValid;
+      }),
+    [selectedVisibleIds, revalByEpcId]
+  );
+
+  const handleSearchChange = (nextQuery: string) => {
+    setManualSearchQuery(nextQuery);
+    setSelectedEpcIds(new Set());
+  };
+
+  const handleQrSearchResult = (epcCode: string) => {
+    applyQrSearchResult(epcCode);
+    setSelectedEpcIds(new Set());
+  };
+
+  const handleClearSearch = () => {
+    clearSearch();
+    setSelectedEpcIds(new Set());
+  };
+
+  const handleRemoveEpc = (epcId: string, wasInvalid: boolean) => {
+    setRemoveError(null);
+    const res = removeEpcFromActiveDraft(epcId);
+    if (!res.success) {
+      if (res.errorMessage) setRemoveError(res.errorMessage);
+      return;
+    }
+    setSelectedEpcIds((prev) => {
+      const next = new Set(prev);
+      next.delete(epcId);
+      return next;
+    });
+    if (wasInvalid) {
+      if (totalDriftedInvalidCount <= 1) {
+        setClearedInvalidBanner(true);
+      }
+      showFeedback('Đã xóa 1 EPC lỗi.', true);
+    } else {
+      showFeedback('Đã xóa 1 EPC khỏi phiếu xuất hủy tạm.', true);
+    }
+  };
+
+  const handleConfirmBulkDelete = () => {
+    const targets = visibleEditableIds.filter((id) => selectedEpcIds.has(id));
+    setBulkDeleteConfirmOpen(false);
+    if (targets.length === 0) return;
+
+    const removedInvalidCount = targets.filter((id) => {
+      const reval = revalByEpcId.get(id);
+      return Boolean(reval && !reval.isStillValid);
+    }).length;
+
+    setRemoveError(null);
+    const sig = computeCanonicalSelectionSignature(targets);
+    const res = removeEpcsFromActiveDraft(targets, {
+      expectedSelectionSignature: sig,
+      strictSelectionValidation: true,
+    });
+    if (!res.success) {
+      setRemoveError(
+        res.errorMessage ??
+          'Không thể xóa các EPC đã chọn. Dữ liệu cũ vẫn được giữ nguyên.'
+      );
+      return;
+    }
+
+    setSelectedEpcIds(new Set());
+    if (
+      removedInvalidCount > 0 &&
+      totalDriftedInvalidCount - removedInvalidCount <= 0
+    ) {
+      setClearedInvalidBanner(true);
+    }
+    showFeedback(
+      selectedIncludesValid
+        ? `Đã xóa ${res.removedCount} EPC khỏi phiếu xuất hủy tạm.`
+        : `Đã xóa ${res.removedCount} EPC lỗi.`,
+      true
+    );
+  };
+
   const handleClose = () => {
     onNavigate(P7_ROUTE_PATHS.DETAIL);
   };
+
+  const isSearchActive = searchQuery.trim().length > 0;
 
   if (!activeDocument) {
     return (
@@ -101,6 +340,8 @@ export const DisposalEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
       />
 
       <main className="flex-1 bg-[#F9FAFB] px-[16px] pt-[14px] pb-[96px] space-y-[14px]">
+        <EpcInlineFeedbackToast toast={toast} />
+
         {removeError && (
           <div
             role="alert"
@@ -110,6 +351,7 @@ export const DisposalEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
             <span>{removeError}</span>
           </div>
         )}
+
         {!skuGroup ? (
           <div className="bg-white border border-dashed border-[#D1D5DC] rounded-[14px] px-[16px] py-[32px] text-center">
             <p className="text-[15px] font-semibold text-[#101828]">
@@ -128,8 +370,14 @@ export const DisposalEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
                 <h2 className="text-[16px] font-bold text-[#101828] break-all">
                   {skuGroup.skuCode}
                 </h2>
-                <span className="inline-flex items-center px-[8px] py-[2px] rounded-[6px] bg-[#DCFCE7] text-[#008236] text-[12px] font-semibold shrink-0">
-                  {isDraft ? 'Hợp lệ' : 'Đã xuất hủy'}
+                <span
+                  className={`inline-flex items-center px-[8px] py-[2px] rounded-[6px] text-[12px] font-semibold shrink-0 ${
+                    isCancelled
+                      ? 'bg-[#FEF2F2] text-[#C10007]'
+                      : 'bg-[#DCFCE7] text-[#008236]'
+                  }`}
+                >
+                  {isDraft ? 'Hợp lệ' : isCancelled ? 'Đã hủy' : 'Đã xuất hủy'}
                 </span>
               </div>
               <p className="mt-[6px] text-[13px] text-[#4A5565] leading-[18px]">
@@ -141,131 +389,275 @@ export const DisposalEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
             </section>
 
             {/* EPC Cards Section */}
-            <section>
-              <h3 className="text-[15px] font-semibold text-[#101828] mb-[10px] tabular-nums">
+            <section className="space-y-[10px]">
+              <h3 className="text-[15px] font-semibold text-[#101828] tabular-nums">
                 {isDraft
-                  ? `Danh sách EPC hợp lệ (${skuGroup.epcCount})`
-                  : `Danh sách EPC đã xuất hủy (${skuGroup.epcCount})`}
+                  ? `Danh sách EPC (${skuGroup.epcCount})`
+                  : isCancelled
+                    ? `Danh sách EPC tại thời điểm hủy (${skuGroup.epcCount})`
+                    : `Danh sách EPC đã xuất hủy (${skuGroup.epcCount})`}
               </h3>
 
-              <div className="space-y-[10px]">
-                {skuGroup.lines.map((line) => {
-                  const reval = revalByEpcId.get(line.epcId);
-                  const evidence = evidenceByEpcId.get(line.epcId);
+              {/* Cleared drifted-invalid confirmation banner */}
+              {isDraft &&
+                clearedInvalidBanner &&
+                totalDriftedInvalidCount === 0 &&
+                !isSearchActive && (
+                  <div className="rounded-[12px] bg-[#F0FDF4] border border-[#B9F8CF] px-[12px] py-[10px] flex items-center gap-[8px] text-[13px] font-medium text-[#008236]">
+                    <CheckCircle2 size={16} className="shrink-0" aria-hidden="true" />
+                    <span>Đã xử lý hết EPC không hợp lệ.</span>
+                  </div>
+                )}
 
-                  const displayLifecycle = isDraft
-                    ? reval?.currentLifecycle ?? line.observedLifecycle
-                    : evidence?.previousLifecycle ?? line.observedLifecycle;
-                  const displayWarehouse = isDraft
-                    ? reval?.currentWarehouseName ?? line.observedWarehouseName
-                    : evidence?.previousWarehouseName ??
-                      line.observedWarehouseName;
+              {/* Unified Search Bar + QR Search + Sort/Filter (DRAFT, COMPLETED, and CANCELLED read-only) */}
+              {skuGroup.lines.length > 0 && (
+                <EpcListSearchBar
+                  value={searchQuery}
+                  onChange={handleSearchChange}
+                  searchMode={searchMode}
+                  onQrScanResult={handleQrSearchResult}
+                  qrCandidates={qrCandidates}
+                  qrContextLabel={skuGroup.skuCode}
+                  onQrScannerOpenChange={setQrModalOpen}
+                  openQrTrigger={qrOpenToken}
+                  visibleCount={filteredLines.length}
+                  totalCount={skuGroup.lines.length}
+                  onOpenSortFilter={() => setSortFilterSheetOpen(true)}
+                  activeSortFilterCount={activeSortFilterCount}
+                  sortFilterActiveLabel={formatActiveEpcSortLabel(sortKey)}
+                  onResetSortFilter={resetSortAndFilters}
+                />
+              )}
 
-                  const isInvalidNow = Boolean(isDraft && reval && !reval.isStillValid);
-                  const hasMaterialDrift = Boolean(
-                    isDraft && reval && reval.isStillValid && reval.hasMaterialChange
-                  );
+              {/* Bulk selection bar for editable DRAFT EPCs (valid & invalid; NEVER on COMPLETED or CANCELLED) */}
+              {isDraft && visibleEditableIds.length > 0 && (
+                <EpcBulkSelectionBar
+                  variant="valid"
+                  selectAllState={selectAllState}
+                  selectedCount={selectedVisibleCount}
+                  visibleCount={visibleEditableIds.length}
+                  onToggleSelectAll={() =>
+                    setSelectedEpcIds((prev) =>
+                      toggleSelectAllVisibleIds(visibleEditableIds, prev)
+                    )
+                  }
+                  onDeleteSelected={() => setBulkDeleteConfirmOpen(true)}
+                  hideInlineDeleteButton
+                />
+              )}
 
-                  const lifecycleBadgeClass = isInvalidNow
-                    ? 'bg-[#FFE2E2] text-[#C10007]'
-                    : displayLifecycle === 'LOST'
-                      ? 'bg-[#FEF9C2] text-[#A65F00]'
-                      : 'bg-[#DCFCE7] text-[#008236]';
+              {filteredLines.length === 0 ? (
+                <EpcSearchEmptyState
+                  onClearSearch={() => {
+                    handleClearSearch();
+                    resetSortAndFilters();
+                  }}
+                  onRescanQr={requestOpenQrScanner}
+                />
+              ) : (
+                <div className="space-y-[10px]">
+                  {filteredLines.map(({ item: line, sequenceLabel }) => {
+                    const reval = revalByEpcId.get(line.epcId);
+                    const evidence = evidenceByEpcId.get(line.epcId);
 
-                  return (
-                    <div
-                      key={line.epcId}
-                      className={`bg-white rounded-[10px] p-[14px] border ${
-                        isInvalidNow
-                          ? 'border-[#FFC9C9]'
-                          : hasMaterialDrift
-                            ? 'border-[#FDE68A]'
-                            : 'border-[#B9F8CF]'
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-[10px]">
-                        <div className="min-w-0 flex-1">
-                          <p className="text-[14px] font-semibold text-[#101828] break-all">
-                            {line.epcCode}
-                          </p>
+                    const displayLifecycle = isDraft
+                      ? reval?.currentLifecycle ?? line.observedLifecycle
+                      : evidence?.previousLifecycle ?? line.observedLifecycle;
+                    const displayWarehouse = isDraft
+                      ? reval?.currentWarehouseName ?? line.observedWarehouseName
+                      : evidence?.previousWarehouseName ??
+                        line.observedWarehouseName;
 
-                          <div className="mt-[6px] flex items-center flex-wrap gap-[6px]">
-                            <span
-                              className={`inline-flex items-center px-[8px] py-[2px] rounded-[6px] text-[12px] font-semibold ${lifecycleBadgeClass}`}
-                            >
-                              {getDisposalLifecycleLabel(displayLifecycle)}
-                            </span>
-                            <span className="text-[12px] text-[#4A5565]">
-                              {displayWarehouse}
-                            </span>
+                    const isInvalidNow = Boolean(
+                      isDraft && reval && !reval.isStillValid
+                    );
+                    const hasMaterialDrift = Boolean(
+                      isDraft &&
+                        reval &&
+                        reval.isStillValid &&
+                        reval.hasMaterialChange
+                    );
+                    const isSelected = isDraft && selectedEpcIds.has(line.epcId);
+
+                    const lifecycleBadgeClass = isInvalidNow
+                      ? 'bg-[#FFE2E2] text-[#C10007]'
+                      : displayLifecycle === 'LOST'
+                        ? 'bg-[#FEF9C2] text-[#A65F00]'
+                        : 'bg-[#DCFCE7] text-[#008236]';
+
+                    return (
+                      <div
+                        key={line.epcId}
+                        className={`bg-white rounded-[10px] p-[12px] border transition-colors ${
+                          isSelected
+                            ? 'border-[#155DFC] bg-[#F8FAFF]'
+                            : isInvalidNow
+                              ? 'border-[#FFC9C9]'
+                              : hasMaterialDrift
+                                ? 'border-[#FDE68A]'
+                                : 'border-[#B9F8CF]'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-[8px]">
+                          <div className="min-w-0 flex-1 flex items-start gap-[6px]">
+                            {/* Checkbox on ALL editable DRAFT EPCs (NEVER on COMPLETED or CANCELLED) */}
+                            {isDraft && (
+                              <div className="shrink-0 -ml-[6px] -mt-[6px]">
+                                <EpcSelectionCheckbox
+                                  checked={isSelected}
+                                  onChange={() =>
+                                    setSelectedEpcIds((prev) =>
+                                      toggleSingleEpcSelection(line.epcId, prev)
+                                    )
+                                  }
+                                  ariaLabel={`Chọn EPC ${line.epcCode}`}
+                                />
+                              </div>
+                            )}
+
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-[6px] min-w-0">
+                                <EpcSequenceBadge
+                                  sequenceLabel={sequenceLabel}
+                                  tone={isInvalidNow ? 'danger' : 'neutral'}
+                                />
+                                <p className="text-[14px] font-semibold text-[#101828] break-all min-w-0 flex-1">
+                                  {line.epcCode}
+                                </p>
+                              </div>
+
+                              <div className="mt-[6px] flex items-center flex-wrap gap-[6px]">
+                                <span
+                                  className={`inline-flex items-center px-[8px] py-[2px] rounded-[6px] text-[12px] font-semibold ${lifecycleBadgeClass}`}
+                                >
+                                  {getDisposalLifecycleLabel(displayLifecycle)}
+                                </span>
+                                <span className="text-[12px] text-[#4A5565]">
+                                  {displayWarehouse}
+                                </span>
+                              </div>
+
+                              {!isDraft && evidence && (
+                                <p className="mt-[6px] text-[12px] text-[#6A7282]">
+                                  Trạng thái lúc ghi nhận:{' '}
+                                  <span className="font-medium text-[#364153]">
+                                    {getDisposalLifecycleLabel(
+                                      evidence.previousLifecycle
+                                    )}
+                                  </span>
+                                  {' • '}
+                                  {evidence.inventoryDeduction > 0
+                                    ? `Đã trừ ${evidence.inventoryDeduction} tồn kho`
+                                    : 'Trừ 0 tồn kho khả dụng (Mất)'}
+                                </p>
+                              )}
+
+                              {isInvalidNow && reval?.invalidReason && (
+                                <p className="mt-[6px] text-[12px] font-medium text-[#C10007] flex items-start gap-[4px]">
+                                  <AlertTriangle
+                                    size={14}
+                                    className="shrink-0 mt-[1px]"
+                                    aria-hidden="true"
+                                  />
+                                  <span>
+                                    Không còn hợp lệ: {reval.invalidReason}
+                                  </span>
+                                </p>
+                              )}
+
+                              {hasMaterialDrift && reval?.changeDescription && (
+                                <p className="mt-[6px] text-[12px] text-[#A65F00]">
+                                  {reval.changeDescription}
+                                </p>
+                              )}
+                            </div>
                           </div>
 
-                          {!isDraft && evidence && (
-                            <p className="mt-[6px] text-[12px] text-[#6A7282]">
-                              Trạng thái lúc ghi nhận:{' '}
-                              <span className="font-medium text-[#364153]">
-                                {getDisposalLifecycleLabel(
-                                  evidence.previousLifecycle
-                                )}
-                              </span>
-                              {' • '}
-                              {evidence.inventoryDeduction > 0
-                                ? `Đã trừ ${evidence.inventoryDeduction} tồn kho`
-                                : 'Trừ 0 tồn kho khả dụng (Mất)'}
-                            </p>
-                          )}
+                          <div className="flex items-center gap-[4px] shrink-0">
+                            <EpcCopyButton
+                              epcCode={line.epcCode}
+                              onCopied={showFeedback}
+                            />
 
-                          {isInvalidNow && reval?.invalidReason && (
-                            <p className="mt-[6px] text-[12px] font-medium text-[#C10007] flex items-start gap-[4px]">
-                              <AlertTriangle
-                                size={14}
-                                className="shrink-0 mt-[1px]"
-                                aria-hidden="true"
-                              />
-                              <span>
-                                Không còn hợp lệ: {reval.invalidReason}
-                              </span>
-                            </p>
-                          )}
-
-                          {hasMaterialDrift && reval?.changeDescription && (
-                            <p className="mt-[6px] text-[12px] text-[#A65F00]">
-                              {reval.changeDescription}
-                            </p>
-                          )}
+                            {/* Remove EPC from DRAFT ONLY — never shown on COMPLETED */}
+                            {isDraft && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleRemoveEpc(line.epcId, isInvalidNow)
+                                }
+                                aria-label={`Xóa EPC ${line.epcCode} khỏi phiếu tạm`}
+                                className="w-[38px] h-[38px] rounded-[10px] flex items-center justify-center text-[#E7000B] hover:bg-[#FEF2F2] active:bg-[#FFE2E2] shrink-0 transition-colors cursor-pointer"
+                              >
+                                <Trash2 size={17} aria-hidden="true" />
+                              </button>
+                            )}
+                          </div>
                         </div>
-
-                        {/* Remove EPC from DRAFT ONLY — never shown on COMPLETED */}
-                        {isDraft && (
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveEpc(line.epcId)}
-                            aria-label={`Xóa EPC ${line.epcCode} khỏi phiếu tạm`}
-                            className="w-[40px] h-[40px] rounded-[10px] flex items-center justify-center text-[#E7000B] hover:bg-[#FEF2F2] active:bg-[#FFE2E2] shrink-0 transition-colors cursor-pointer"
-                          >
-                            <Trash2 size={18} aria-hidden="true" />
-                          </button>
-                        )}
                       </div>
-                    </div>
-                  );
-                })}
-              </div>
+                    );
+                  })}
+                </div>
+              )}
             </section>
           </>
         )}
       </main>
 
-      {/* Sticky Footer: Đóng (50px, white outlined) */}
-      <footer className="sticky bottom-0 z-20 bg-white border-t border-[#E5E7EB] px-[16px] py-[12px]">
-        <button
-          type="button"
-          onClick={handleClose}
-          className="w-full h-[50px] rounded-[10px] bg-white border border-[#D1D5DC] hover:bg-[#F9FAFB] text-[15px] font-semibold text-[#101828] transition-colors cursor-pointer"
-        >
-          Đóng
-        </button>
-      </footer>
+      <GlobalFloatingActionMenu
+        actions={[
+          ...(isDraft && selectedVisibleCount > 0
+            ? [
+                {
+                  id: 'delete-selected',
+                  label: `Xóa đã chọn (${selectedVisibleCount})`,
+                  tone: 'danger' as const,
+                  icon: <Trash2 size={17} aria-hidden="true" />,
+                  onClick: () => setBulkDeleteConfirmOpen(true),
+                } satisfies GlobalFloatingActionItem,
+              ]
+            : []),
+          {
+            id: 'close',
+            label: 'Đóng',
+            tone: 'neutral',
+            icon: <X size={17} aria-hidden="true" />,
+            onClick: handleClose,
+          },
+        ]}
+        selectionBadgeCount={isDraft ? selectedVisibleCount : 0}
+        hidden={bulkDeleteConfirmOpen || qrModalOpen || sortFilterSheetOpen}
+      />
+
+      <EpcSortFilterSheet
+        open={sortFilterSheetOpen}
+        onClose={() => setSortFilterSheetOpen(false)}
+        sortOptions={sortOptions}
+        filterGroups={filterGroups}
+        appliedSortKey={sortKey}
+        appliedFilters={filters}
+        onApply={applySortAndFilters}
+      />
+
+      {/* Bulk EPC Remove Confirmation Dialog (DRAFT ONLY) */}
+      {isDraft &&
+        (selectedIncludesValid ? (
+          <EpcValidBulkRemoveConfirmationDialog
+            open={bulkDeleteConfirmOpen}
+            selectedCount={selectedVisibleCount}
+            bodyText={`Bạn có chắc muốn xóa ${selectedVisibleCount} EPC đã chọn khỏi phiếu xuất hủy tạm không?`}
+            subNote="Thao tác chỉ gỡ EPC khỏi phiếu xuất hủy tạm này. Không xóa dữ liệu gốc EPC, không chuyển sang Đã xuất hủy và không trừ tồn kho."
+            onCancel={() => setBulkDeleteConfirmOpen(false)}
+            onConfirm={handleConfirmBulkDelete}
+          />
+        ) : (
+          <EpcBulkDeleteConfirmationDialog
+            open={bulkDeleteConfirmOpen}
+            selectedCount={selectedVisibleCount}
+            onCancel={() => setBulkDeleteConfirmOpen(false)}
+            onConfirm={handleConfirmBulkDelete}
+          />
+        ))}
     </MobileAppShell>
   );
 };

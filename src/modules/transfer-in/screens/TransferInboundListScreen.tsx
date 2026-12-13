@@ -3,8 +3,15 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
-import { TransferDocument, TransferStatus } from '../../../domain/models/transfer';
-import { formatCountTwoDigits } from '../../transfer-out/services/transferSelectors';
+import {
+  CancelledReceivingAttemptRecord,
+  TransferDocument,
+  TransferStatus,
+} from '../../../domain/models/transfer';
+import {
+  formatCountTwoDigits,
+  formatDateTimeVi,
+} from '../../transfer-out/services/transferSelectors';
 import { InboundTransferDocumentCard } from '../components/InboundTransferDocumentCard';
 import { InboundTransferFilterSheet } from '../components/InboundTransferFilterSheet';
 import { P2_ROUTE_PATHS } from '../p2Routes';
@@ -35,6 +42,7 @@ export const TransferInboundListScreen: React.FC<ModuleRouteRendererProps> = ({
     setAppliedFilters,
     resetFilters,
     openReceipt,
+    openCancelledAttempt,
     workingReceipt,
     pendingCompletionSuccess,
     dismissCompletionSuccess,
@@ -89,6 +97,13 @@ export const TransferInboundListScreen: React.FC<ModuleRouteRendererProps> = ({
     proceedOpenReceipt(doc);
   };
 
+  const handleSelectCancelledAttempt = (
+    attempt: CancelledReceivingAttemptRecord
+  ) => {
+    openCancelledAttempt(attempt);
+    onNavigate(P2_ROUTE_PATHS.DETAIL);
+  };
+
   const statusTabs: Array<{
     key: ReceivingListStatusTab;
     label: string;
@@ -97,6 +112,7 @@ export const TransferInboundListScreen: React.FC<ModuleRouteRendererProps> = ({
     { key: 'ALL', label: 'Tất cả', count: filtered.allCount },
     { key: 'IN_TRANSIT', label: 'Đang đi', count: filtered.inTransitCount },
     { key: 'COMPLETED', label: 'Hoàn thành', count: filtered.completedCount },
+    { key: 'CANCELLED', label: 'Đã hủy', count: filtered.cancelledCount },
   ];
 
   const hasAnyWarehouseReceipts = inboundTransfers.length > 0;
@@ -171,9 +187,9 @@ export const TransferInboundListScreen: React.FC<ModuleRouteRendererProps> = ({
           </button>
         </div>
 
-        {/* Status Tabs: Tất cả | Đang đi | Hoàn thành */}
+        {/* Status Tabs: Tất cả | Đang đi | Hoàn thành | Đã hủy */}
         <div
-          className="grid grid-cols-3 border-t border-[#F3F4F6]"
+          className="grid grid-cols-4 border-t border-[#F3F4F6]"
           role="tablist"
           aria-label="Trạng thái phiếu nhận"
         >
@@ -186,7 +202,7 @@ export const TransferInboundListScreen: React.FC<ModuleRouteRendererProps> = ({
                 role="tab"
                 aria-selected={isActive}
                 onClick={() => setListStatusTab(tab.key)}
-                className={`min-h-[44px] px-[6px] py-[10px] text-[13px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
+                className={`min-h-[44px] px-[2px] py-[10px] text-[12px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
                   isActive
                     ? 'text-[#155DFC] border-b-2 border-[#155DFC]'
                     : 'text-[#6A7282] border-b-2 border-transparent hover:text-[#364153]'
@@ -213,7 +229,7 @@ export const TransferInboundListScreen: React.FC<ModuleRouteRendererProps> = ({
               Hãy tạo phiếu chuyển hàng bạn nhé !
             </p>
           </div>
-        ) : filtered.items.length === 0 ? (
+        ) : filtered.items.length === 0 && filtered.cancelledAttempts.length === 0 ? (
           <div className="py-[48px] px-[20px] flex flex-col items-center text-center">
             <div className="w-[64px] h-[64px] rounded-full bg-[#F3F4F6] flex items-center justify-center">
               <Package size={30} className="text-[#99A1AF]" strokeWidth={1.6} />
@@ -248,6 +264,44 @@ export const TransferInboundListScreen: React.FC<ModuleRouteRendererProps> = ({
                 skus={dataset.skus}
                 onSelect={handleSelectDocument}
               />
+            ))}
+
+            {filtered.cancelledAttempts.map((attempt) => (
+              <button
+                key={attempt.attemptId}
+                type="button"
+                onClick={() => handleSelectCancelledAttempt(attempt)}
+                data-cancelled-receiving-attempt={attempt.attemptId}
+                className="w-full text-left bg-white border border-[#FECACA] rounded-[12px] p-[14px] space-y-[8px] hover:border-[#F87171] active:bg-[#FEF2F2]/40 transition-colors cursor-pointer"
+              >
+                <div className="flex items-center justify-between gap-[8px]">
+                  <div className="min-w-0">
+                    <span className="text-[15px] font-bold text-[#101828]">
+                      {attempt.receiptCode}
+                    </span>
+                    <span className="ml-[6px] text-[12px] text-[#6A7282]">
+                      Lượt #{attempt.attemptSequence} · {attempt.transferCode}
+                    </span>
+                  </div>
+                  <span className="inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#FEE2E2] text-[#B91C1C] text-[12px] font-semibold shrink-0">
+                    Đã hủy
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[12px] text-[#4A5565]">
+                  <span>
+                    Người hủy: <strong>{attempt.cancelledByName}</strong>
+                  </span>
+                  <span className="tabular-nums">
+                    {formatDateTimeVi(attempt.cancelledAt)}
+                  </span>
+                </div>
+                <p className="text-[12px] text-[#6A7282]">
+                  Dữ liệu đóng băng:{' '}
+                  {attempt.snapshot.frozenData.recordedValidEpcs.length} EPC hợp lệ
+                  {' · '}
+                  {attempt.snapshot.frozenData.recordedInvalidEpcs.length} EPC lỗi
+                </p>
+              </button>
             ))}
           </div>
         )}

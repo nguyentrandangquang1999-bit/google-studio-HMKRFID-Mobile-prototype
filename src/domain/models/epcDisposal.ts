@@ -3,11 +3,13 @@
  * Domain Data Contracts & Bounded Prototype Reason Catalog (Sections VI–X, XXI, XXX)
  */
 
+import { DocumentCancellationSnapshot } from './documentCancellation';
 import { DocumentReference } from './types';
 
 export enum EpcDisposalStatus {
   DRAFT = 'DRAFT',
   COMPLETED = 'COMPLETED',
+  CANCELLED = 'CANCELLED',
 }
 
 export enum DisposalReasonCode {
@@ -109,6 +111,17 @@ export interface DisposalFinalEvidenceLine {
   disposedAt: string;
 }
 
+export interface EpcDisposalCancellationSnapshotData {
+  createdById: string;
+  createdByName: string;
+  createdAt?: string;
+  reasonCode: DisposalReasonCode | null;
+  customReason: string | null;
+  reasonDisplay: string | null;
+  acceptedEpcLines: DisposalAcceptedEpcLine[];
+  totalAcceptedEpcs?: number;
+}
+
 /**
  * Canonical P7 EPC Disposal Document persisted inside SharedDomainDataset.disposalDocuments.
  */
@@ -128,6 +141,12 @@ export interface EpcDisposalDocument extends DocumentReference<EpcDisposalStatus
   accountingWriteOffStatus?: 'ACCOUNTING_WRITE_OFF_PENDING' | 'APPROVED' | null;
   /** Idempotency token preventing duplicate draft creation on repeated Ghi nhận requests */
   recordingRequestId?: string;
+  /** Phase 07 R2.5: Cancellation metadata & permanently frozen snapshot */
+  cancelledAt?: string | null;
+  cancelledById?: string | null;
+  cancelledByName?: string | null;
+  cancellationOperationId?: string | null;
+  cancellationSnapshot?: DocumentCancellationSnapshot<EpcDisposalCancellationSnapshotData> | null;
 }
 
 export interface DisposalLineRevalidationItem {
