@@ -1,7 +1,9 @@
 import React, { useEffect } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import { createReturnToListFabAction } from '../../../components/shared/ReturnToListControls';
 import {
   RadarDeviceCapability,
   RadarSearchState,
@@ -90,7 +92,7 @@ export const RadarSearchingScreen: React.FC<ModuleRouteRendererProps> = ({
         sourceReference={sourceNodeId}
       />
 
-      <main className="flex-1 bg-[#F9FAFB] px-[16px] pt-[16px] pb-[24px] space-y-[16px]">
+      <main className="flex-1 bg-[#F9FAFB] px-[16px] pt-[16px] pb-[104px] space-y-[16px]">
         {/* Section 01: Target EPC Panel (Normal Blue vs Warning Yellow — preserved at 100%) */}
         <RadarTargetPanel
           epcCode={activeSession.targetEpcCode}
@@ -133,6 +135,16 @@ export const RadarSearchingScreen: React.FC<ModuleRouteRendererProps> = ({
           onInjectManualSignal={injectManualSignal}
         />
       </main>
+
+      {/* Refinement #09: Global Return-to-List FAB (cleanly stops Radar & returns to /epc/radar) */}
+      <GlobalFloatingActionMenu
+        actions={[
+          createReturnToListFabAction(handleStopAndReturn, {
+            id: 'p4-radar-return-to-list',
+          }),
+        ]}
+        ariaLabel="Điều hướng tìm kiếm EPC"
+      />
     </MobileAppShell>
   );
 };

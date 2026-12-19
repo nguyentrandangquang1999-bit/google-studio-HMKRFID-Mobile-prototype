@@ -12,7 +12,9 @@ import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
 import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import { createReturnToListFabAction } from '../../../components/shared/ReturnToListControls';
 import { SupplierReceivingType } from '../../../domain/models/packingReceiving';
+import { resolveModuleReturnDestination } from '../../../services/navigation/returnToListPolicy';
 import {
   PackingListStatusBadge,
   SupplierReceivingTypeBadge,
@@ -98,13 +100,18 @@ export const PackingListDetailScreen: React.FC<ModuleRouteRendererProps> = ({
     onNavigate(P10_ROUTE_PATHS.RECEIVING_DOCUMENTS);
   };
 
+  const returnDestination = resolveModuleReturnDestination('P10', {
+    p10Origin:
+      plDetailBackOrigin === 'RECEIVING_LIST'
+        ? 'RECEIVING_DOCUMENTS'
+        : 'PACKING_LISTS',
+  });
+
   const handleBackFromPlDetail = () => {
     if (plDetailBackOrigin === 'RECEIVING_LIST') {
       setPlDetailBackOrigin('PACKING_LISTS');
-      onNavigate(P10_ROUTE_PATHS.RECEIVING_DOCUMENTS);
-      return;
     }
-    onNavigate(P10_ROUTE_PATHS.PACKING_LISTS);
+    onNavigate(returnDestination);
   };
 
   return (
@@ -298,6 +305,9 @@ export const PackingListDetailScreen: React.FC<ModuleRouteRendererProps> = ({
             icon: <FileText size={17} aria-hidden="true" />,
             onClick: handleViewRelatedReceipts,
           },
+          createReturnToListFabAction(handleBackFromPlDetail, {
+            id: 'p10-pl-detail-return-to-list',
+          }),
         ]}
         hidden={typeDialogOpen}
       />

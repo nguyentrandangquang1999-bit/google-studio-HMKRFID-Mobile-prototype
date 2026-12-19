@@ -1,27 +1,45 @@
+import { ChevronRight } from 'lucide-react';
 import React from 'react';
+import {
+  EpcSelectionCheckbox,
+  EpcSequenceBadge,
+} from '../../../components/shared/EpcListStandardControls';
 import { ReceivingSkuGroup } from '../services/receivingSelectors';
 
 export interface ReceivingGroupedSkuCardProps {
   group: ReceivingSkuGroup;
   onSelect?: (group: ReceivingSkuGroup) => void;
+  sequenceLabel?: string;
+  selectable?: boolean;
+  selected?: boolean;
+  onToggleSelect?: () => void;
 }
 
 /**
  * Canonical Updated 29/04 P2 Grouped SKU Card (Master Visual Authority: 2682:2, 2682:134, 2682:355).
- * Used consistently across initial editor, recorded results, saved progress, ready-to-complete,
- * retry recovery, and completed read-only detail.
+ * Updated for Refinement #14 (white surface + green border on Valid SKU cards + STT badge)
+ * and Refinement #16 (SKU-level selection checkbox on tab "Không hợp lệ" separated from card drill-down).
  */
 export const ReceivingGroupedSkuCard: React.FC<
   ReceivingGroupedSkuCardProps
-> = ({ group, onSelect }) => {
+> = ({
+  group,
+  onSelect,
+  sequenceLabel,
+  selectable = false,
+  selected = false,
+  onToggleSelect,
+}) => {
   const isInvalid = group.classification === 'INVALID_OR_MIXED';
   const isValid = group.classification === 'VALID_COMPLETE';
-  const isClickable = Boolean(onSelect && (isValid || isInvalid));
+  const isClickable = Boolean(onSelect);
 
   const containerStyle = isInvalid
-    ? 'bg-[#FEF2F2] border-[#FFC9C9]'
+    ? selected
+      ? 'bg-[#FFF5F5] border-[#155DFC]'
+      : 'bg-[#FEF2F2] border-[#FFC9C9]'
     : isValid
-      ? 'bg-[#F0FDF4]/80 border-[#B9F8CF]'
+      ? 'bg-white border-[#B9F8CF]'
       : 'bg-[#F9FAFB] border-[#E5E7EB]';
 
   const badgeStyle = isInvalid
@@ -30,29 +48,43 @@ export const ReceivingGroupedSkuCard: React.FC<
       ? 'bg-[#DCFCE7] text-[#008236]'
       : 'bg-[#F3F4F6] text-[#364153]';
 
-  const badgeLabel = isInvalid
-    ? 'Lỗi'
-    : isValid
-      ? 'Hợp lệ'
-      : 'Chưa quét';
+  const badgeLabel = isInvalid ? 'Lỗi' : isValid ? 'Hợp lệ' : 'Chưa quét';
 
   const content = (
     <>
-      {/* Top row: SKU code + right semantic badge */}
+      {/* Top row: STT + SKU code + optional semantic badge + upper-right arrow */}
       <div className="flex items-start justify-between gap-[8px]">
         <div className="min-w-0">
-          <p className="text-[16px] font-semibold leading-[22px] text-[#101828] break-words">
-            {group.skuCode}
-          </p>
+          <div className="flex items-center gap-[6px] min-w-0">
+            {sequenceLabel && (
+              <EpcSequenceBadge
+                sequenceLabel={sequenceLabel}
+                tone={isInvalid ? 'danger' : isValid ? 'success' : 'neutral'}
+              />
+            )}
+            <p className="text-[16px] font-semibold leading-[22px] text-[#101828] break-words min-w-0">
+              {group.skuCode}
+            </p>
+          </div>
           <p className="mt-[2px] text-[13px] leading-[18px] text-[#4A5565] break-words">
             {group.skuName}
           </p>
         </div>
-        <span
-          className={`inline-flex items-center px-[10px] py-[3px] rounded-full text-[12px] font-semibold whitespace-nowrap shrink-0 ${badgeStyle}`}
-        >
-          {badgeLabel}
-        </span>
+        <div className="flex items-center gap-[6px] shrink-0 mt-[1px]">
+          {!selectable && (
+            <span
+              className={`inline-flex items-center px-[10px] py-[3px] rounded-full text-[12px] font-semibold whitespace-nowrap shrink-0 ${badgeStyle}`}
+            >
+              {badgeLabel}
+            </span>
+          )}
+          <ChevronRight
+            size={18}
+            data-sku-card-chevron="upper-right"
+            className="text-[#99A1AF] shrink-0"
+            aria-hidden="true"
+          />
+        </div>
       </div>
 
       {/* Quantity breakdown rows */}
@@ -110,6 +142,35 @@ export const ReceivingGroupedSkuCard: React.FC<
       </div>
     </>
   );
+
+  if (selectable && onToggleSelect) {
+    return (
+      <div
+        data-receiving-sku-card={group.skuKey}
+        data-receiving-sku-class={group.classification}
+        className={`w-full text-left border rounded-[12px] p-[16px] transition-colors flex items-start gap-[8px] ${containerStyle}`}
+      >
+        <div className="shrink-0 -mt-[4px]">
+          <EpcSelectionCheckbox
+            checked={selected}
+            onChange={onToggleSelect}
+            ariaLabel={`Chọn SKU ${group.skuCode}`}
+          />
+        </div>
+        {isClickable ? (
+          <button
+            type="button"
+            onClick={() => onSelect?.(group)}
+            className="min-w-0 flex-1 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#155DFC]"
+          >
+            {content}
+          </button>
+        ) : (
+          <div className="min-w-0 flex-1">{content}</div>
+        )}
+      </div>
+    );
+  }
 
   if (isClickable) {
     return (

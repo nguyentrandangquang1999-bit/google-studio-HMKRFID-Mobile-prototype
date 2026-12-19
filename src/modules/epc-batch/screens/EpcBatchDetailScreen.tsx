@@ -31,6 +31,7 @@ import {
   GlobalFloatingActionMenu,
 } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import { createReturnToListFabAction } from '../../../components/shared/ReturnToListControls';
 import {
   EpcBatchStatus,
   RecordedBatchValidResult,
@@ -60,6 +61,7 @@ import {
 } from '../components/EpcBatchDialogs';
 import { EpcBatchMetadataCard } from '../components/EpcBatchMetadataCard';
 import { EpcBatchProgressPanel } from '../components/EpcBatchProgressPanel';
+import { resolveInvalidEpcStatusMeta } from '../../../services/utils/invalidEpcStatusUtils';
 import {
   EpcBatchResultTabs,
   EpcBatchTabKey,
@@ -128,6 +130,10 @@ export const EpcBatchDetailScreen: React.FC<ModuleRouteRendererProps> = ({
   );
   const [validBulkRemoveConfirmOpen, setValidBulkRemoveConfirmOpen] =
     useState(false);
+  const [singleValidRevokeTarget, setSingleValidRevokeTarget] = useState<{
+    tagId: string;
+    epcCode: string;
+  } | null>(null);
   const scopeKey = buildPresentationScopeKey({
     moduleId: 'P8',
     warehouseId: activeWarehouse.id,
@@ -206,6 +212,27 @@ export const EpcBatchDetailScreen: React.FC<ModuleRouteRendererProps> = ({
     () => (activeBatch ? calculateBatchPersistedCounters(activeBatch) : null),
     [activeBatch]
   );
+
+  const currentUnresolvedInvalidCount = counters?.unresolvedInvalidCount ?? 0;
+  const prevUnresolvedInvalidRef = useRef<number>(currentUnresolvedInvalidCount);
+  const trackedBatchIdRef = useRef<string | null>(activeBatch?.id ?? null);
+
+  useEffect(() => {
+    const batchId = activeBatch?.id ?? null;
+    if (trackedBatchIdRef.current !== batchId) {
+      trackedBatchIdRef.current = batchId;
+      prevUnresolvedInvalidRef.current = currentUnresolvedInvalidCount;
+      return;
+    }
+    if (
+      prevUnresolvedInvalidRef.current > 0 &&
+      currentUnresolvedInvalidCount === 0 &&
+      activeTab === 'INVALID'
+    ) {
+      setActiveTab('VALID');
+    }
+    prevUnresolvedInvalidRef.current = currentUnresolvedInvalidCount;
+  }, [activeBatch?.id, currentUnresolvedInvalidCount, activeTab]);
 
   const integrityReport = useMemo(
     () =>
@@ -586,6 +613,32 @@ export const EpcBatchDetailScreen: React.FC<ModuleRouteRendererProps> = ({
     );
   };
 
+  const handleConfirmSingleValidRevoke = () => {
+    const target = singleValidRevokeTarget;
+    setSingleValidRevokeTarget(null);
+    if (!target) return;
+
+    setInlineActionError(null);
+    const signature = buildBulkSelectionSignature([target.tagId]);
+    const res = revokeActiveBatchConfirmedTags([target.tagId], signature);
+    if (!res.success) {
+      setInlineActionError(
+        res.errorMessage ??
+          'Không thể hủy xác nhận EPC đã chọn. Dữ liệu lô EPC vẫn được giữ nguyên.'
+      );
+      return;
+    }
+    setSelectedValidTagIds((prev) => {
+      const next = new Set(prev);
+      next.delete(target.tagId);
+      return next;
+    });
+    showFeedback(
+      'Đã hủy xác nhận 1 EPC hợp lệ và khôi phục trạng thái trước quét.',
+      true
+    );
+  };
+
   const executeCompletionCommit = (partialConfirmed: boolean) => {
     if (isSubmittingCompletionRef.current) return;
     isSubmittingCompletionRef.current = true;
@@ -707,7 +760,7 @@ export const EpcBatchDetailScreen: React.FC<ModuleRouteRendererProps> = ({
         </div>
 
         {/* Section 03 — Bulk Scan Action */}
-        <section className="bg-white border-b border-[#E5E7EB] px-[16px] py-[14px] space-y-[10px]">
+        <section className="bg-white border-b border-[#E5E7EB] px-[16px] py-[14px] space-y-[8px]">
           <p className="text-[13px] font-semibold text-[#364153]">
             Quét hàng loạt
           </p>
@@ -719,6 +772,9 @@ export const EpcBatchDetailScreen: React.FC<ModuleRouteRendererProps> = ({
             <Radio size={18} aria-hidden="true" />
             <span>Quét chung (Bulk Scan)</span>
           </button>
+          <p className="text-[12px] leading-[16px] text-[#6A7282] text-center">
+            Quét tất cả EPC, hệ thống sẽ nhóm theo SKU sau
+          </p>
         </section>
 
         {/* Membership Integrity Conflict Banner (P8-F02) */}
@@ -918,6 +974,15 @@ export const EpcBatchDetailScreen: React.FC<ModuleRouteRendererProps> = ({
                                 toggleSingleEpcSelection(rec.tagId, prev)
                               );
                             }}
+                            onDelete={
+                              isEligible
+                                ? () =>
+                                    setSingleValidRevokeTarget({
+                                      tagId: rec.tagId,
+                                      epcCode: rec.canonicalEpcCode,
+                                    })
+                                : undefined
+                            }
                             onCopyFeedback={showFeedback}
                           />
                         );
@@ -982,26 +1047,34 @@ export const EpcBatchDetailScreen: React.FC<ModuleRouteRendererProps> = ({
                         }
                       />
                     ) : (
-                      filteredInvalidRows.map(({ item: obs, sequenceLabel }) => (
-                        <EpcBatchTagCard
-                          key={obs.observationId}
-                          variant="INVALID_RECORDED"
-                          sequenceLabel={sequenceLabel}
-                          epcCode={obs.canonicalEpcCode}
-                          reason={obs.reason}
-                          selectable
-                          selected={selectedInvalidObsIds.has(obs.observationId)}
-                          onToggleSelect={() =>
-                            setSelectedInvalidObsIds((prev) =>
-                              toggleSingleEpcSelection(obs.observationId, prev)
-                            )
-                          }
-                          onDelete={() =>
-                            handleDeleteInvalidObservation(obs.observationId)
-                          }
-                          onCopyFeedback={showFeedback}
-                        />
-                      ))
+                      filteredInvalidRows.map(({ item: obs, sequenceLabel }) => {
+                        const statusMeta = resolveInvalidEpcStatusMeta(
+                          dataset,
+                          obs.canonicalEpcCode
+                        );
+                        return (
+                          <EpcBatchTagCard
+                            key={obs.observationId}
+                            variant="INVALID_RECORDED"
+                            sequenceLabel={sequenceLabel}
+                            epcCode={obs.canonicalEpcCode}
+                            reason={obs.reason}
+                            currentStatusLabel={statusMeta.statusLabel}
+                            currentContextLabel={statusMeta.contextLabel}
+                            selectable
+                            selected={selectedInvalidObsIds.has(obs.observationId)}
+                            onToggleSelect={() =>
+                              setSelectedInvalidObsIds((prev) =>
+                                toggleSingleEpcSelection(obs.observationId, prev)
+                              )
+                            }
+                            onDelete={() =>
+                              handleDeleteInvalidObservation(obs.observationId)
+                            }
+                            onCopyFeedback={showFeedback}
+                          />
+                        );
+                      })
                     )}
                   </>
                 )}
@@ -1094,13 +1167,9 @@ export const EpcBatchDetailScreen: React.FC<ModuleRouteRendererProps> = ({
                 } satisfies GlobalFloatingActionItem,
               ]
             : []),
-          {
-            id: 'back-to-list',
-            label: 'Quay lại',
-            tone: 'neutral',
-            icon: <ArrowLeft size={17} aria-hidden="true" />,
-            onClick: handleBackToList,
-          },
+          createReturnToListFabAction(handleBackToList, {
+            id: 'p8-detail-return-to-list',
+          }),
         ]}
         selectionBadgeCount={
           activeTab === 'INVALID'
@@ -1112,6 +1181,7 @@ export const EpcBatchDetailScreen: React.FC<ModuleRouteRendererProps> = ({
         hidden={
           bulkDeleteConfirmOpen ||
           validBulkRemoveConfirmOpen ||
+          singleValidRevokeTarget !== null ||
           scanMethodOpen ||
           partialDialogOpen ||
           completingLoading ||
@@ -1149,6 +1219,18 @@ export const EpcBatchDetailScreen: React.FC<ModuleRouteRendererProps> = ({
         confirmLabel="Xác nhận xóa"
         onCancel={() => setValidBulkRemoveConfirmOpen(false)}
         onConfirm={handleConfirmValidBulkRevoke}
+      />
+
+      {/* Single Valid EPC Current-Cycle Receipt Revocation Confirmation Dialog (Refinement #09 REQ-02) */}
+      <EpcValidBulkRemoveConfirmationDialog
+        open={singleValidRevokeTarget !== null}
+        selectedCount={1}
+        title="Hủy xác nhận nhận EPC?"
+        bodyText={`Bạn có chắc muốn gỡ EPC ${singleValidRevokeTarget?.epcCode ?? ''} khỏi danh sách đã xác nhận của chu kỳ đối soát hiện tại?`}
+        subNote="EPC sẽ được khôi phục về đúng trạng thái trước khi xác nhận (Đã tạo / Hủy (Lô) / Mất) để có thể quét lại. Lịch sử xác nhận gốc được bảo toàn kèm nhật ký hoàn tác."
+        confirmLabel="Xác nhận xóa"
+        onCancel={() => setSingleValidRevokeTarget(null)}
+        onConfirm={handleConfirmSingleValidRevoke}
       />
 
       {/* Modal 1: Scan Method Selector (1251:220) */}

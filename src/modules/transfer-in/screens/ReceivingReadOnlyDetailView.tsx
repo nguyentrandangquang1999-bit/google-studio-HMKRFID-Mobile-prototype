@@ -1,8 +1,10 @@
-import { CheckCircle2, ScanLine } from 'lucide-react';
+import { CheckCircle2, ScanLine, X } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
 import { AppRoutePath } from '../../../app/RouteRegistry';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import { createReturnToListFabAction } from '../../../components/shared/ReturnToListControls';
 import {
   TransferDocument,
   TransferGoodsType,
@@ -31,7 +33,8 @@ export interface ReceivingReadOnlyDetailViewProps {
 export const ReceivingReadOnlyDetailView: React.FC<
   ReceivingReadOnlyDetailViewProps
 > = ({ transfer, onNavigate, onBack }) => {
-  const { dataset, openEpcDetail } = useReceivingWorkflow();
+  const { dataset, openEpcDetail, toastMessage, clearToast } =
+    useReceivingWorkflow();
   const [readOnlyTab, setReadOnlyTab] =
     useState<ReceivingResultTabKey>('VALID');
 
@@ -71,6 +74,7 @@ export const ReceivingReadOnlyDetailView: React.FC<
         expectedQuantity,
         actualQuantity,
         isMatch: expectedQuantity === actualQuantity,
+        isShortage: actualQuantity < expectedQuantity,
       };
     });
   }, [isRfid, transfer.handoff?.dispatchedNonRfidLines, transfer.receipt?.nonRfidActualLines]);
@@ -79,7 +83,10 @@ export const ReceivingReadOnlyDetailView: React.FC<
     openEpcDetail({
       transferId: transfer.id,
       skuKey: group.skuKey,
-      mode: 'VALID',
+      mode:
+        group.classification === 'UNSCANNED_OR_INCOMPLETE'
+          ? 'EXPECTED'
+          : 'VALID',
       readOnly: true,
     });
     onNavigate(P2_ROUTE_PATHS.EPC_DETAIL);
@@ -105,10 +112,34 @@ export const ReceivingReadOnlyDetailView: React.FC<
         sourceReference={sourceNodeId}
       />
 
-      <main className="flex-1 bg-[#F9FAFB] pb-[24px]">
+      <main className="flex-1 bg-[#F9FAFB] pb-[104px]">
+        {toastMessage && (
+          <div
+            role="status"
+            data-p2-post-complete-banner="true"
+            className="mx-[16px] mt-[14px] rounded-[12px] bg-[#ECFDF5] border border-[#A7F3D0] px-[12px] py-[10px] flex items-center justify-between gap-[8px]"
+          >
+            <div className="flex items-center gap-[8px] min-w-0">
+              <CheckCircle2 size={16} className="text-[#008236] shrink-0" />
+              <p className="text-[13px] font-medium text-[#065F46] break-words">
+                {toastMessage}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={clearToast}
+              aria-label="Đóng thông báo"
+              className="text-[#065F46] hover:text-[#064E3B] shrink-0 cursor-pointer"
+            >
+              <X size={16} />
+            </button>
+          </div>
+        )}
+
         <ReceivingDetailMetadata
           status={transfer.status}
           goodsType={transfer.goodsType}
+          receiptProgressStatus={transfer.receipt?.progressStatus ?? null}
           createdByName={transfer.createdByName}
           createdAt={transfer.createdAt}
           receivedByName={transfer.receivedByName}
@@ -118,7 +149,7 @@ export const ReceivingReadOnlyDetailView: React.FC<
         {isRfid && grouped ? (
           <>
             {/* Preserved Disabled Global Scan Section (Section XXXVIII — Node 2458:2027) */}
-            <section className="bg-white border-b border-[#E5E7EB] px-[16px] py-[16px]">
+            <section className="mt-[12px] bg-white border-y border-[#E5E7EB] px-[16px] py-[16px]">
               <h2 className="text-[15px] font-semibold text-[#101828]">
                 Quét hàng loạt
               </h2>
@@ -162,7 +193,9 @@ export const ReceivingReadOnlyDetailView: React.FC<
                         className="mx-auto text-[#00A63E]"
                       />
                       <p className="mt-[8px] text-[14px] font-medium text-[#101828]">
-                        Không còn EPC chưa quét
+                        {grouped.totalMissingEpcCount === 0
+                          ? 'Không còn EPC chưa quét'
+                          : 'Không còn SKU nào chưa quét'}
                       </p>
                     </div>
                   ) : (
@@ -170,6 +203,7 @@ export const ReceivingReadOnlyDetailView: React.FC<
                       <ReceivingGroupedSkuCard
                         key={group.skuKey}
                         group={group}
+                        onSelect={handleOpenValidDetail}
                       />
                     ))
                   )
@@ -197,7 +231,11 @@ export const ReceivingReadOnlyDetailView: React.FC<
                 key={line.skuId}
                 data-readonly-non-rfid-sku={line.skuId}
                 className={`bg-white border rounded-[12px] p-[16px] ${
-                  line.isMatch ? 'border-[#B9F8CF]' : 'border-[#F0B100]'
+                  line.isMatch
+                    ? 'border-[#B9F8CF]'
+                    : line.isShortage
+                      ? 'border-[#C4B5FD]'
+                      : 'border-[#F0B100]'
                 }`}
               >
                 <p className="text-[16px] font-semibold leading-[22px] text-[#101828] break-words">
@@ -217,7 +255,11 @@ export const ReceivingReadOnlyDetailView: React.FC<
                     <span className="text-[#6A7282]">/</span>
                     <span
                       className={
-                        line.isMatch ? 'text-[#008236]' : 'text-[#894B00]'
+                        line.isMatch
+                          ? 'text-[#008236]'
+                          : line.isShortage
+                            ? 'text-[#7E22CE]'
+                            : 'text-[#894B00]'
                       }
                     >
                       {line.actualQuantity}
@@ -229,6 +271,17 @@ export const ReceivingReadOnlyDetailView: React.FC<
           </section>
         )}
       </main>
+
+      {/* Refinement #09: Read-only Return-to-List FAB (ZERO mutation actions) */}
+      <GlobalFloatingActionMenu
+        actions={[
+          createReturnToListFabAction(
+            () => onNavigate(P2_ROUTE_PATHS.LIST),
+            { id: 'p2-readonly-return-to-list' }
+          ),
+        ]}
+        ariaLabel="Điều hướng danh sách phiếu nhận hàng"
+      />
     </MobileAppShell>
   );
 };

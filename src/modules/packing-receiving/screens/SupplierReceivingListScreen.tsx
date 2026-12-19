@@ -6,23 +6,22 @@
  * - Blue circular FAB triggers new receipt flow.
  */
 
-import {
-  ChevronRight,
-  ClipboardList,
-  Filter,
-  Plus,
-  Search,
-  X,
-} from 'lucide-react';
+import { ClipboardList } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
 import { UnsavedWorkflowRecoveryBanner } from '../../../components/shared/DraftRecoveryControls';
+import {
+  GlobalListFilterBar,
+  GlobalListStatusTag,
+} from '../../../components/shared/GlobalListFilterBar';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
 import {
   SupplierReceivingStatus,
   SupplierReceivingType,
 } from '../../../domain/models/packingReceiving';
+import { P10CreateReceiptSpeedDialFab } from '../components/P10CreateReceiptSpeedDialFab';
+import { P10DocumentListCard } from '../components/P10DocumentListCard';
 import {
   SupplierReceivingStatusBadge,
   SupplierReceivingTypeBadge,
@@ -53,6 +52,7 @@ export const SupplierReceivingListScreen: React.FC<
     receivingDocuments,
     scopedReceivingPlId,
     setScopedReceivingPlId,
+    setSelectPlBackOrigin,
     openExistingReceipt,
     openNewReceiptFromPackingList,
     toast,
@@ -126,12 +126,28 @@ export const SupplierReceivingListScreen: React.FC<
     [receivingDocuments, activeWarehouse.id, filters, scopedPl?.id]
   );
 
-  const hasActiveFilterSheet = Boolean(
-    filters.receivingType !== 'ALL' ||
-      filters.supplierId ||
-      filters.dateFrom ||
-      filters.dateTo
-  );
+  const activeFilterCount =
+    (filters.receivingType !== 'ALL' ? 1 : 0) +
+    (filters.supplierId ? 1 : 0) +
+    (filters.dateFrom || filters.dateTo ? 1 : 0);
+  const hasActiveFilterSheet = activeFilterCount > 0;
+
+  const statusTags: GlobalListStatusTag[] = [
+    { id: 'ALL', label: `Tất cả (${counts.all})` },
+    {
+      id: SupplierReceivingStatus.DRAFT,
+      label: `Tạm (${counts.draft})`,
+    },
+    {
+      id: SupplierReceivingStatus.COMPLETED,
+      label: `Hoàn thành (${counts.completed})`,
+    },
+    {
+      id: SupplierReceivingStatus.CANCELLED,
+      label: `Đã hủy (${counts.cancelled})`,
+      tone: 'danger',
+    },
+  ];
 
   const handleBack = () => {
     if (scopedPl) {
@@ -154,6 +170,7 @@ export const SupplierReceivingListScreen: React.FC<
       setScopedTypeDialogOpen(true);
       return;
     }
+    setSelectPlBackOrigin('RECEIVING_LIST');
     onNavigate(P10_ROUTE_PATHS.SELECT_PACKING_LIST);
   };
 
@@ -179,7 +196,7 @@ export const SupplierReceivingListScreen: React.FC<
 
       <ReceivingToastBanner toast={toast} onDismiss={dismissToast} />
 
-      <main className="flex-1 bg-[#F9FAFB] flex flex-col relative pb-[84px]">
+      <main className="flex-1 bg-[#F9FAFB] flex flex-col relative pb-[92px]">
         {/* Optional PL Scope Bar */}
         {scopedPl && (
           <div className="bg-[#EFF6FF] border-b border-[#BEDBFF] px-[16px] py-[8px] flex items-center justify-between gap-[8px]">
@@ -196,98 +213,27 @@ export const SupplierReceivingListScreen: React.FC<
           </div>
         )}
 
-        {/* Search, Filter & Status Tabs */}
-        <div className="bg-white px-[16px] pt-[12px] pb-[10px] border-b border-[#E5E7EB] space-y-[10px]">
-          <div className="flex items-center gap-[8px]">
-            <div className="relative flex-1 min-w-0">
-              <Search
-                size={16}
-                className="absolute left-[10px] top-1/2 -translate-y-1/2 text-[#6A7282] pointer-events-none"
-              />
-              <input
-                type="text"
-                value={filters.searchQuery}
-                onChange={(e) =>
-                  setFilters((p) => ({ ...p, searchQuery: e.target.value }))
-                }
-                placeholder="Tìm mã PN, mã PL, nhà cung cấp..."
-                className="w-full min-h-[40px] pl-[34px] pr-[30px] rounded-[8px] border border-[#D1D5DC] bg-white text-[13px] text-[#101828] placeholder:text-[#99A1AF] focus:outline-none focus:border-[#155DFC]"
-              />
-              {filters.searchQuery && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    setFilters((p) => ({ ...p, searchQuery: '' }))
-                  }
-                  aria-label="Xóa từ khóa tìm kiếm"
-                  className="absolute right-[8px] top-1/2 -translate-y-1/2 text-[#6A7282] p-[2px] cursor-pointer"
-                >
-                  <X size={14} />
-                </button>
-              )}
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setFilterOpen(true)}
-              aria-label="Mở bộ lọc Phiếu nhập hàng"
-              className={`min-h-[40px] px-[12px] rounded-[8px] border flex items-center gap-[6px] text-[13px] font-medium shrink-0 cursor-pointer ${
-                hasActiveFilterSheet
-                  ? 'border-[#155DFC] bg-[#EFF6FF] text-[#155DFC]'
-                  : 'border-[#D1D5DC] bg-white text-[#364153]'
-              }`}
-            >
-              <Filter size={15} />
-              <span>Lọc</span>
-            </button>
-          </div>
-
-          <div
-            role="tablist"
-            aria-label="Lọc theo trạng thái phiếu nhập"
-            className="flex items-center gap-[6px] overflow-x-auto pb-[2px]"
-          >
-            {(
-              [
-                { id: 'ALL', label: `Tất cả (${counts.all})` },
-                {
-                  id: SupplierReceivingStatus.DRAFT,
-                  label: `Tạm (${counts.draft})`,
-                },
-                {
-                  id: SupplierReceivingStatus.COMPLETED,
-                  label: `Hoàn thành (${counts.completed})`,
-                },
-                {
-                  id: SupplierReceivingStatus.CANCELLED,
-                  label: `Đã hủy (${counts.cancelled})`,
-                },
-              ] as const
-            ).map((tab) => {
-              const active = filters.statusTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() =>
-                    setFilters((p) => ({ ...p, statusTab: tab.id }))
-                  }
-                  className={`min-h-[34px] px-[10px] rounded-[8px] text-[12px] font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                    active
-                      ? tab.id === SupplierReceivingStatus.CANCELLED
-                        ? 'bg-[#DC2626] text-white'
-                        : 'bg-[#155DFC] text-white'
-                      : 'bg-[#F3F4F6] text-[#4A5565] hover:bg-[#E5E7EB]'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              );
-            })}
-          </div>
-        </div>
+        {/* Visual Anchor — Global Search, Filter & Status Filter Tags (REQ-03) */}
+        <GlobalListFilterBar
+          searchQuery={filters.searchQuery}
+          onSearchChange={(val) =>
+            setFilters((p) => ({ ...p, searchQuery: val }))
+          }
+          searchPlaceholder="Tìm mã PN, mã PL, nhà cung cấp..."
+          searchAriaLabel="Tìm mã PN, mã PL, nhà cung cấp"
+          onOpenFilter={() => setFilterOpen(true)}
+          filterAriaLabel="Mở bộ lọc Phiếu nhập hàng"
+          activeFilterCount={activeFilterCount}
+          statusTags={statusTags}
+          activeStatusId={filters.statusTab}
+          onStatusChange={(id) =>
+            setFilters((p) => ({
+              ...p,
+              statusTab: id as ReceivingListFilters['statusTab'],
+            }))
+          }
+          statusAriaLabel="Lọc theo trạng thái phiếu nhập"
+        />
 
         {/* Receiving Documents List */}
         <div className="flex-1 p-[16px] space-y-[12px]">
@@ -312,11 +258,26 @@ export const SupplierReceivingListScreen: React.FC<
                 <ClipboardList size={22} />
               </div>
               <p className="text-[14px] font-semibold text-[#101828]">
-                Chưa có Phiếu Nhập hàng nào
+                {warehouseReceipts.length === 0
+                  ? 'Chưa có Phiếu Nhập hàng nào'
+                  : 'Không tìm thấy Phiếu Nhập hàng phù hợp'}
               </p>
               <p className="text-[12px] text-[#6A7282]">
-                Nhấn nút <strong>+</strong> phía dưới để chọn Packing List và tạo phiếu nhập mới.
+                {warehouseReceipts.length === 0
+                  ? 'Nhấn nút + và chọn "Tạo phiếu nhập hàng" để chọn Packing List và tạo phiếu nhập mới.'
+                  : 'Thử thay đổi từ khóa tìm kiếm hoặc đặt lại bộ lọc.'}
               </p>
+              {(filters.searchQuery ||
+                filters.statusTab !== 'ALL' ||
+                hasActiveFilterSheet) && (
+                <button
+                  type="button"
+                  onClick={() => setFilters(DEFAULT_RECEIVING_LIST_FILTERS)}
+                  className="mt-[4px] inline-flex items-center px-[12px] py-[6px] rounded-[8px] border border-[#D1D5DC] bg-white text-[12px] font-medium text-[#364153] cursor-pointer"
+                >
+                  Đặt lại bộ lọc
+                </button>
+              )}
             </div>
           ) : (
             visibleReceipts.map((doc) => {
@@ -331,102 +292,72 @@ export const SupplierReceivingListScreen: React.FC<
                 doc.receiptValue ??
                 computeWorkingReceiptValue(doc);
 
+              const isCancelledDoc =
+                doc.status === SupplierReceivingStatus.CANCELLED;
+              const isRfidDoc = doc.receivingType === SupplierReceivingType.RFID;
+
               return (
-                <button
+                <P10DocumentListCard
                   key={doc.id}
-                  type="button"
+                  cardKind="receiving-note"
                   onClick={() => handleOpenReceipt(doc.id)}
-                  className="w-full text-left rounded-[12px] border border-[#E5E7EB] bg-white p-[14px] hover:border-[#155DFC] transition-colors cursor-pointer space-y-[10px]"
-                >
-                  <div className="flex items-start justify-between gap-[8px]">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-[6px] flex-wrap">
-                        <span className="text-[15px] font-semibold text-[#101828]">
-                          {doc.documentCode}
-                        </span>
-                        <SupplierReceivingTypeBadge type={doc.receivingType} />
-                        <SupplierReceivingStatusBadge status={doc.status} />
-                      </div>
-                      <p className="mt-[3px] text-[12px] text-[#4A5565] truncate">
-                        {doc.packingListCode} • {doc.supplierName}
+                  documentCode={doc.documentCode}
+                  statusBadge={
+                    <SupplierReceivingStatusBadge status={doc.status} />
+                  }
+                  contextRow={
+                    <div className="flex items-center gap-[6px] min-w-0">
+                      <SupplierReceivingTypeBadge type={doc.receivingType} />
+                      <p className="text-[12px] leading-[18px] text-[#4A5565] truncate">
+                        {doc.packingListCode} · {doc.supplierName}
                       </p>
                     </div>
-                    <ChevronRight
-                      size={18}
-                      className="text-[#99A1AF] shrink-0 mt-[2px]"
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-[8px] pt-[8px] border-t border-[#F3F4F6] text-[12px]">
-                    <div>
-                      <span className="text-[#6A7282] block">
-                        {doc.status === SupplierReceivingStatus.CANCELLED
-                          ? 'Ngày hủy'
-                          : 'Ngày tạo'}
-                      </span>
-                      <span
-                        className={`font-medium ${
-                          doc.status === SupplierReceivingStatus.CANCELLED
-                            ? 'text-[#C10007]'
-                            : 'text-[#101828]'
-                        }`}
-                      >
-                        {formatIsoDateShort(
-                          doc.status === SupplierReceivingStatus.CANCELLED
-                            ? (doc.cancelledAt ?? doc.updatedAt)
-                            : doc.createdAt
-                        )}
-                      </span>
-                    </div>
-                    <div className="text-right">
-                      <span className="text-[#6A7282] block">
-                        Trị giá phiếu nhập
-                      </span>
-                      <span className="font-semibold text-[#101828]">
-                        {formatVndCurrency(
-                          doc.status === SupplierReceivingStatus.CANCELLED
-                            ? (doc.cancellationSnapshot?.frozenData
-                                .pendingReceiptValue ?? receiptVal)
-                            : receiptVal
-                        )}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center justify-between rounded-[8px] bg-[#F9FAFB] px-[10px] py-[7px] text-[12px]">
-                    <span className="text-[#4A5565]">
-                      {doc.receivingType === SupplierReceivingType.RFID
-                        ? 'SL EPC phiên này'
-                        : 'SL SP phiên này'}
-                    </span>
-                    <span className="font-semibold text-[#101828]">
-                      {totalUnits}{' '}
-                      {doc.receivingType === SupplierReceivingType.RFID
-                        ? 'EPC'
-                        : 'SP'}
+                  }
+                  leftMetaLabel={isCancelledDoc ? 'Ngày hủy' : 'Ngày tạo'}
+                  leftMetaValue={formatIsoDateShort(
+                    isCancelledDoc
+                      ? (doc.cancelledAt ?? doc.updatedAt)
+                      : doc.createdAt
+                  )}
+                  leftMetaValueClassName={
+                    isCancelledDoc ? 'text-[#C10007]' : 'text-[#101828]'
+                  }
+                  rightMetaLabel="Trị giá phiếu nhập"
+                  rightMetaValue={formatVndCurrency(
+                    isCancelledDoc
+                      ? (doc.cancellationSnapshot?.frozenData
+                          .pendingReceiptValue ?? receiptVal)
+                      : receiptVal
+                  )}
+                  quantityLabel={
+                    isRfidDoc ? 'SL EPC phiên này' : 'SL SP phiên này'
+                  }
+                  quantityValue={
+                    <>
+                      {totalUnits} {isRfidDoc ? 'EPC' : 'SP'}
                       {totalExcess > 0 && (
                         <span className="ml-[4px] text-[#CA3500]">
                           (Dư: +{totalExcess})
                         </span>
                       )}
-                    </span>
-                  </div>
-                </button>
+                    </>
+                  }
+                  extraDataAttributes={{
+                    'data-receiving-doc-card': 'true',
+                    'data-receiving-doc-code': doc.documentCode,
+                  }}
+                />
               );
             })
           )}
         </div>
 
-        {/* Blue Circular FAB — Tạo phiếu nhập hàng */}
-        <button
-          type="button"
-          onClick={handleFabCreate}
-          aria-label="Tạo phiếu nhập hàng"
-          title="Tạo phiếu nhập hàng"
-          className="fixed bottom-[20px] right-[max(20px,calc(50%-200px))] z-30 w-[54px] h-[54px] rounded-full bg-[#155DFC] hover:bg-[#1447E6] text-white shadow-lg flex items-center justify-center cursor-pointer transition-transform active:scale-95"
-        >
-          <Plus size={24} strokeWidth={2.4} />
-        </button>
+        {/* Speed-Dial Floating Action Button — Tạo phiếu nhập hàng */}
+        <P10CreateReceiptSpeedDialFab
+          onCreateReceivingNote={handleFabCreate}
+          hidden={filterOpen || scopedTypeDialogOpen}
+          sourceNodeId="1710:304"
+        />
       </main>
 
       <ReceivingListFilterSheet

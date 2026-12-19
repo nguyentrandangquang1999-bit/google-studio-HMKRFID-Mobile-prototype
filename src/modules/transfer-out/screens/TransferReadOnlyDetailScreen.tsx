@@ -1,8 +1,10 @@
-import { Ban } from 'lucide-react';
+import { Ban, CheckCircle2, X } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import { createReturnToListFabAction } from '../../../components/shared/ReturnToListControls';
 import {
   TransferGoodsType,
   TransferStatus,
@@ -15,7 +17,9 @@ import {
 } from '../components/TransferEpcResultTabs';
 import { P1_ROUTE_PATHS } from '../p1Routes';
 import {
+  computeTransferTotals,
   flattenRfidLines,
+  formatVnd,
   groupRecordedEpcsBySku,
 } from '../services/transferSelectors';
 import { useTransferWorkflow } from '../state/TransferWorkflowContext';
@@ -27,7 +31,13 @@ import { useTransferWorkflow } from '../state/TransferWorkflowContext';
 export const TransferReadOnlyDetailScreen: React.FC<
   ModuleRouteRendererProps
 > = ({ onNavigate, onBack }) => {
-  const { dataset, readOnlyDocument, openEpcDetail } = useTransferWorkflow();
+  const {
+    dataset,
+    readOnlyDocument,
+    openEpcDetail,
+    toastMessage,
+    clearToast,
+  } = useTransferWorkflow();
   const [activeTab, setActiveTab] = useState<EpcResultTabKey>('VALID');
 
   const isCancelled = readOnlyDocument?.status === TransferStatus.CANCELLED;
@@ -95,6 +105,12 @@ export const TransferReadOnlyDetailScreen: React.FC<
   const showCancelledResultTabs =
     isCancelled && isRfid && (groupedRfid?.invalidGroups.length ?? 0) > 0;
 
+  const totals = computeTransferTotals(readOnlyDocument, dataset.skus);
+  const displayValue =
+    readOnlyDocument.totalValue > 0
+      ? readOnlyDocument.totalValue
+      : totals.totalValue;
+
   return (
     <MobileAppShell
       screenId={
@@ -115,7 +131,28 @@ export const TransferReadOnlyDetailScreen: React.FC<
         sourceReference={sourceNodeId}
       />
 
-      <main className="flex-1 px-[16px] py-[14px] pb-[28px] space-y-[16px]">
+      {toastMessage && (
+        <div className="px-[16px] pt-[12px]">
+          <div className="bg-[#DCFCE7] border border-[#B9F8CF] rounded-[12px] px-[12px] py-[10px] flex items-center justify-between gap-[8px]">
+            <div className="flex items-center gap-[8px] min-w-0">
+              <CheckCircle2 size={18} className="text-[#008236] shrink-0" />
+              <span className="text-[13px] font-medium text-[#008236] break-words">
+                {toastMessage}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={clearToast}
+              aria-label="Đóng thông báo"
+              className="text-[#008236] hover:opacity-75 cursor-pointer shrink-0"
+            >
+              <X size={16} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      <main className="flex-1 px-[16px] py-[14px] pb-[104px] space-y-[16px]">
         {isCancelled && (
           <div className="bg-[#FEF2F2] border border-[#FECACA] rounded-[12px] px-[12px] py-[10px] flex items-start gap-[8px] text-[12px] text-[#B91C1C]">
             <Ban size={16} className="shrink-0 mt-[1px]" />
@@ -145,6 +182,14 @@ export const TransferReadOnlyDetailScreen: React.FC<
             null
           }
         />
+
+        {/* Document Valuation Summary */}
+        <div className="bg-white border border-[#E5E7EB] rounded-[12px] px-[14px] py-[10px] flex items-center justify-between gap-[8px]">
+          <span className="text-[13px] text-[#6A7282]">Trị giá phiếu chuyển</span>
+          <span className="text-[15px] font-bold text-[#155DFC] tabular-nums">
+            {formatVnd(displayValue)}
+          </span>
+        </div>
 
         {/* Read-Only Goods List */}
         {isRfid ? (
@@ -265,6 +310,17 @@ export const TransferReadOnlyDetailScreen: React.FC<
           </section>
         )}
       </main>
+
+      {/* Refinement #09: Read-only Return-to-List FAB (ZERO mutation actions) */}
+      <GlobalFloatingActionMenu
+        actions={[
+          createReturnToListFabAction(
+            () => onNavigate(P1_ROUTE_PATHS.LIST),
+            { id: 'p1-readonly-return-to-list' }
+          ),
+        ]}
+        ariaLabel="Điều hướng danh sách phiếu chuyển hàng"
+      />
     </MobileAppShell>
   );
 };

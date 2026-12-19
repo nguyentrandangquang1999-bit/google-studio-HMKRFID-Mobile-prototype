@@ -70,7 +70,7 @@ export const P10_EXTENDED_ROUTE_DEFINITIONS: readonly ExtendedModuleRouteDefinit
     {
       routeId: P10_ROUTE_IDS.RFID_SCANNER,
       path: P10_ROUTE_PATHS.RFID_SCANNER,
-      title: 'Quét EPC (Nhận hàng)',
+      title: 'Quét EPC (Nhập hàng)',
       moduleId: 'P10',
       parentPath: P10_ROUTE_PATHS.RECEIPT_DETAIL,
       warehouseRequired: true,

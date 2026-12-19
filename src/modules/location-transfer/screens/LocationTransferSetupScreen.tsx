@@ -1,110 +1,139 @@
 import {
   AlertTriangle,
   Box,
+  Building2,
   CheckCircle2,
   ChevronDown,
   DoorOpen,
   Layers,
   ScanLine,
-  Search,
-  X,
+  Trash2,
 } from 'lucide-react';
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
-import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
+import {
+  FloatingActionItem,
+  GlobalFloatingActionMenu,
+} from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import {
+  createReturnToListFabAction,
+  ReturnToListGuardDialog,
+} from '../../../components/shared/ReturnToListControls';
+import {
+  evaluateReturnToListGuard,
+  resolveModuleReturnDestination,
+  ReturnToListGuardDecisionKind,
+} from '../../../services/navigation/returnToListPolicy';
+import { formatInvalidSkuRemovalSuccessToast } from '../../../services/utils/invalidSkuBulkRemovalUtils';
 import { TransferConfirmationDialog } from '../../transfer-out/components/TransferConfirmationDialog';
+import { LocationSkuPickerModal } from '../components/LocationSkuPickerModal';
 import { LocationTransferResultPanel } from '../components/LocationTransferResultPanel';
 import { P3_ROUTE_PATHS } from '../p3Routes';
 import {
   getBinsForShelf,
+  getP3ScopeLevelLabel,
   getRoomsForWarehouse,
   getShelvesForRoom,
 } from '../services/locationHierarchyService';
 import {
   computeP3UnscannedLocalSkus,
-  getEligibleLocalScanSkus,
   groupP3RecordedEpcsBySku,
 } from '../services/locationTransferValidation';
 import { useLocationTransfer } from '../state/LocationTransferContext';
 
-const ILLUSTRATIVE_DISABLED_SKUS = ['SKU-A', 'SKU-B', 'SKU-C'] as const;
-
 /**
- * P3 Location Transfer Setup Screen (Section XI — Nodes 2458:3047, 2458:3244, 2458:4294, 2458:3349, 2458:4175).
- * - Hierarchical dropdown selection (Phòng -> Kệ -> Ô) strictly scoped to activeWarehouse.
- * - Full-width blue "Quét Vị trí đích" QR button.
- * - Blocks Global & Local RFID scanning until a valid leaf BIN destination is selected.
- * - Supports searchable RFID SKU selector + selected SKU cards for Local Scan.
+ * Phase 08 Refinement #13 (REQ-01, REQ-02, REQ-03):
+ * P3 Location Transfer Setup / Editor Screen (/locations/transfer/create).
+ * - Flexible 4-level cascading Location Hierarchy: Kho -> Phòng -> Kệ -> Ô (NO hierarchy helper text).
+ * - Standalone per-SKU section & standalone SKU dropdown removed; Search-to-add & Bulk SKU
+ *   Management now live directly inside the "Chưa quét" tab of "Danh sách SKU cần chuyển".
+ * - Manual Search-to-add SKU is strictly scoped to the selected location's canonical snapshot.
  */
 export const LocationTransferSetupScreen: React.FC<
   ModuleRouteRendererProps
-> = ({ activeWarehouse, onNavigate, onBack }) => {
+> = ({ activeWarehouse, onNavigate }) => {
   const {
     dataset,
+    selectedWarehouseId,
     selectedRoomId,
     selectedShelfId,
     selectedBinId,
+    destinationScopeLevel,
     destinationLocationId,
     destinationLocationPath,
+    destinationSnapshot,
+    setManualWarehouse,
     setManualRoom,
     setManualShelf,
     setManualBin,
     localSelectedSkuIds,
-    addLocalScanSku,
+    addLocalScanSkusBatch,
     removeLocalScanSku,
+    removeLocalScanSkusBatch,
     prepareGlobalScan,
     prepareLocalScan,
     activeOperation,
     activeResultTab,
     setActiveResultTab,
     openEpcDetail,
+    removeInvalidEpcs,
+    discardActiveOperation,
+    startNewLocationTransfer,
     toastMessage,
+    showToast,
   } = useLocationTransfer();
 
-  const [skuSearchQuery, setSkuSearchQuery] = useState('');
-  const [skuDropdownOpen, setSkuDropdownOpen] = useState(false);
+  const [skuPickerOpen, setSkuPickerOpen] = useState(false);
+  const [selectedUnscannedSkuIds, setSelectedUnscannedSkuIds] = useState<
+    Set<string>
+  >(() => new Set());
   const [pendingDestChange, setPendingDestChange] = useState<{
     action: () => void;
   } | null>(null);
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const [pendingSkuRemoval, setPendingSkuRemoval] = useState<{
+    skuIds: string[];
+    hasRecordedEpcs: boolean;
+  } | null>(null);
+  const [returnGuardKind, setReturnGuardKind] = useState<Exclude<
+    ReturnToListGuardDecisionKind,
+    'DIRECT_NAVIGATE'
+  > | null>(null);
+  const [invalidBulkModalOpen, setInvalidBulkModalOpen] = useState(false);
+
+  const authorizedWarehouses = useMemo(
+    () => [activeWarehouse],
+    [activeWarehouse]
+  );
 
   const rooms = useMemo(
-    () => getRoomsForWarehouse(dataset, activeWarehouse.id),
-    [dataset, activeWarehouse.id]
+    () =>
+      selectedWarehouseId
+        ? getRoomsForWarehouse(dataset, selectedWarehouseId)
+        : [],
+    [dataset, selectedWarehouseId]
   );
 
   const shelves = useMemo(
-    () => getShelvesForRoom(dataset, activeWarehouse.id, selectedRoomId),
-    [dataset, activeWarehouse.id, selectedRoomId]
+    () =>
+      selectedWarehouseId && selectedRoomId
+        ? getShelvesForRoom(dataset, selectedWarehouseId, selectedRoomId)
+        : [],
+    [dataset, selectedWarehouseId, selectedRoomId]
   );
 
   const bins = useMemo(
-    () => getBinsForShelf(dataset, activeWarehouse.id, selectedShelfId),
-    [dataset, activeWarehouse.id, selectedShelfId]
+    () =>
+      selectedWarehouseId && selectedShelfId
+        ? getBinsForShelf(dataset, selectedWarehouseId, selectedShelfId)
+        : [],
+    [dataset, selectedWarehouseId, selectedShelfId]
   );
 
   const hasValidDestination = Boolean(
     destinationLocationId && destinationLocationPath
   );
-
-  const eligibleSkuOptions = useMemo(
-    () =>
-      getEligibleLocalScanSkus(
-        dataset,
-        activeWarehouse.id,
-        skuSearchQuery,
-        localSelectedSkuIds
-      ),
-    [dataset, activeWarehouse.id, skuSearchQuery, localSelectedSkuIds]
-  );
-
-  const selectedSkus = useMemo(() => {
-    return localSelectedSkuIds
-      .map((id) => dataset.skus.find((s) => s.id === id))
-      .filter((s): s is NonNullable<typeof s> => Boolean(s));
-  }, [localSelectedSkuIds, dataset.skus]);
 
   const grouping = useMemo(() => {
     if (!activeOperation) {
@@ -118,30 +147,71 @@ export const LocationTransferSetupScreen: React.FC<
 
   const unscannedLocalSkus = useMemo(
     () =>
-      computeP3UnscannedLocalSkus(dataset, localSelectedSkuIds, grouping),
-    [dataset, localSelectedSkuIds, grouping]
+      computeP3UnscannedLocalSkus(
+        dataset,
+        localSelectedSkuIds,
+        grouping,
+        destinationSnapshot
+      ),
+    [dataset, localSelectedSkuIds, grouping, destinationSnapshot]
   );
 
+  // Clear stale selections whenever destination, tab, or unscanned list changes
+  useEffect(() => {
+    const validIds = new Set(unscannedLocalSkus.map((s) => s.skuId));
+    setSelectedUnscannedSkuIds((prev) => {
+      if (prev.size === 0) return prev;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validIds.has(id)) next.add(id);
+      }
+      return next.size === prev.size ? prev : next;
+    });
+  }, [unscannedLocalSkus, destinationLocationId]);
+
+  useEffect(() => {
+    if (activeResultTab !== 'UNSCANNED' && selectedUnscannedSkuIds.size > 0) {
+      setSelectedUnscannedSkuIds(new Set());
+    }
+  }, [activeResultTab, selectedUnscannedSkuIds.size]);
+
+  const alreadyAddedSkuIds = useMemo(() => {
+    const set = new Set<string>(localSelectedSkuIds);
+    for (const g of grouping.allGroups) {
+      if (g.skuId) set.add(g.skuId);
+    }
+    return Array.from(set);
+  }, [localSelectedSkuIds, grouping.allGroups]);
+
   const guardDestinationChange = (applyChange: () => void) => {
-    if (activeOperation) {
+    if (activeOperation || localSelectedSkuIds.length > 0) {
       setPendingDestChange({ action: applyChange });
       return;
     }
     applyChange();
   };
 
+  const handleWarehouseChange = (value: string) => {
+    const next = value || null;
+    if (next === selectedWarehouseId) return;
+    guardDestinationChange(() => setManualWarehouse(next));
+  };
+
   const handleRoomChange = (value: string) => {
     const next = value || null;
+    if (next === selectedRoomId) return;
     guardDestinationChange(() => setManualRoom(next));
   };
 
   const handleShelfChange = (value: string) => {
     const next = value || null;
+    if (next === selectedShelfId) return;
     guardDestinationChange(() => setManualShelf(next));
   };
 
   const handleBinChange = (value: string) => {
     const next = value || null;
+    if (next === selectedBinId) return;
     guardDestinationChange(() => setManualBin(next));
   };
 
@@ -163,31 +233,154 @@ export const LocationTransferSetupScreen: React.FC<
     }
   };
 
-  const handleSelectSkuFromDropdown = (skuId: string) => {
-    addLocalScanSku(skuId);
-    setSkuSearchQuery('');
-    setSkuDropdownOpen(false);
+  const handleConfirmAddSkus = (skuIds: string[]) => {
+    const added = addLocalScanSkusBatch(skuIds);
+    if (added > 0) {
+      setActiveResultTab('UNSCANNED');
+      showToast(`Đã thêm ${added} SKU vào danh sách cần chuyển.`);
+    }
   };
 
-  const sourceNodeId = !hasValidDestination
-    ? '2458:3047'
-    : selectedSkus.length > 0
-      ? '2458:3349'
-      : '2458:3244';
+  const checkAnyRecordedEpcsForSkus = (skuIds: readonly string[]): boolean => {
+    if (!activeOperation) return false;
+    const target = new Set(skuIds);
+    return (
+      activeOperation.recordedValidEpcs.some(
+        (e) => e.skuId !== null && target.has(e.skuId)
+      ) ||
+      activeOperation.recordedInvalidEpcs.some(
+        (e) => e.skuId !== null && target.has(e.skuId)
+      )
+    );
+  };
+
+  const handleRequestRemoveSingleSku = (skuId: string) => {
+    const hasRecorded = checkAnyRecordedEpcsForSkus([skuId]);
+    if (hasRecorded) {
+      setPendingSkuRemoval({ skuIds: [skuId], hasRecordedEpcs: true });
+      return;
+    }
+    removeLocalScanSku(skuId);
+    setSelectedUnscannedSkuIds((prev) => {
+      if (!prev.has(skuId)) return prev;
+      const next = new Set(prev);
+      next.delete(skuId);
+      return next;
+    });
+    showToast('Đã xóa 1 SKU khỏi danh sách cần chuyển.');
+  };
+
+  const handleRequestBulkRemoveSkus = () => {
+    const ids = Array.from(selectedUnscannedSkuIds);
+    if (ids.length === 0) return;
+    const hasRecorded = checkAnyRecordedEpcsForSkus(ids);
+    setPendingSkuRemoval({ skuIds: ids, hasRecordedEpcs: hasRecorded });
+  };
+
+  const handleConfirmPendingSkuRemoval = () => {
+    if (!pendingSkuRemoval) return;
+    const { skuIds, hasRecordedEpcs } = pendingSkuRemoval;
+    setPendingSkuRemoval(null);
+    const removed = removeLocalScanSkusBatch(skuIds, {
+      alsoRemoveRecordedEpcs: hasRecordedEpcs,
+    });
+    setSelectedUnscannedSkuIds(new Set());
+    if (removed > 0) {
+      showToast(`Đã xóa ${removed} SKU khỏi danh sách cần chuyển.`);
+    }
+  };
+
+  const handleToggleSelectUnscannedSku = (skuId: string) => {
+    setSelectedUnscannedSkuIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(skuId)) {
+        next.delete(skuId);
+      } else {
+        next.add(skuId);
+      }
+      return next;
+    });
+  };
+
+  const handleToggleSelectAllUnscanned = (visibleIds: string[]) => {
+    setSelectedUnscannedSkuIds((prev) => {
+      const allSelected =
+        visibleIds.length > 0 && visibleIds.every((id) => prev.has(id));
+      const next = new Set(prev);
+      if (allSelected) {
+        for (const id of visibleIds) next.delete(id);
+      } else {
+        for (const id of visibleIds) next.add(id);
+      }
+      return next;
+    });
+  };
+
+  const handleRequestExitToList = () => {
+    const hasWork = Boolean(
+      activeOperation &&
+        (activeOperation.recordedValidEpcs.length > 0 ||
+          activeOperation.recordedInvalidEpcs.length > 0)
+    );
+    const decision = evaluateReturnToListGuard({
+      lifecycle: 'NEW_WORKING',
+      hasUncompletedWorkingSession: hasWork,
+      canSaveDraft: false,
+    });
+    if (decision.kind === 'DIRECT_NAVIGATE') {
+      startNewLocationTransfer();
+      onNavigate(resolveModuleReturnDestination('P3'));
+      return;
+    }
+    setReturnGuardKind(decision.kind);
+  };
+
+  const selectedBulkCount =
+    activeResultTab === 'UNSCANNED' ? selectedUnscannedSkuIds.size : 0;
+
+  const fabActions: FloatingActionItem[] = [
+    ...(selectedBulkCount > 0
+      ? [
+          {
+            id: 'p3-setup-bulk-remove-sku',
+            label: `Xóa SKU đã chọn (${selectedBulkCount})`,
+            icon: <Trash2 className="w-[17px] h-[17px]" />,
+            onClick: handleRequestBulkRemoveSkus,
+            variant: 'destructive' as const,
+          },
+        ]
+      : []),
+    ...(hasValidDestination && destinationLocationId && activeOperation
+      ? [
+          {
+            id: 'p3-setup-continue',
+            label: `Tiếp tục hoàn thành chuyển (${grouping.totalValidEpcCount} EPC hợp lệ)`,
+            icon: <CheckCircle2 className="w-[18px] h-[18px]" />,
+            onClick: () => onNavigate(P3_ROUTE_PATHS.RESULTS),
+            variant: 'primary' as const,
+          },
+        ]
+      : []),
+    createReturnToListFabAction(handleRequestExitToList, {
+      id: 'p3-setup-return-to-list',
+    }),
+  ];
+
+  const sourceNodeId = !hasValidDestination ? '2458:3047' : '2458:3244';
 
   return (
     <MobileAppShell screenId="P3-LOCATION-SETUP" sourceNodeId={sourceNodeId}>
       <AppHeader
-        title="Chuyển vị trí"
+        title="Tạo phiếu chuyển vị trí"
         subtitle={activeWarehouse.name}
         variant="submenu"
-        onBack={onBack}
-        backAriaLabel="Quay lại trang chủ"
+        onBack={handleRequestExitToList}
+        backAriaLabel="Quay lại danh sách chuyển vị trí"
         sourceReference={sourceNodeId}
       />
 
-      <main className="flex-1 bg-[#F9FAFB] px-[16px] py-[16px] space-y-[16px]">
-        {/* SECTION 1: Thao tác với vị trí đích */}
+      <main className="flex-1 bg-[#F9FAFB] px-[16px] pt-[16px] pb-[110px] space-y-[16px]">
+        {/* SECTION 1: Flexible 4-Level Cascading Destination Selector (Kho -> Phòng -> Kệ -> Ô) */}
         <section aria-labelledby="p3-dest-heading" className="space-y-[10px]">
           <h2
             id="p3-dest-heading"
@@ -201,23 +394,23 @@ export const LocationTransferSetupScreen: React.FC<
           </p>
 
           <div className="space-y-[10px]">
-            {/* Dropdown 01: Chọn Phòng */}
+            {/* Dropdown 01: Chọn Kho */}
             <div className="relative">
-              <DoorOpen
+              <Building2
                 size={18}
                 className="pointer-events-none absolute left-[14px] top-1/2 -translate-y-1/2 text-[#6A7282]"
                 aria-hidden="true"
               />
               <select
-                aria-label="Chọn Phòng"
-                value={selectedRoomId ?? ''}
-                onChange={(e) => handleRoomChange(e.target.value)}
+                aria-label="Chọn Kho"
+                value={selectedWarehouseId ?? ''}
+                onChange={(e) => handleWarehouseChange(e.target.value)}
                 className="w-full h-[46px] pl-[42px] pr-[38px] rounded-[14px] border border-[#E5E7EB] bg-white text-[15px] text-[#101828] shadow-[0_1px_2px_rgba(16,24,40,0.04)] appearance-none focus:outline-none focus:border-[#155DFC] cursor-pointer"
               >
-                <option value="">Chọn Phòng</option>
-                {rooms.map((room) => (
-                  <option key={room.id} value={room.id}>
-                    {room.name}
+                <option value="">Chọn Kho</option>
+                {authorizedWarehouses.map((wh) => (
+                  <option key={wh.id} value={wh.id}>
+                    {wh.name}
                   </option>
                 ))}
               </select>
@@ -228,7 +421,41 @@ export const LocationTransferSetupScreen: React.FC<
               />
             </div>
 
-            {/* Dropdown 02: Chọn Kệ */}
+            {/* Dropdown 02: Chọn Phòng */}
+            <div className="relative">
+              <DoorOpen
+                size={18}
+                className={`pointer-events-none absolute left-[14px] top-1/2 -translate-y-1/2 ${
+                  selectedWarehouseId ? 'text-[#6A7282]' : 'text-[#99A1AF]'
+                }`}
+                aria-hidden="true"
+              />
+              <select
+                aria-label="Chọn Phòng"
+                value={selectedRoomId ?? ''}
+                disabled={!selectedWarehouseId}
+                onChange={(e) => handleRoomChange(e.target.value)}
+                className={`w-full h-[46px] pl-[42px] pr-[38px] rounded-[14px] border text-[15px] appearance-none focus:outline-none ${
+                  selectedWarehouseId
+                    ? 'border-[#E5E7EB] bg-white text-[#101828] shadow-[0_1px_2px_rgba(16,24,40,0.04)] focus:border-[#155DFC] cursor-pointer'
+                    : 'border-[#E5E7EB] bg-[#F3F4F6] text-[#99A1AF] cursor-not-allowed'
+                }`}
+              >
+                <option value="">Chọn Phòng (tùy chọn)</option>
+                {rooms.map((room) => (
+                  <option key={room.id} value={room.id}>
+                    {room.name}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown
+                size={18}
+                className="pointer-events-none absolute right-[14px] top-1/2 -translate-y-1/2 text-[#99A1AF]"
+                aria-hidden="true"
+              />
+            </div>
+
+            {/* Dropdown 03: Chọn Kệ */}
             <div className="relative">
               <Layers
                 size={18}
@@ -248,7 +475,7 @@ export const LocationTransferSetupScreen: React.FC<
                     : 'border-[#E5E7EB] bg-[#F3F4F6] text-[#99A1AF] cursor-not-allowed'
                 }`}
               >
-                <option value="">Chọn Kệ</option>
+                <option value="">Chọn Kệ (tùy chọn)</option>
                 {shelves.map((shelf) => (
                   <option key={shelf.id} value={shelf.id}>
                     {shelf.name}
@@ -262,7 +489,7 @@ export const LocationTransferSetupScreen: React.FC<
               />
             </div>
 
-            {/* Dropdown 03: Chọn Ô */}
+            {/* Dropdown 04: Chọn Ô */}
             <div className="relative">
               <Box
                 size={18}
@@ -282,7 +509,7 @@ export const LocationTransferSetupScreen: React.FC<
                     : 'border-[#E5E7EB] bg-[#F3F4F6] text-[#99A1AF] cursor-not-allowed'
                 }`}
               >
-                <option value="">Chọn Ô</option>
+                <option value="">Chọn Ô (tùy chọn)</option>
                 {bins.map((bin) => (
                   <option key={bin.id} value={bin.id}>
                     {bin.name}
@@ -296,10 +523,6 @@ export const LocationTransferSetupScreen: React.FC<
               />
             </div>
           </div>
-
-          <p className="text-[12px] leading-[16px] text-[#6A7282]">
-            Chọn từ cấu trúc phân cấp: Chi nhánh &gt; Phòng &gt; Kệ &gt; Ô
-          </p>
         </section>
 
         {/* SECTION 2: Quét Vị trí đích */}
@@ -310,7 +533,7 @@ export const LocationTransferSetupScreen: React.FC<
           <button
             type="button"
             onClick={handleOpenQrScanner}
-            className="w-full min-h-[40px] px-[16px] py-[8px] rounded-[8px] bg-[#155DFC] hover:bg-[#1447E6] text-white text-[14px] font-semibold flex items-center justify-center gap-[8px] transition-colors cursor-pointer"
+            className="w-full min-h-[42px] px-[16px] py-[8px] rounded-[10px] bg-[#155DFC] hover:bg-[#1447E6] text-white text-[14px] font-semibold flex items-center justify-center gap-[8px] transition-colors cursor-pointer"
           >
             <ScanLine size={18} aria-hidden="true" />
             <span>Quét Vị trí đích</span>
@@ -352,13 +575,19 @@ export const LocationTransferSetupScreen: React.FC<
                 className="shrink-0 mt-[1px] text-[#00A63E]"
                 aria-hidden="true"
               />
-              <span className="text-[13px] font-semibold leading-[19px] break-words">
-                Vị trí chọn: {destinationLocationPath}
-              </span>
+              <div className="min-w-0">
+                <p className="text-[11px] font-semibold uppercase tracking-wide text-[#008236]">
+                  Vị trí đích · Cấp{' '}
+                  {getP3ScopeLevelLabel(destinationScopeLevel ?? undefined)}
+                </p>
+                <p className="mt-[2px] text-[13px] font-semibold leading-[19px] break-words">
+                  {destinationLocationPath}
+                </p>
+              </div>
             </div>
           )}
 
-          {/* SECTION 4: Quét hàng loạt (Global Scan) */}
+          {/* Global Scan */}
           <div
             className={`space-y-[6px] transition-opacity ${
               hasValidDestination ? 'opacity-100' : 'opacity-45'
@@ -371,7 +600,7 @@ export const LocationTransferSetupScreen: React.FC<
               type="button"
               disabled={!hasValidDestination}
               onClick={handleStartGlobalScan}
-              className={`w-full min-h-[40px] px-[16px] py-[8px] rounded-[8px] text-white text-[14px] font-semibold flex items-center justify-center gap-[8px] transition-colors ${
+              className={`w-full min-h-[42px] px-[16px] py-[8px] rounded-[10px] text-white text-[14px] font-semibold flex items-center justify-center gap-[8px] transition-colors ${
                 hasValidDestination
                   ? 'bg-[#00A63E] hover:bg-[#008236] cursor-pointer'
                   : 'bg-[#00A63E] cursor-not-allowed'
@@ -384,171 +613,9 @@ export const LocationTransferSetupScreen: React.FC<
               Quét tất cả EPC, hệ thống sẽ nhóm theo SKU sau
             </p>
           </div>
-
-          {/* SECTION 5: Quét cụ thể (Local Scan) */}
-          <div
-            className={`pt-[6px] space-y-[10px] transition-opacity ${
-              hasValidDestination ? 'opacity-100' : 'opacity-45'
-            }`}
-          >
-            <div>
-              <h3 className="text-[14px] font-semibold leading-[20px] text-[#101828]">
-                Quét cụ thể
-              </h3>
-              <p className="mt-[2px] text-[12px] leading-[16px] text-[#6A7282]">
-                Nhấn SKU cụ thể để &ldquo;Quét theo SKU&rdquo; (Local Scan)
-              </p>
-            </div>
-
-            {!hasValidDestination ? (
-              /* Disabled illustrative rows per Figma 2458:3047 — strictly non-interactive */
-              <div
-                aria-disabled="true"
-                className="space-y-[8px] pointer-events-none select-none"
-              >
-                {ILLUSTRATIVE_DISABLED_SKUS.map((sampleCode) => (
-                  <div
-                    key={sampleCode}
-                    className="h-[56px] rounded-[10px] border border-[#E5E7EB] bg-white px-[14px] flex items-center justify-between"
-                  >
-                    <span className="text-[14px] font-semibold text-[#6A7282]">
-                      {sampleCode}
-                    </span>
-                    <span className="h-[32px] px-[14px] rounded-[8px] border border-[#00A63E]/40 text-[#00A63E]/70 text-[13px] font-semibold inline-flex items-center">
-                      Quét
-                    </span>
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <div className="space-y-[10px]">
-                {/* Searchable SKU Dropdown (Node 2458:4294) */}
-                <div className="relative">
-                  <Search
-                    size={18}
-                    className="pointer-events-none absolute left-[14px] top-1/2 -translate-y-1/2 text-[#6A7282]"
-                    aria-hidden="true"
-                  />
-                  <input
-                    ref={searchInputRef}
-                    type="text"
-                    value={skuSearchQuery}
-                    onFocus={() => setSkuDropdownOpen(true)}
-                    onChange={(e) => {
-                      setSkuSearchQuery(e.target.value);
-                      setSkuDropdownOpen(true);
-                    }}
-                    placeholder="Tìm và Thêm SKU"
-                    aria-label="Tìm và Thêm SKU"
-                    className="w-full h-[46px] pl-[42px] pr-[38px] rounded-[10px] border border-[#D1D5DC] bg-white text-[14px] text-[#101828] placeholder:text-[#6A7282] focus:outline-none focus:border-[#155DFC]"
-                  />
-                  <button
-                    type="button"
-                    aria-label={
-                      skuDropdownOpen
-                        ? 'Đóng danh sách SKU'
-                        : 'Mở danh sách SKU'
-                    }
-                    onClick={() => setSkuDropdownOpen((prev) => !prev)}
-                    className="absolute right-[6px] top-1/2 -translate-y-1/2 w-[34px] h-[34px] flex items-center justify-center text-[#6A7282] cursor-pointer"
-                  >
-                    <ChevronDown
-                      size={18}
-                      className={`transition-transform ${
-                        skuDropdownOpen ? 'rotate-180' : ''
-                      }`}
-                      aria-hidden="true"
-                    />
-                  </button>
-
-                  {skuDropdownOpen && (
-                    <div
-                      data-source-node-id="2458:4294"
-                      className="absolute left-0 right-0 top-[50px] z-30 max-h-[240px] overflow-y-auto rounded-[10px] border border-[#E5E7EB] bg-white shadow-lg"
-                    >
-                      {eligibleSkuOptions.length === 0 ? (
-                        <p className="px-[14px] py-[12px] text-[13px] text-[#6A7282] text-center">
-                          Không tìm thấy SKU RFID phù hợp.
-                        </p>
-                      ) : (
-                        eligibleSkuOptions.map((opt) => (
-                          <button
-                            key={opt.sku.id}
-                            type="button"
-                            onClick={() =>
-                              handleSelectSkuFromDropdown(opt.sku.id)
-                            }
-                            className="w-full min-h-[44px] px-[14px] py-[8px] border-b last:border-b-0 border-[#F3F4F6] hover:bg-[#F9FAFB] flex items-center justify-between gap-[8px] text-left cursor-pointer"
-                          >
-                            <div className="min-w-0">
-                              <p className="text-[14px] font-semibold text-[#101828] truncate">
-                                {opt.sku.code}
-                              </p>
-                              <p className="text-[12px] text-[#6A7282] truncate">
-                                {opt.sku.name}
-                              </p>
-                            </div>
-                            <span className="shrink-0 text-[12px] font-medium tabular-nums text-[#4A5565]">
-                              {opt.activeEpcCountInWarehouse} EPC
-                            </span>
-                          </button>
-                        ))
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                {/* Selected SKU Cards or Empty Prompt */}
-                {selectedSkus.length === 0 ? (
-                  <p className="py-[16px] px-[12px] text-[13px] leading-[19px] text-[#6A7282] text-center">
-                    Chưa có SKU nào được chọn. Sử dụng ô tìm kiếm để thêm SKU.
-                  </p>
-                ) : (
-                  <div className="space-y-[8px]">
-                    {selectedSkus.map((sku) => (
-                      <div
-                        key={sku.id}
-                        className="min-h-[64px] rounded-[10px] border border-[#E5E7EB] bg-white px-[14px] py-[10px] flex items-center justify-between gap-[10px]"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <p className="text-[14px] font-semibold text-[#101828] truncate">
-                            {sku.code}
-                          </p>
-                          <p className="text-[12px] text-[#6A7282] truncate">
-                            {sku.name}
-                          </p>
-                        </div>
-
-                        <div className="flex items-center gap-[8px] shrink-0">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              handleStartLocalScan(sku.id, sku.code)
-                            }
-                            className="h-[36px] px-[14px] rounded-[8px] border border-[#00A63E] bg-white hover:bg-[#F0FDF4] text-[#00A63E] text-[13px] font-semibold inline-flex items-center gap-[6px] transition-colors cursor-pointer"
-                          >
-                            <ScanLine size={15} aria-hidden="true" />
-                            <span>Quét</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => removeLocalScanSku(sku.id)}
-                            aria-label={`Bỏ chọn ${sku.code}`}
-                            className="w-[36px] h-[36px] rounded-[8px] flex items-center justify-center text-[#E7000B] hover:bg-[#FEF2F2] transition-colors cursor-pointer"
-                          >
-                            <X size={18} aria-hidden="true" />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
         </section>
 
-        {/* SECTION 6 (HUMAN_BA_P3_DESTINATION_RESULT_TABS_V1.0): Immediate 3-Tab EPC List upon Valid Destination Selection */}
+        {/* SECTION 4: Unified 3-Tab "Danh sách SKU cần chuyển" with Bulk SKU Management in Chưa quét */}
         {hasValidDestination && destinationLocationId && (
           <>
             <hr className="border-t border-[#E5E7EB]" />
@@ -567,35 +634,59 @@ export const LocationTransferSetupScreen: React.FC<
                 onNavigate(P3_ROUTE_PATHS.EPC_DETAIL);
               }}
               onStartLocalScan={handleStartLocalScan}
-              onRemoveLocalSku={removeLocalScanSku}
+              onRemoveLocalSku={handleRequestRemoveSingleSku}
+              allowLocalScan
+              allowBulkSkuManagement
+              onOpenAddSkuPicker={() => setSkuPickerOpen(true)}
+              selectedUnscannedSkuIds={selectedUnscannedSkuIds}
+              onToggleSelectUnscannedSku={handleToggleSelectUnscannedSku}
+              onToggleSelectAllUnscanned={handleToggleSelectAllUnscanned}
+              allowBulkInvalidRemoval
+              preservedExpectedSkuIds={localSelectedSkuIds}
+              onBulkRemoveInvalidEpcs={(epcCodes, impact) => {
+                removeInvalidEpcs(epcCodes);
+                showToast(
+                  formatInvalidSkuRemovalSuccessToast(
+                    impact.invalidEpcToDeleteCount,
+                    impact.retainedValidEpcCount
+                  )
+                );
+              }}
+              onInvalidBulkModalOpenChange={setInvalidBulkModalOpen}
+              sectionTitle="Danh sách SKU cần chuyển"
             />
-
-            {activeOperation && <div className="h-[72px]" aria-hidden="true" />}
           </>
         )}
       </main>
 
-      {hasValidDestination && destinationLocationId && activeOperation && (
-        <GlobalFloatingActionMenu
-          actions={[
-            {
-              id: 'p3-setup-continue',
-              label: `Tiếp tục hoàn thành chuyển (${grouping.totalValidEpcCount} EPC hợp lệ)`,
-              icon: <CheckCircle2 className="w-[18px] h-[18px]" />,
-              onClick: () => onNavigate(P3_ROUTE_PATHS.RESULTS),
-              variant: 'primary',
-            },
-          ]}
-          hidden={Boolean(pendingDestChange)}
-          ariaLabel="Thao tác chuyển vị trí"
-        />
-      )}
+      {/* Global Floating Action Menu */}
+      <GlobalFloatingActionMenu
+        actions={fabActions}
+        selectionBadgeCount={selectedBulkCount}
+        hidden={
+          skuPickerOpen ||
+          Boolean(pendingDestChange) ||
+          Boolean(pendingSkuRemoval) ||
+          Boolean(returnGuardKind) ||
+          invalidBulkModalOpen
+        }
+        ariaLabel="Thao tác chuyển vị trí"
+      />
 
-      {/* Confirm destination change if an uncompleted result set exists (Section XII) */}
+      {/* Multi-Select Snapshot-Scoped SKU Picker Modal */}
+      <LocationSkuPickerModal
+        open={skuPickerOpen}
+        snapshot={destinationSnapshot}
+        alreadyAddedSkuIds={alreadyAddedSkuIds}
+        onClose={() => setSkuPickerOpen(false)}
+        onConfirmAdd={handleConfirmAddSkus}
+      />
+
+      {/* Confirm Destination Change when Selected SKUs or Active Scans exist */}
       <TransferConfirmationDialog
         open={Boolean(pendingDestChange)}
         title="Đổi vị trí đích?"
-        description="Đổi vị trí đích sẽ xóa kết quả quét chuyển vị trí chưa hoàn thành hiện tại. Bạn có chắc muốn tiếp tục?"
+        description="Đổi vị trí đích sẽ xóa danh sách SKU đã chọn và kết quả quét chưa hoàn thành hiện tại. Bạn có chắc muốn tiếp tục?"
         confirmLabel="Đổi vị trí"
         cancelLabel="Giữ nguyên"
         confirmTone="danger"
@@ -607,10 +698,43 @@ export const LocationTransferSetupScreen: React.FC<
         }}
       />
 
+      {/* Confirm Bulk / Recorded SKU Removal */}
+      <TransferConfirmationDialog
+        open={Boolean(pendingSkuRemoval)}
+        title={`Xóa ${pendingSkuRemoval?.skuIds.length ?? 0} SKU đã chọn?`}
+        description={
+          pendingSkuRemoval?.hasRecordedEpcs
+            ? 'Một số SKU đã chọn có EPC đã ghi nhận trong phiên tạm này. Xác nhận xóa sẽ gỡ bỏ cả các EPC tạm liên quan (không ảnh hưởng dữ liệu gốc).'
+            : 'Các SKU đã chọn sẽ được gỡ khỏi danh sách SKU cần chuyển trong tab Chưa quét.'
+        }
+        confirmLabel="Xóa SKU"
+        cancelLabel="Hủy"
+        confirmTone="danger"
+        onCancel={() => setPendingSkuRemoval(null)}
+        onConfirm={handleConfirmPendingSkuRemoval}
+      />
+
+      {/* Return to List Guard Dialog */}
+      <ReturnToListGuardDialog
+        open={Boolean(returnGuardKind)}
+        kind={returnGuardKind}
+        canSaveDraft={false}
+        customTitle="Về danh sách Chuyển vị trí?"
+        customDescription="Kết quả quét chuyển vị trí hiện tại chưa được hoàn thành. Nếu quay về ngay bây giờ, dữ liệu quét tạm sẽ bị hủy."
+        discardAndReturnLabel="Rời đi & Về danh sách"
+        onStay={() => setReturnGuardKind(null)}
+        onDiscardAndReturn={() => {
+          setReturnGuardKind(null);
+          discardActiveOperation();
+          startNewLocationTransfer();
+          onNavigate(resolveModuleReturnDestination('P3'));
+        }}
+      />
+
       {toastMessage && (
         <div
           role="status"
-          className="fixed bottom-[24px] left-1/2 -translate-x-1/2 z-50 max-w-[380px] w-[calc(100%-32px)] bg-[#101828] text-white text-[13px] font-medium px-[16px] py-[12px] rounded-[12px] shadow-[0_8px_24px_rgba(16,24,40,0.28)] text-center"
+          className="fixed bottom-[90px] left-1/2 -translate-x-1/2 z-50 max-w-[380px] w-[calc(100%-32px)] bg-[#101828] text-white text-[13px] font-medium px-[16px] py-[12px] rounded-[12px] shadow-[0_8px_24px_rgba(16,24,40,0.28)] text-center"
         >
           {toastMessage}
         </div>

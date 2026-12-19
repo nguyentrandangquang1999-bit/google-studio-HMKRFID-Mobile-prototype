@@ -364,9 +364,9 @@ export function filterInboundTransfers(
  * - Derives expected EPC identities strictly from P1 `dispatchedEpcs`.
  * - Computes `missingCount = count(expectedEpcIds minus validReceivedEpcIds)` — never subtracts invalid scans.
  * - Exclusive primary tab precedence:
- *   1. INVALID_OR_MIXED (invalidCount > 0)
- *   2. UNSCANNED_OR_INCOMPLETE (invalidCount === 0 && missingCount > 0)
- *   3. VALID_COMPLETE (invalidCount === 0 && missingCount === 0 && expectedCount > 0)
+ *   1. INVALID_OR_MIXED (invalidCount > 0) -> tab "Không hợp lệ"
+ *   2. VALID_COMPLETE (invalidCount === 0 && validCount > 0) -> tab "Hợp lệ"
+ *   3. UNSCANNED_OR_INCOMPLETE (invalidCount === 0 && validCount === 0) -> tab "Chưa quét"
  */
 export function computeReceivingSkuGroups(
   dispatchedEpcs: DispatchedEpcHandoffItem[],
@@ -486,17 +486,17 @@ export function computeReceivingSkuGroups(
     const invalidCount = bucket.invalidRecordedEpcs.length;
     const missingCount = missingExpectedEpcIds.length;
 
-    if (expectedCount === 0 && invalidCount === 0) {
+    if (expectedCount === 0 && validCount === 0 && invalidCount === 0) {
       continue;
     }
 
     let classification: ReceivingSkuGroupClassification;
     if (invalidCount > 0) {
       classification = 'INVALID_OR_MIXED';
-    } else if (missingCount > 0) {
-      classification = 'UNSCANNED_OR_INCOMPLETE';
-    } else {
+    } else if (validCount > 0) {
       classification = 'VALID_COMPLETE';
+    } else {
+      classification = 'UNSCANNED_OR_INCOMPLETE';
     }
 
     const group: ReceivingSkuGroup = {

@@ -290,19 +290,6 @@ export function commitReceivingScanCaptureWithAutoFix(
     };
   }
 
-  if (evaluation.newInvalidObservations.length > 0) {
-    return {
-      success: false,
-      updatedReceipt: workingReceipt,
-      acceptedCount: 0,
-      newlyInvalidCount: 0,
-      autoFixedCount: 0,
-      errorCode: 'UNRESOLVED_SCANNER_INVALID_EPCS',
-      errorMessage:
-        'Vui lòng xóa các EPC không hợp lệ khỏi phiên quét trước khi Ghi nhận.',
-    };
-  }
-
   const targetLine = workingReceipt.receiptLines.find(
     (l) => l.packingListLineId === packingListLineId
   );
@@ -318,7 +305,7 @@ export function commitReceivingScanCaptureWithAutoFix(
     };
   }
 
-  // Build deduplicated candidate inputs for live authoritative revalidation at Ghi nhận (R21-F04)
+  // Build deduplicated candidate inputs for live authoritative revalidation & classification at Ghi nhận
   const priorAcceptedByCanonical = new Map(
     evaluation.newAcceptedCandidates.map((cand) => [
       canonicalizeReceivingEpcCode(cand.canonicalEpcCode),
@@ -371,6 +358,18 @@ export function commitReceivingScanCaptureWithAutoFix(
       seenCanonicals.add(canonical);
       revalidationItems.push({
         rawCode: lost.rawCode,
+        canonical,
+      });
+    }
+    for (const inv of evaluation.newInvalidObservations) {
+      const raw = inv.rawCode || inv.canonicalEpcCode;
+      const canonical = canonicalizeReceivingEpcCode(
+        inv.canonicalEpcCode || inv.rawCode
+      );
+      if (!canonical || seenCanonicals.has(canonical)) continue;
+      seenCanonicals.add(canonical);
+      revalidationItems.push({
+        rawCode: raw,
         canonical,
       });
     }
@@ -736,6 +735,66 @@ export function resolveInvalidObservationsInWorkingReceipt(
       resolvedCount += 1;
     }
   }
+  if (resolvedCount > 0) {
+    next.updatedAt = now;
+  }
+  return { receipt: next, resolvedCount };
+}
+
+/**
+ * PHASE 08 — REFINEMENT #16:
+ * Pure atomic multi-SKU working-state mutation: resolves/removes invalid EPC observations
+ * across multiple Packing List SKU lines in a single clone/update pass while preserving
+ * 100% of pendingAcceptedEpcs (valid EPCs) and Packing List expected lines.
+ */
+export function resolveInvalidObservationsAcrossLinesInWorkingReceipt(
+  receipt: SupplierReceivingDocument,
+  targets: ReadonlyArray<{
+    packingListLineId: string;
+    observationIds: readonly string[];
+  }>,
+  nowIso?: string
+): { receipt: SupplierReceivingDocument; resolvedCount: number } {
+  if (receipt.status !== SupplierReceivingStatus.DRAFT || targets.length === 0) {
+    return { receipt, resolvedCount: 0 };
+  }
+
+  const targetMap = new Map<string, Set<string>>();
+  for (const entry of targets) {
+    const lineId = entry.packingListLineId.trim();
+    if (!lineId) continue;
+    let set = targetMap.get(lineId);
+    if (!set) {
+      set = new Set<string>();
+      targetMap.set(lineId, set);
+    }
+    for (const rawObsId of entry.observationIds) {
+      const normalized = rawObsId.trim();
+      if (normalized) set.add(normalized);
+    }
+  }
+
+  if (targetMap.size === 0) {
+    return { receipt, resolvedCount: 0 };
+  }
+
+  const now = nowIso ?? new Date().toISOString();
+  const next = cloneReceivingDocument(receipt);
+  let resolvedCount = 0;
+
+  for (const line of next.receiptLines) {
+    const lineTargets = targetMap.get(line.packingListLineId);
+    if (!lineTargets || lineTargets.size === 0) continue;
+
+    for (const obs of line.pendingInvalidObservations) {
+      if (lineTargets.has(obs.observationId) && !obs.resolved) {
+        obs.resolved = true;
+        obs.resolvedAt = now;
+        resolvedCount += 1;
+      }
+    }
+  }
+
   if (resolvedCount > 0) {
     next.updatedAt = now;
   }

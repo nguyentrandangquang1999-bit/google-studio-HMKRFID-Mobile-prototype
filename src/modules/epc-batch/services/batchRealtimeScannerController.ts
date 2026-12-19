@@ -62,6 +62,10 @@ export interface BatchRealtimeScannerState {
   uncommittedInvalidObservations: SessionInvalidTagObservation[];
   failedPendingEvents: FailedPendingScanEvent[];
   coalescedDuplicateCount: number;
+  /** R2.7 (AC-10): Canonical EPCs explicitly removed/revoked in this session (suppressed from passive re-capture) */
+  suppressedEpcCodes: string[];
+  /** R2.7 (AC-10): Count of passive antenna reads suppressed for removed/revoked EPCs */
+  suppressedReadCount: number;
   pausedDueToError: string | null;
   finalized: boolean;
 }
@@ -95,6 +99,8 @@ export class BatchRealtimeScannerController {
   private uncommittedInvalidObservations: SessionInvalidTagObservation[] = [];
   private failedPendingEvents: FailedPendingScanEvent[] = [];
   private coalescedDuplicateCount = 0;
+  private readonly suppressedEpcCodes = new Set<string>();
+  private suppressedReadCount = 0;
   private pausedDueToError: string | null = null;
   private finalized = false;
   private disposed = false;
@@ -163,6 +169,8 @@ export class BatchRealtimeScannerController {
       uncommittedInvalidObservations: [...this.uncommittedInvalidObservations],
       failedPendingEvents: [...this.failedPendingEvents],
       coalescedDuplicateCount: this.coalescedDuplicateCount,
+      suppressedEpcCodes: Array.from(this.suppressedEpcCodes),
+      suppressedReadCount: this.suppressedReadCount,
       pausedDueToError: this.pausedDueToError,
       finalized: this.finalized,
     };
@@ -229,16 +237,48 @@ export class BatchRealtimeScannerController {
     );
     if (targetIds.size === 0) return 0;
 
-    const before = this.uncommittedInvalidObservations.length;
-    this.uncommittedInvalidObservations =
-      this.uncommittedInvalidObservations.filter(
-        (obs) => !targetIds.has(obs.observationId)
-      );
-    const removedCount = before - this.uncommittedInvalidObservations.length;
+    const remaining: SessionInvalidTagObservation[] = [];
+    let removedCount = 0;
+    for (const obs of this.uncommittedInvalidObservations) {
+      if (targetIds.has(obs.observationId)) {
+        removedCount += 1;
+        const canonical = normalizeCanonicalBatchEpc(obs.canonicalEpcCode || obs.rawCode);
+        if (canonical) {
+          this.suppressedEpcCodes.add(canonical);
+        }
+      } else {
+        remaining.push(obs);
+      }
+    }
+    this.uncommittedInvalidObservations = remaining;
     if (removedCount > 0) {
       this.emitState();
     }
     return removedCount;
+  }
+
+  /**
+   * R2.7 (AC-11): Deliberately releases suppressed EPCs in this session so the user
+   * can intentionally re-scan them without resurrecting deleted rows.
+   */
+  public allowRescanSuppressedEpcs(targetEpcs?: string[]): number {
+    if (this.suppressedEpcCodes.size === 0) return 0;
+    let released = 0;
+    if (!targetEpcs || targetEpcs.length === 0) {
+      released = this.suppressedEpcCodes.size;
+      this.suppressedEpcCodes.clear();
+    } else {
+      for (const code of targetEpcs) {
+        const canonical = normalizeCanonicalBatchEpc(code);
+        if (this.suppressedEpcCodes.delete(canonical)) {
+          released += 1;
+        }
+      }
+    }
+    if (released > 0) {
+      this.emitState();
+    }
+    return released;
   }
 
   /**
@@ -337,6 +377,14 @@ export class BatchRealtimeScannerController {
 
     if (res.success && res.revokedTagIds.length > 0) {
       const revokedSet = new Set(res.revokedTagIds);
+      for (const rec of this.confirmedValidResults) {
+        if (revokedSet.has(rec.tagId)) {
+          const canonical = normalizeCanonicalBatchEpc(rec.canonicalEpcCode);
+          if (canonical) {
+            this.suppressedEpcCodes.add(canonical);
+          }
+        }
+      }
       this.confirmedValidResults = this.confirmedValidResults.filter(
         (r) => !revokedSet.has(r.tagId)
       );
@@ -386,6 +434,18 @@ export class BatchRealtimeScannerController {
     rawValue: string,
     explicitLogicalDuplicate: boolean
   ): ConfirmBatchTagRealtimeResult {
+    // R2.7 (AC-10): Ignore passive physical re-reads of explicitly removed/revoked EPCs
+    // in this session until user triggers deliberate re-scan (`allowRescanSuppressedEpcs`).
+    const canonicalIncoming = normalizeCanonicalBatchEpc(rawValue);
+    if (canonicalIncoming && this.suppressedEpcCodes.has(canonicalIncoming)) {
+      this.suppressedReadCount += 1;
+      return {
+        success: true,
+        isValidTag: false,
+        coalescedRawDuplicate: true,
+      };
+    }
+
     const res = confirmBatchTagRealtime(this.repo, {
       batchId: this.batchId,
       activeWarehouseId: this.activeWarehouseId,

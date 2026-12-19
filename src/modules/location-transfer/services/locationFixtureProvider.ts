@@ -9,6 +9,7 @@ import {
   TrackingMode,
 } from '../../../domain/models/types';
 import { MockDomainRepository } from '../../../services/repositories/mockRepository';
+import { resolveP3DestinationScope } from './locationHierarchyService';
 
 /**
  * Deterministic hierarchical locations (Chi nhánh > Phòng > Kệ > Ô) for Kho A and Kho B.
@@ -486,6 +487,16 @@ export function buildP3ScanScenarios(
       .map((s) => s.id)
   );
 
+  const resolvedDest = resolveP3DestinationScope(
+    dataset,
+    activeWarehouseId,
+    destinationLocationId
+  );
+  const targetPhysicalLocationId =
+    resolvedDest.valid && resolvedDest.scope
+      ? resolvedDest.scope.targetPhysicalLocationId
+      : destinationLocationId;
+
   const activeInWh = dataset.epcs.filter(
     (e) =>
       e.warehouseId === activeWarehouseId &&
@@ -495,7 +506,7 @@ export function buildP3ScanScenarios(
   );
 
   const movableInWh = activeInWh.filter(
-    (e) => e.locationId !== destinationLocationId
+    (e) => e.locationId !== targetPhysicalLocationId
   );
 
   const soldInWh = dataset.epcs.filter(
@@ -514,7 +525,7 @@ export function buildP3ScanScenarios(
   );
 
   const alreadyAtDest = activeInWh.filter(
-    (e) => e.locationId === destinationLocationId
+    (e) => e.locationId === targetPhysicalLocationId
   );
 
   const unassignedEpcs = movableInWh.filter((e) => e.locationId === null);
@@ -673,3 +684,155 @@ export function buildP3ScanScenarios(
     },
   ];
 }
+
+/**
+ * Phase 08 Refinement #13 (REQ-05 — Local Scan SKU Scope Consistency):
+ * Dynamically derives Local Scan simulation scenarios strictly scoped to `selectedSkuId`.
+ * - NEVER emits EPCs belonging to any other SKU.
+ * - NEVER emits unknown/unregistered EPCs faked as belonging to `selectedSkuId`.
+ * - May emit valid movable EPCs and realistic invalid-state EPCs (SOLD, IN_TRANSIT,
+ *   ALREADY_AT_DESTINATION, wrong-warehouse) that genuinely belong to `selectedSkuId`.
+ */
+export function buildP3LocalScanScenarios(
+  dataset: SharedDomainDataset,
+  params: {
+    activeWarehouseId: string;
+    destinationLocationId: string;
+    selectedSkuId: string;
+  }
+): P3ScanScenarioDefinition[] {
+  const { activeWarehouseId, destinationLocationId, selectedSkuId } = params;
+  const sku = dataset.skus.find((s) => s.id === selectedSkuId);
+  const skuLabel = sku ? sku.code : selectedSkuId;
+
+  const resolvedDest = resolveP3DestinationScope(
+    dataset,
+    activeWarehouseId,
+    destinationLocationId
+  );
+  const targetPhysicalLocationId =
+    resolvedDest.valid && resolvedDest.scope
+      ? resolvedDest.scope.targetPhysicalLocationId
+      : destinationLocationId;
+
+  const allEpcsForSku = dataset.epcs.filter((e) => e.skuId === selectedSkuId);
+
+  const validMovableForSku = allEpcsForSku.filter(
+    (e) =>
+      e.warehouseId === activeWarehouseId &&
+      (e.lifecycleState === 'ACTIVE' || e.lifecycleState === 'RETURNED') &&
+      !e.activeTransferId &&
+      e.locationId !== targetPhysicalLocationId
+  );
+
+  const alreadyAtDestForSku = allEpcsForSku.filter(
+    (e) =>
+      e.warehouseId === activeWarehouseId &&
+      (e.lifecycleState === 'ACTIVE' || e.lifecycleState === 'RETURNED') &&
+      !e.activeTransferId &&
+      e.locationId === targetPhysicalLocationId
+  );
+
+  const soldForSku = allEpcsForSku.filter(
+    (e) => e.warehouseId === activeWarehouseId && e.lifecycleState === 'SOLD'
+  );
+
+  const inTransitForSku = allEpcsForSku.filter(
+    (e) => e.lifecycleState === 'IN_TRANSIT' || Boolean(e.activeTransferId)
+  );
+
+  const wrongWhForSku = allEpcsForSku.filter(
+    (e) =>
+      e.warehouseId !== null &&
+      e.warehouseId !== activeWarehouseId &&
+      e.lifecycleState === 'ACTIVE'
+  );
+
+  const invalidForSku = [
+    ...soldForSku,
+    ...alreadyAtDestForSku,
+    ...inTransitForSku,
+    ...wrongWhForSku,
+  ];
+
+  const uniqueOrdered = (list: string[]): string[] => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const c of list) {
+      const k = c.trim().toUpperCase();
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      out.push(c);
+    }
+    return out;
+  };
+
+  const primaryValidCodes = uniqueOrdered(
+    validMovableForSku.map((e) => e.epcCode)
+  );
+  const invalidCodes = uniqueOrdered(invalidForSku.map((e) => e.epcCode));
+
+  const mixedCodes = uniqueOrdered([
+    ...primaryValidCodes.slice(0, 3),
+    ...invalidCodes.slice(0, 2),
+  ]);
+
+  const scenarios: P3ScanScenarioDefinition[] = [
+    {
+      id: P3ScanScenarioId.P3_LOCAL_SKU_MATCH,
+      label: `Quét theo SKU ${skuLabel} (Hợp lệ)`,
+      description: `Chỉ phát sinh EPC hợp lệ thuộc đúng SKU ${skuLabel}.`,
+      initialBurst: primaryValidCodes.slice(0, 4),
+      resumeBurst: primaryValidCodes.slice(4, 8),
+    },
+  ];
+
+  if (invalidCodes.length > 0) {
+    scenarios.push({
+      id: P3ScanScenarioId.P3_DEFAULT_MIXED,
+      label: `Hỗn hợp SKU ${skuLabel} (Hợp lệ + Lỗi trạng thái)`,
+      description: `Chỉ phát sinh EPC của ${skuLabel}, gồm cả trạng thái hợp lệ và lỗi trạng thái/vị trí.`,
+      initialBurst: mixedCodes.slice(0, 4),
+      resumeBurst: mixedCodes.slice(4),
+    });
+  }
+
+  if (alreadyAtDestForSku.length > 0) {
+    scenarios.push({
+      id: P3ScanScenarioId.P3_ALREADY_AT_DESTINATION,
+      label: `${skuLabel} — Đã ở vị trí đích`,
+      description: `Chỉ phát sinh EPC của ${skuLabel} đang nằm sẵn tại vị trí đích.`,
+      initialBurst: uniqueOrdered(
+        alreadyAtDestForSku.slice(0, 3).map((e) => e.epcCode)
+      ),
+      resumeBurst: [],
+    });
+  }
+
+  if (soldForSku.length > 0) {
+    scenarios.push({
+      id: P3ScanScenarioId.P3_SOLD,
+      label: `${skuLabel} — EPC đã bán`,
+      description: `Chỉ phát sinh EPC trạng thái Đã bán thuộc ${skuLabel}.`,
+      initialBurst: uniqueOrdered(
+        soldForSku.slice(0, 3).map((e) => e.epcCode)
+      ),
+      resumeBurst: [],
+    });
+  }
+
+  if (primaryValidCodes.length > 0) {
+    const first = primaryValidCodes[0];
+    const second = primaryValidCodes[1];
+    scenarios.push({
+      id: P3ScanScenarioId.P3_DUPLICATE_SCAN,
+      label: `${skuLabel} — Quét trùng EPC`,
+      description: `Lặp lại EPC thuộc ${skuLabel} để kiểm chứng khử trùng.`,
+      initialBurst: second ? [first, first, second] : [first, first],
+      resumeBurst: [first],
+    });
+  }
+
+  return scenarios;
+}
+

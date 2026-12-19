@@ -1,13 +1,18 @@
 import React from 'react';
 import {
   TransferGoodsType,
+  TransferReceivingProgressStatus,
   TransferStatus,
 } from '../../../domain/models/transfer';
-import { formatDateTimeVi } from '../../transfer-out/services/transferSelectors';
+import {
+  formatDateTimeVi,
+  resolveTransferStatusMeta,
+} from '../../transfer-out/services/transferSelectors';
 
 export interface ReceivingDetailMetadataProps {
   status: TransferStatus;
   goodsType: TransferGoodsType;
+  receiptProgressStatus?: TransferReceivingProgressStatus | null;
   createdByName: string;
   createdAt: string | null;
   receivedByName: string | null;
@@ -15,87 +20,103 @@ export interface ReceivingDetailMetadataProps {
 }
 
 /**
- * Common Receiving Detail Metadata Section (Section XIII — Nodes 2458:806, 2458:1051,
- * 2682:2, 2682:134, 2682:355, 2458:2027, 2458:2506).
- * White two-column layout:
- * Row 1: Trạng thái | Loại
- * Row 2: Người tạo | Ngày tạo
- * Row 3: Người nhận | Thời gian nhận
+ * Unified Receiving Detail Information Card aligned with P1 TransferDocumentMetadata Visual Anchor
+ * (Phase 08 Refinement #10 — REQ-04).
+ * Layout:
+ * - Row 1: Trạng thái (left label) + Status Badge (right)
+ * - Row 2: Loại (left label) + RFID/Thường Badge (right)
+ * - Subtle divider
+ * - 2-column grid: Người tạo / Ngày tạo, Người nhận / Thời gian nhận
  */
 export const ReceivingDetailMetadata: React.FC<
   ReceivingDetailMetadataProps
 > = ({
   status,
   goodsType,
+  receiptProgressStatus,
   createdByName,
   createdAt,
   receivedByName,
   receivedAt,
 }) => {
-  const isCompleted = status === TransferStatus.COMPLETED;
   const isRfid = goodsType === TransferGoodsType.RFID;
+  const isSavedReceivingDraft =
+    status === TransferStatus.IN_TRANSIT &&
+    receiptProgressStatus === TransferReceivingProgressStatus.SAVED;
+
+  const baseStatusMeta = resolveTransferStatusMeta(status);
+  const statusLabel = isSavedReceivingDraft ? 'Tạm' : baseStatusMeta.label;
+  const statusBadgeClass = isSavedReceivingDraft
+    ? 'bg-[#FEF9C2] text-[#A65F00]'
+    : baseStatusMeta.badgeClass;
 
   return (
-    <section className="bg-white border-b border-[#E5E7EB] px-[16px] py-[14px]">
-      <div className="grid grid-cols-2 gap-x-[16px] gap-y-[12px]">
-        {/* Row 1: Trạng thái & Loại */}
-        <div>
-          <p className="text-[12px] text-[#6A7282]">Trạng thái</p>
-          <p
-            className={
-              isCompleted
-                ? 'mt-[3px] text-[14px] font-semibold text-[#008236]'
-                : 'mt-[3px] text-[14px] font-semibold text-[#155DFC]'
-            }
-          >
-            {isCompleted ? 'Hoàn thành' : 'Đang đi'}
-          </p>
-        </div>
+    <section
+      data-receiving-detail-metadata="unified-p1-anchor"
+      className="mx-[16px] mt-[14px] bg-white border border-[#E5E7EB] rounded-[14px] p-[14px] space-y-[10px]"
+    >
+      <div className="flex items-center justify-between gap-[8px]">
+        <span className="text-[13px] text-[#6A7282]">Trạng thái</span>
+        <span
+          data-receiving-status-badge="true"
+          className={`inline-flex items-center px-[10px] py-[2px] rounded-full text-[12px] font-semibold ${statusBadgeClass}`}
+        >
+          {statusLabel}
+        </span>
+      </div>
 
-        <div>
-          <p className="text-[12px] text-[#6A7282]">Loại</p>
-          <p className="mt-[3px] text-[14px] font-semibold text-[#101828]">
-            {isRfid ? 'RFID' : 'Thường'}
-          </p>
-        </div>
+      <div className="flex items-center justify-between gap-[8px]">
+        <span className="text-[13px] text-[#6A7282]">Loại</span>
+        <span
+          data-receiving-type-badge={isRfid ? 'RFID' : 'NON_RFID'}
+          className={
+            isRfid
+              ? 'inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#EFF6FF] text-[#155DFC] text-[12px] font-semibold'
+              : 'inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#F3E8FF] text-[#8200DB] text-[12px] font-semibold'
+          }
+        >
+          {isRfid ? 'RFID' : 'Thường'}
+        </span>
+      </div>
 
-        {/* Row 2: Người tạo & Ngày tạo */}
+      <div className="pt-[8px] border-t border-[#F3F4F6] grid grid-cols-2 gap-x-[12px] gap-y-[10px]">
         <div className="min-w-0">
-          <p className="text-[12px] text-[#6A7282]">Người tạo</p>
-          <p className="mt-[3px] text-[14px] font-medium text-[#101828] break-words">
+          <p className="text-[11px] font-medium text-[#6A7282]">Người tạo</p>
+          <p className="mt-[2px] text-[13px] font-medium text-[#101828] break-words">
             {createdByName}
           </p>
         </div>
 
         <div className="min-w-0">
-          <p className="text-[12px] text-[#6A7282]">Ngày tạo</p>
-          <p className="mt-[3px] text-[14px] text-[#101828] tabular-nums">
+          <p className="text-[11px] font-medium text-[#6A7282]">Ngày tạo</p>
+          <p className="mt-[2px] text-[13px] text-[#101828] tabular-nums">
             {formatDateTimeVi(createdAt)}
           </p>
         </div>
 
-        {/* Row 3: Người nhận & Thời gian nhận */}
         <div className="min-w-0">
-          <p className="text-[12px] text-[#6A7282]">Người nhận</p>
+          <p className="text-[11px] font-medium text-[#6A7282]">Người nhận</p>
           {receivedByName ? (
-            <p className="mt-[3px] text-[14px] font-medium text-[#101828] break-words">
+            <p className="mt-[2px] text-[13px] font-medium text-[#101828] break-words">
               {receivedByName}
             </p>
           ) : (
-            <p className="mt-[3px] text-[14px] italic text-[#99A1AF]">
+            <p className="mt-[2px] text-[13px] italic text-[#99A1AF]">
               (đang cập nhật)
             </p>
           )}
         </div>
 
         <div className="min-w-0">
-          <p className="text-[12px] text-[#6A7282]">Thời gian nhận</p>
+          <p className="text-[11px] font-medium text-[#6A7282]">
+            Thời gian nhận
+          </p>
           {receivedAt ? (
-            <p className="mt-[3px] text-[14px] text-[#101828] tabular-nums">
+            <p className="mt-[2px] text-[13px] text-[#101828] tabular-nums">
               {formatDateTimeVi(receivedAt)}
             </p>
           ) : (
-            <p className="mt-[3px] text-[14px] italic text-[#99A1AF]">
+            <p className="mt-[2px] text-[13px] italic text-[#99A1AF]">
               (đang cập nhật)
             </p>
           )}

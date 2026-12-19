@@ -3,7 +3,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
-import { ResolvedLocationHierarchy } from '../../../domain/models/locationTransfer';
+import { ResolvedP3DestinationScope } from '../../../domain/models/locationTransfer';
 import { ScannerMode } from '../../../services/scanner/scannerContracts';
 import { scanSimulationService } from '../../../services/scanner/scanSimulationService';
 import {
@@ -12,62 +12,59 @@ import {
 } from '../components/LocationDialogs';
 import { P3_ROUTE_PATHS } from '../p3Routes';
 import {
-  getSelectableLeafBinsForWarehouse,
-  validateQrCodeForDestination,
+  getP3ScopeLevelLabel,
+  getSelectableP3ScopesForWarehouse,
+  validateQrCodeForDestinationScope,
 } from '../services/locationHierarchyService';
 import { useLocationTransfer } from '../state/LocationTransferContext';
 
 /**
- * P3 QR Location Scanner Screen (Sections XIII–XVI — Nodes 2458:3165, 2458:3192, 2458:3221, 2458:3233).
- * - Uses shared ScanSimulationService (ScannerMode.QR).
- * - Renders neutral scanner viewport with black square + thin green frame + 4 green corner guides (no fake camera stock image).
- * - Validates QR against live shared Location entities; opens Success or Failure dialog without prematurely mutating destination.
+ * P3 QR Location Scanner Screen (Sections XIII–XVI + Refinement #13 REQ-01).
+ * - Supports scanning canonical QR codes at ANY level of the 4-level Location Tree
+ *   (Kho / Phòng / Kệ / Ô) within `activeWarehouse`.
+ * - Hydrates all 4 cascading dropdowns cleanly on confirmation via `applyConfirmedQrDestinationScope`.
  */
 export const LocationQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
   activeWarehouse,
   onNavigate,
   onBack,
 }) => {
-  const { dataset, applyConfirmedQrDestination } = useLocationTransfer();
+  const { dataset, applyConfirmedQrDestinationScope } = useLocationTransfer();
 
   const [pendingSuccess, setPendingSuccess] =
-    useState<ResolvedLocationHierarchy | null>(null);
+    useState<ResolvedP3DestinationScope | null>(null);
   const [failureReason, setFailureReason] = useState<string | null>(null);
   const [retryCount, setRetryCount] = useState(0);
   const [demoPanelOpen, setDemoPanelOpen] = useState(true);
   const [manualQrInput, setManualQrInput] = useState('');
-  const [selectedValidBinId, setSelectedValidBinId] = useState<string>('');
+  const [selectedValidScopeId, setSelectedValidScopeId] = useState<string>('');
 
   const sessionIdRef = useRef<string | null>(null);
 
-  const selectableBins = useMemo(
-    () => getSelectableLeafBinsForWarehouse(dataset, activeWarehouse.id),
+  const selectableScopes = useMemo(
+    () => getSelectableP3ScopesForWarehouse(dataset, activeWarehouse.id),
     [dataset, activeWarehouse.id]
   );
 
-  // Pick a default target bin (prefer Phòng 3 > Kệ 2 > Ô 2.1 to match Figma demo)
   useEffect(() => {
-    if (selectableBins.length === 0) return;
+    if (selectableScopes.length === 0) return;
     if (
-      selectedValidBinId &&
-      selectableBins.some((b) => b.location.id === selectedValidBinId)
+      selectedValidScopeId &&
+      selectableScopes.some((s) => s.scope.scopeId === selectedValidScopeId)
     ) {
       return;
     }
     const preferred =
-      selectableBins.find((b) => b.location.id.endsWith('R3-S2-B1')) ??
-      selectableBins[0];
-    setSelectedValidBinId(preferred.location.id);
-  }, [selectableBins, selectedValidBinId]);
+      selectableScopes.find((s) => s.scope.scopeId.endsWith('R3-S2-B1')) ??
+      selectableScopes[0];
+    setSelectedValidScopeId(preferred.scope.scopeId);
+  }, [selectableScopes, selectedValidScopeId]);
 
   const otherWarehouseQr = useMemo(() => {
-    const otherBin = dataset.locations.find(
-      (loc) =>
-        loc.warehouseId !== activeWarehouse.id &&
-        loc.locationType === 'BIN' &&
-        Boolean(loc.qrCode)
+    const otherLoc = dataset.locations.find(
+      (loc) => loc.warehouseId !== activeWarehouse.id && Boolean(loc.qrCode)
     );
-    return otherBin?.qrCode ?? 'QR-LOC-B-R3-S2-B1';
+    return otherLoc?.qrCode ?? 'QR-LOC-B-R3-S2-B1';
   }, [dataset.locations, activeWarehouse.id]);
 
   // Initialize shared QR scan session cleanly
@@ -109,14 +106,14 @@ export const LocationQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
       }
     }
 
-    const validation = validateQrCodeForDestination(
+    const validation = validateQrCodeForDestinationScope(
       dataset,
       rawQrCode,
       activeWarehouse.id,
       { controlledFailureReason }
     );
 
-    if (validation.valid && validation.hierarchy) {
+    if (validation.valid && validation.scope) {
       if (sessionIdRef.current) {
         const current = scanSimulationService.getSession(sessionIdRef.current);
         if (
@@ -128,7 +125,7 @@ export const LocationQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
         }
       }
       setFailureReason(null);
-      setPendingSuccess(validation.hierarchy);
+      setPendingSuccess(validation.scope);
     } else {
       setPendingSuccess(null);
       setFailureReason(validation.errorMessage ?? 'QR không hợp lệ.');
@@ -137,15 +134,15 @@ export const LocationQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
 
   const handleSimulateValidQr = () => {
     const target =
-      selectableBins.find((b) => b.location.id === selectedValidBinId) ??
-      selectableBins[0];
+      selectableScopes.find((s) => s.scope.scopeId === selectedValidScopeId) ??
+      selectableScopes[0];
     if (!target) return;
-    processScannedQr(target.location.qrCode ?? target.location.id);
+    processScannedQr(target.qrCode);
   };
 
   const handleConfirmSuccess = () => {
     if (!pendingSuccess) return;
-    applyConfirmedQrDestination(pendingSuccess);
+    applyConfirmedQrDestinationScope(pendingSuccess);
     setPendingSuccess(null);
     onNavigate(P3_ROUTE_PATHS.SETUP);
   };
@@ -189,11 +186,10 @@ export const LocationQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
           </div>
         </section>
 
-        {/* Scanner Viewport — Centered black square with thin green frame and 4 green corner guides */}
+        {/* Scanner Viewport */}
         <section className="px-[16px] py-[16px] bg-[#E5E7EB]/60 flex flex-col items-center justify-center">
           <div className="w-full max-w-[324px] aspect-square rounded-[12px] bg-[#0A0A0A] p-[28px] flex items-center justify-center relative">
             <div className="w-full h-full border border-[#00A63E]/60 relative flex flex-col items-center justify-center">
-              {/* Four Green Corner Guides */}
               <span className="absolute -top-[2px] -left-[2px] w-[28px] h-[28px] border-t-[4px] border-l-[4px] border-[#00A63E] rounded-tl-[4px]" />
               <span className="absolute -top-[2px] -right-[2px] w-[28px] h-[28px] border-t-[4px] border-r-[4px] border-[#00A63E] rounded-tr-[4px]" />
               <span className="absolute -bottom-[2px] -left-[2px] w-[28px] h-[28px] border-b-[4px] border-l-[4px] border-[#00A63E] rounded-bl-[4px]" />
@@ -209,11 +205,11 @@ export const LocationQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
           </div>
 
           <p className="mt-[12px] text-[12px] leading-[18px] text-[#4A5565] text-center">
-            Hướng camera vào QR code vị trí đích
+            Hướng camera vào QR code vị trí đích (Kho, Phòng, Kệ hoặc Ô)
           </p>
         </section>
 
-        {/* Compact Secondary Prototype QR Simulator Controls (Section XIII) */}
+        {/* Compact Secondary Prototype QR Simulator Controls */}
         <section className="px-[16px] py-[14px]">
           <div className="rounded-[12px] border border-[#E5E7EB] bg-white overflow-hidden">
             <button
@@ -233,20 +229,21 @@ export const LocationQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
               <div className="px-[12px] pb-[12px] pt-[4px] border-t border-[#F3F4F6] space-y-[10px]">
                 <div className="space-y-[6px]">
                   <label
-                    htmlFor="p3-qr-valid-bin-select"
+                    htmlFor="p3-qr-valid-scope-select"
                     className="block text-[12px] font-medium text-[#4A5565]"
                   >
-                    Chọn ô hợp lệ ({activeWarehouse.name}):
+                    Chọn vị trí hợp lệ ({activeWarehouse.name}):
                   </label>
                   <select
-                    id="p3-qr-valid-bin-select"
-                    value={selectedValidBinId}
-                    onChange={(e) => setSelectedValidBinId(e.target.value)}
+                    id="p3-qr-valid-scope-select"
+                    value={selectedValidScopeId}
+                    onChange={(e) => setSelectedValidScopeId(e.target.value)}
                     className="w-full h-[38px] px-[10px] rounded-[8px] border border-[#D1D5DC] bg-white text-[13px] text-[#101828]"
                   >
-                    {selectableBins.map((b) => (
-                      <option key={b.location.id} value={b.location.id}>
-                        {b.hierarchy.fullPath} ({b.location.qrCode})
+                    {selectableScopes.map(({ scope, qrCode }) => (
+                      <option key={scope.scopeId} value={scope.scopeId}>
+                        [{getP3ScopeLevelLabel(scope.scopeLevel)}]{' '}
+                        {scope.fullPath} ({qrCode})
                       </option>
                     ))}
                   </select>
@@ -293,7 +290,7 @@ export const LocationQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
                     type="text"
                     value={manualQrInput}
                     onChange={(e) => setManualQrInput(e.target.value)}
-                    placeholder="Nhập mã QR thủ công (vd: QR-LOC-A-R3-S2-B1)"
+                    placeholder="Nhập mã QR thủ công (vd: QR-LOC-A-R3)"
                     className="flex-1 min-w-0 h-[36px] px-[10px] rounded-[8px] border border-[#D1D5DC] text-[12px] text-[#101828]"
                   />
                   <button

@@ -1,42 +1,60 @@
 import {
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
   Loader2,
-  Pause,
-  Play,
-  ScanLine,
+  Trash2,
   X as CloseIcon,
 } from 'lucide-react';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
 import {
-  EpcCopyButton,
-  EpcInlineFeedbackToast,
-  EpcListSearchBar,
-  EpcSearchEmptyState,
-  EpcSequenceBadge,
   useEpcFeedbackToast,
   useEpcSearchState,
 } from '../../../components/shared/EpcListStandardControls';
-import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
+import {
+  GlobalFloatingActionItem,
+  GlobalFloatingActionMenu,
+} from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import {
+  createReturnToListFabAction,
+  ReturnToListGuardDialog,
+} from '../../../components/shared/ReturnToListControls';
+import {
+  RawScannerStatusCard,
+  RawScanningEpcListSection,
+} from '../../../components/shared/RawScanningEpcListSection';
+import {
+  evaluateReturnToListGuard,
+  ReturnToListDecisionMode,
+} from '../../../services/navigation/returnToListPolicy';
 import { StocktakeStatus } from '../../../domain/models/stocktake';
+import {
+  collectAllKnownDatasetEpcCodes,
+  ContinuousRfidScanStream,
+} from '../../../services/scanner/continuousRfidStream';
+import {
+  allowRescanSuppressedEpcs,
+  appendRawScanObservation,
+  createEmptyRawScanSessionBuffer,
+  extractRetainedEpcCodes,
+  normalizeRawScanEpc,
+  RawScanObservation,
+  RawScanSessionBufferState,
+  removeRawScanObservations,
+} from '../../../services/scanner/rawScanSessionUtils';
 import {
   ScannerMode,
   ScanSessionState,
 } from '../../../services/scanner/scannerContracts';
+import { selectAutomaticScanScenario } from '../../../services/scanner/autoScanSimulationService';
 import { scanSimulationService } from '../../../services/scanner/scanSimulationService';
-import {
-  formatEpcSequenceNumber,
-  normalizeEpcSearchQuery,
-} from '../../../services/utils/epcListUtils';
 import { TransferConfirmationDialog } from '../../transfer-out/components/TransferConfirmationDialog';
 import { ScannerQueueController } from '../../transfer-out/services/scannerQueueController';
 import { P5_ROUTE_PATHS } from '../p5Routes';
 import {
-  buildP5ScanScenarios,
+  buildP5AutomaticScanScenarios,
+  P5ScanScenarioDefinition,
   P5ScanScenarioId,
 } from '../services/stocktakeFixtureProvider';
 import {
@@ -45,18 +63,14 @@ import {
 } from '../services/stocktakeWorkflowService';
 import { useStocktake } from '../state/StocktakeContext';
 
-interface RawCapturedStocktakeEpc {
-  epcCode: string;
-  skuCode: string | null;
-  sequenceNumber: number;
-}
-
 /**
- * Stocktake Per-Location RFID Scanner Screen (Sections XX–XXIII — Sources 2459:449, 2459:498, 2459:591, 2459:686).
- * - Displays selected stocktake location panel, scan status, unique EPC counter, raw deduplicated EPC list.
- * - Supports all 14 dynamic deterministic P5 demo scenarios + manual EPC injection.
- * - Supports explicit zero-capture confirmation after an intentional start-and-pause scan (Section XXII).
- * - Triggers loading dialog "Đang xử lý... / Đang đối chiếu Snapshot và xử lý (sai vị trí/mất/sai kho)" on Ghi nhận.
+ * P5 Stocktake Per-Location RFID Scanner Screen (Phase 07 R2.7 Standardized)
+ * Sources: 2459:449, 2459:498, 2459:591, 2459:686.
+ * Authorities: HUMAN_BA_GLOBAL_RAW_SCANNING_UI_V1.0, HUMAN_BA_SCANNER_SINGLE_BULK_REMOVAL_V1.0.
+ * - Single unified Raw EPC List (NO Result Tabs during scanning).
+ * - Single & Bulk EPC removal with active-scan pause, removed EPC suppression, and deliberate re-scan.
+ * - Preserves Immutable Expected Snapshot: removing EPCs during scanning NEVER mutates snapshot
+ *   or auto-marks LOST; removing all EPCs requires explicit empty-scan confirmation (AC-14, AC-15).
  */
 export const StocktakeRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
   activeWarehouse,
@@ -82,33 +96,32 @@ export const StocktakeRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
 
   const scenarios = useMemo(() => {
     if (!activeDocument || !locationEntry) return [];
-    return buildP5ScanScenarios(dataset, {
+    return buildP5AutomaticScanScenarios(dataset, {
       activeWarehouseId: activeWarehouse.id,
       document: activeDocument,
       locationEntry,
     });
   }, [dataset, activeWarehouse.id, activeDocument, locationEntry]);
 
-  const [selectedScenarioId, setSelectedScenarioId] = useState<P5ScanScenarioId>(
-    P5ScanScenarioId.P5_ALL_EXPECTED
-  );
   const [scanState, setScanState] = useState<ScanSessionState>(
     ScanSessionState.IDLE
   );
   const [hasCompletedAttempt, setHasCompletedAttempt] = useState(false);
-  const [capturedEntries, setCapturedEntries] = useState<
-    RawCapturedStocktakeEpc[]
-  >([]);
-  const [rawCaptureCount, setRawCaptureCount] = useState<number>(0);
+  const [scanBuffer, setScanBuffer] = useState<RawScanSessionBufferState>(() =>
+    createEmptyRawScanSessionBuffer()
+  );
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [listModalOpen, setListModalOpen] = useState(false);
   const [analyzingLoading, setAnalyzingLoading] = useState<boolean>(false);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [zeroConfirmOpen, setZeroConfirmOpen] = useState<boolean>(false);
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState<boolean>(false);
+  const [returnGuardMode, setReturnGuardMode] =
+    useState<ReturnToListDecisionMode | null>(null);
   const [pendingDuplicateConflicts, setPendingDuplicateConflicts] = useState<
     StocktakeDuplicateConflictItem[]
   >([]);
-  const [demoPanelOpen, setDemoPanelOpen] = useState<boolean>(false);
-  const [manualEpcInput, setManualEpcInput] = useState<string>('');
   const {
     searchQuery,
     searchMode,
@@ -122,19 +135,13 @@ export const StocktakeRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
   const { feedback, showFeedback } = useEpcFeedbackToast();
 
   const sessionIdRef = useRef<string | null>(null);
+  const sessionScenarioRef = useRef<P5ScanScenarioDefinition | null>(null);
   const queueRef = useRef<ScannerQueueController | null>(null);
+  const continuousStreamRef = useRef<ContinuousRfidScanStream | null>(null);
+  const scanBufferRef = useRef<RawScanSessionBufferState>(scanBuffer);
+  scanBufferRef.current = scanBuffer;
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const analyzingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const rawCodesRef = useRef<string[]>([]);
-  const capturedMapRef = useRef<Map<string, RawCapturedStocktakeEpc>>(
-    new Map()
-  );
-  const seqRef = useRef<number>(0);
-
-  const activeScenario = useMemo(
-    () => scenarios.find((s) => s.id === selectedScenarioId) ?? scenarios[0],
-    [scenarios, selectedScenarioId]
-  );
 
   // Sync guard ref to active unrecorded captures in non-terminal states
   useEffect(() => {
@@ -142,9 +149,11 @@ export const StocktakeRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
       scanState === ScanSessionState.STOPPED ||
       scanState === ScanSessionState.CANCELLED;
     setHasPendingScanAttempt(
-      !isTerminal && (capturedEntries.length > 0 || scanState === ScanSessionState.SCANNING)
+      !isTerminal &&
+        (scanBuffer.observations.length > 0 ||
+          scanState === ScanSessionState.SCANNING)
     );
-  }, [capturedEntries.length, scanState, setHasPendingScanAttempt]);
+  }, [scanBuffer.observations.length, scanState, setHasPendingScanAttempt]);
 
   // Cleanup timers and non-terminal scan session on unmount
   useEffect(() => {
@@ -172,23 +181,14 @@ export const StocktakeRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
     };
   }, [setHasPendingScanAttempt]);
 
-  const stopTimer = () => {
+  const stopTimer = useCallback(() => {
     if (timerRef.current) {
       clearInterval(timerRef.current);
       timerRef.current = null;
     }
-  };
+  }, []);
 
-  const lookupKnownSkuCode = (epcCode: string): string | null => {
-    const found = dataset.epcs.find(
-      (e) => e.epcCode.trim().toUpperCase() === epcCode.trim().toUpperCase()
-    );
-    if (!found) return null;
-    const sku = dataset.skus.find((s) => s.id === found.skuId);
-    return sku?.code ?? null;
-  };
-
-  const ingestRawEpcCode = (rawCode: string) => {
+  const ingestRawEpcCode = useCallback((rawCode: string) => {
     const trimmed = rawCode.trim();
     if (!trimmed) return;
     if (sessionIdRef.current) {
@@ -201,49 +201,132 @@ export const StocktakeRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
       }
     }
 
-    rawCodesRef.current.push(trimmed);
-    setRawCaptureCount(rawCodesRef.current.length);
+    setScanBuffer((prev) =>
+      appendRawScanObservation(
+        prev,
+        {
+          epcCode: trimmed,
+          skuCode: null,
+          skuName: null,
+          statusTone: 'neutral',
+        },
+        { deduplicateByEpc: true, newestFirst: true }
+      ).state
+    );
+  }, []);
 
-    const key = trimmed.toUpperCase();
-    if (!capturedMapRef.current.has(key)) {
-      seqRef.current += 1;
-      const entry: RawCapturedStocktakeEpc = {
-        epcCode: trimmed,
-        skuCode: lookupKnownSkuCode(trimmed),
-        sequenceNumber: seqRef.current,
-      };
-      capturedMapRef.current.set(key, entry);
-      setCapturedEntries((prev) => [entry, ...prev]);
+  const drainQueueTick = useCallback(() => {
+    if (!sessionIdRef.current) {
+      stopTimer();
+      return;
     }
-  };
+    const current = scanSimulationService.getSession(sessionIdRef.current);
+    if (!current || current.state !== ScanSessionState.SCANNING) {
+      stopTimer();
+      return;
+    }
 
-  const drainQueueTick = () => {
     const queue = queueRef.current;
-    if (!queue) {
-      stopTimer();
-      return;
+    if (
+      queue &&
+      !queue.hasNextInActiveWave() &&
+      queue.getRemainingTotal() > 0
+    ) {
+      queue.resume();
     }
-    const nextCode = queue.takeNext();
-    if (!nextCode) {
-      stopTimer();
-      if (sessionIdRef.current) {
-        const current = scanSimulationService.getSession(sessionIdRef.current);
-        if (current && current.state === ScanSessionState.SCANNING) {
-          scanSimulationService.pause(sessionIdRef.current);
-          queue.pause();
-          setScanState(ScanSessionState.PAUSED);
-          setHasCompletedAttempt(true);
-        }
+
+    let nextCode = queue ? queue.takeNext() : null;
+    if (!nextCode && continuousStreamRef.current) {
+      const excluded = new Set<string>();
+      for (const obs of scanBufferRef.current.observations) {
+        excluded.add(normalizeRawScanEpc(obs.epcCode));
       }
-      return;
+      for (const sup of scanBufferRef.current.suppressedEpcCodes) {
+        excluded.add(normalizeRawScanEpc(sup));
+      }
+      const priorRecordedCodes =
+        locationEntry?.draftWorkingResult?.rawObservedEpcCodes ??
+        locationEntry?.confirmedResult?.rawObservedEpcCodes ??
+        [];
+      for (const recCode of priorRecordedCodes) {
+        excluded.add(normalizeRawScanEpc(recCode));
+      }
+      nextCode = continuousStreamRef.current.nextCode(excluded);
     }
-    ingestRawEpcCode(nextCode);
-  };
+
+    if (nextCode) {
+      ingestRawEpcCode(nextCode);
+    }
+  }, [
+    ingestRawEpcCode,
+    locationEntry?.confirmedResult?.rawObservedEpcCodes,
+    locationEntry?.draftWorkingResult?.rawObservedEpcCodes,
+    stopTimer,
+  ]);
 
   const handleStartScan = () => {
-    if (!activeScenario || !locationEntry || !activeDocument) return;
+    if (!locationEntry || !activeDocument) return;
     stopTimer();
     setAnalysisError(null);
+
+    // REQ-01: Exclude artificial QC failure-injection & empty presets during automatic simulation
+    const chosen =
+      selectAutomaticScanScenario(scenarios, {
+        moduleKey: 'P5_STOCKTAKE_RFID',
+        excludeIds: [
+          P5ScanScenarioId.P5_ANALYSIS_FAILURE,
+          P5ScanScenarioId.P5_EMPTY_LOCATION,
+        ],
+        hasObservations: (sc) =>
+          sc.initialBurst.length > 0 || sc.resumeBurst.length > 0,
+      }) ??
+      scenarios.find((s) => !s.injectAnalysisFailure) ??
+      scenarios[0] ??
+      null;
+
+    sessionScenarioRef.current = chosen;
+
+    const priorRecordedSet = new Set<string>(
+      (
+        locationEntry.draftWorkingResult?.rawObservedEpcCodes ??
+        locationEntry.confirmedResult?.rawObservedEpcCodes ??
+        []
+      ).map((c) => normalizeRawScanEpc(c))
+    );
+
+    const freshInitialBurst = (chosen ? chosen.initialBurst : []).filter(
+      (code) => !priorRecordedSet.has(normalizeRawScanEpc(code))
+    );
+    const freshResumeBurst = (chosen ? chosen.resumeBurst : []).filter(
+      (code) => !priorRecordedSet.has(normalizeRawScanEpc(code))
+    );
+
+    const allKnownCodes = collectAllKnownDatasetEpcCodes(dataset);
+    const snapshotCodes = (locationEntry.expectedEpcs ?? [])
+      .map((e) => e.epcCode)
+      .filter((code) => !priorRecordedSet.has(normalizeRawScanEpc(code)));
+    const unrecordedWarehouseCodes = dataset.epcs
+      .filter(
+        (e) =>
+          e.warehouseId === activeWarehouse.id &&
+          !priorRecordedSet.has(normalizeRawScanEpc(e.epcCode))
+      )
+      .map((e) => e.epcCode);
+
+    continuousStreamRef.current = new ContinuousRfidScanStream({
+      seedCodes: [
+        ...freshInitialBurst,
+        ...freshResumeBurst,
+        ...snapshotCodes,
+        ...unrecordedWarehouseCodes,
+        ...scenarios
+          .filter((s) => !s.injectAnalysisFailure)
+          .flatMap((sc) => [...sc.initialBurst, ...sc.resumeBurst]),
+      ],
+      fallbackDatasetCodes: allKnownCodes,
+      knownCodes: allKnownCodes,
+      modulePrefix: 'P5',
+    });
 
     const session = scanSimulationService.createSession({
       moduleId: 'P5',
@@ -255,35 +338,18 @@ export const StocktakeRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
     scanSimulationService.start(session.sessionId);
 
     const queue = new ScannerQueueController(
-      activeScenario.initialBurst,
-      activeScenario.resumeBurst
+      freshInitialBurst,
+      freshResumeBurst
     );
     queue.start();
     queueRef.current = queue;
 
     setScanState(ScanSessionState.SCANNING);
-
-    if (activeScenario.initialBurst.length > 0) {
-      drainQueueTick();
-      timerRef.current = setInterval(drainQueueTick, 220);
-    } else {
-      // Intentional empty-location scan completes cleanly into PAUSED so user can confirm 0 EPC
-      timerRef.current = setInterval(() => {
-        stopTimer();
-        if (sessionIdRef.current) {
-          const current = scanSimulationService.getSession(sessionIdRef.current);
-          if (current && current.state === ScanSessionState.SCANNING) {
-            scanSimulationService.pause(sessionIdRef.current);
-            queue.pause();
-            setScanState(ScanSessionState.PAUSED);
-            setHasCompletedAttempt(true);
-          }
-        }
-      }, 450);
-    }
+    drainQueueTick();
+    timerRef.current = setInterval(drainQueueTick, 220);
   };
 
-  const handlePauseScan = () => {
+  const handlePauseScan = useCallback(() => {
     stopTimer();
     if (sessionIdRef.current) {
       const current = scanSimulationService.getSession(sessionIdRef.current);
@@ -294,59 +360,64 @@ export const StocktakeRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
     queueRef.current?.pause();
     setScanState(ScanSessionState.PAUSED);
     setHasCompletedAttempt(true);
-  };
+  }, [stopTimer]);
 
   const handleResumeScan = () => {
-    if (!sessionIdRef.current || !queueRef.current) return;
+    if (!sessionIdRef.current) return;
     const current = scanSimulationService.getSession(sessionIdRef.current);
     if (!current || current.state !== ScanSessionState.PAUSED) return;
 
+    stopTimer();
     setAnalysisError(null);
-    scanSimulationService.resume(sessionIdRef.current);
-    queueRef.current.resume();
-    setScanState(ScanSessionState.SCANNING);
+    if (!continuousStreamRef.current) {
+      const allKnownCodes = collectAllKnownDatasetEpcCodes(dataset);
+      continuousStreamRef.current = new ContinuousRfidScanStream({
+        seedCodes: scenarios
+          .filter((s) => !s.injectAnalysisFailure)
+          .flatMap((sc) => [...sc.initialBurst, ...sc.resumeBurst]),
+        fallbackDatasetCodes: allKnownCodes,
+        knownCodes: allKnownCodes,
+        modulePrefix: 'P5',
+      });
+    }
 
-    if (queueRef.current.getRemainingTotal() > 0) {
-      drainQueueTick();
-      timerRef.current = setInterval(drainQueueTick, 220);
+    scanSimulationService.resume(sessionIdRef.current);
+    if (queueRef.current && queueRef.current.getRemainingTotal() > 0) {
+      queueRef.current.resume();
+    }
+    setScanState(ScanSessionState.SCANNING);
+    drainQueueTick();
+    timerRef.current = setInterval(drainQueueTick, 220);
+  };
+
+  const handlePrimaryScanToggle = () => {
+    if (scanState === ScanSessionState.SCANNING) {
+      handlePauseScan();
+    } else if (scanState === ScanSessionState.PAUSED) {
+      handleResumeScan();
+    } else {
+      handleStartScan();
     }
   };
 
-  const handleManualInject = (e: React.FormEvent) => {
-    e.preventDefault();
-    const code = manualEpcInput.trim();
-    if (!code || !activeDocument || !locationEntry) return;
-    setAnalysisError(null);
+  const handleConfirmRemoveSingle = (obs: RawScanObservation) => {
+    setScanBuffer((prev) =>
+      removeRawScanObservations(prev, [obs.observationId]).state
+    );
+    return { ok: true, message: 'Đã xóa EPC khỏi phiên quét.' };
+  };
 
-    if (
-      scanState === ScanSessionState.IDLE ||
-      scanState === ScanSessionState.STOPPED ||
-      scanState === ScanSessionState.CANCELLED
-    ) {
-      const session = scanSimulationService.createSession({
-        moduleId: 'P5',
-        mode: ScannerMode.RFID,
-        warehouseId: activeWarehouse.id,
-        documentContextId: `${activeDocument.id}:${locationEntry.locationId}`,
-      });
-      sessionIdRef.current = session.sessionId;
-      scanSimulationService.start(session.sessionId);
-      queueRef.current = new ScannerQueueController([], []);
-      queueRef.current.start();
-      ingestRawEpcCode(code);
-      scanSimulationService.pause(session.sessionId);
-      queueRef.current.pause();
-      setScanState(ScanSessionState.PAUSED);
-      setHasCompletedAttempt(true);
-    } else if (scanState === ScanSessionState.SCANNING) {
-      ingestRawEpcCode(code);
-    } else if (scanState === ScanSessionState.PAUSED && sessionIdRef.current) {
-      scanSimulationService.resume(sessionIdRef.current);
-      ingestRawEpcCode(code);
-      scanSimulationService.pause(sessionIdRef.current);
-      setHasCompletedAttempt(true);
-    }
-    setManualEpcInput('');
+  const handleConfirmRemoveBulk = (items: RawScanObservation[]) => {
+    const ids = items.map((i) => i.observationId);
+    setScanBuffer((prev) => removeRawScanObservations(prev, ids).state);
+    return {
+      ok: true,
+      message: `Đã loại bỏ ${items.length} EPC khỏi phiên quét.`,
+    };
+  };
+
+  const handleAllowRescanSuppressed = () => {
+    setScanBuffer((prev) => allowRescanSuppressedEpcs(prev).state);
   };
 
   const executeRecordAndAnalyze = (
@@ -357,8 +428,8 @@ export const StocktakeRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
     setAnalysisError(null);
     setAnalyzingLoading(true);
 
-    const codesSnapshot = [...rawCodesRef.current];
-    const shouldInjectFailure = Boolean(activeScenario?.injectAnalysisFailure);
+    // AC-12 / AC-14: Pass strictly retained observations (excluding all removed EPCs)
+    const codesSnapshot = extractRetainedEpcCodes(scanBuffer.observations);
 
     analyzingTimerRef.current = setTimeout(() => {
       analyzingTimerRef.current = null;
@@ -366,7 +437,7 @@ export const StocktakeRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
         rawEpcCodes: codesSnapshot,
         isZeroCaptureConfirmed,
         duplicateResolution,
-        injectFailure: shouldInjectFailure,
+        injectFailure: false,
       });
       setAnalyzingLoading(false);
 
@@ -376,20 +447,14 @@ export const StocktakeRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
       }
 
       if (!res.success) {
-        // Preserve captured scanner data & stay on Scanner for retry (Section XXIII)
         setAnalysisError(
           res.errorMessage ?? 'Ghi nhận & Phân tích thất bại. Vui lòng thử lại.'
         );
-        if (shouldInjectFailure) {
-          // Reset scenario selector off failure mode so immediate retry succeeds cleanly
-          setSelectedScenarioId(P5ScanScenarioId.P5_ALL_EXPECTED);
-        }
         return;
       }
 
       setPendingDuplicateConflicts([]);
 
-      // Transition scanner session cleanly to STOPPED and clear guard synchronously before navigating
       if (sessionIdRef.current) {
         const current = scanSimulationService.getSession(sessionIdRef.current);
         if (
@@ -401,9 +466,8 @@ export const StocktakeRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
         }
       }
       setScanState(ScanSessionState.STOPPED);
-      rawCodesRef.current = [];
-      capturedMapRef.current.clear();
-      setCapturedEntries([]);
+      setScanBuffer(createEmptyRawScanSessionBuffer());
+      setSelectedIds(new Set());
       setHasPendingScanAttempt(false);
       onNavigate(P5_ROUTE_PATHS.RESULTS);
     }, 400);
@@ -411,7 +475,8 @@ export const StocktakeRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
 
   const handleRecordClick = () => {
     if (analyzingLoading || scanState === ScanSessionState.SCANNING) return;
-    if (capturedEntries.length === 0) {
+    // AC-15: If all EPCs were removed during scanning, require explicit empty-scan confirmation
+    if (scanBuffer.observations.length === 0) {
       if (!hasCompletedAttempt) return;
       setZeroConfirmOpen(true);
       return;
@@ -421,7 +486,7 @@ export const StocktakeRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
 
   const handleRequestCancel = () => {
     if (scanState === ScanSessionState.SCANNING || analyzingLoading) return;
-    if (capturedEntries.length === 0) {
+    if (scanBuffer.observations.length === 0) {
       stopTimer();
       if (sessionIdRef.current) {
         const current = scanSimulationService.getSession(sessionIdRef.current);
@@ -454,13 +519,54 @@ export const StocktakeRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
         scanSimulationService.cancel(sessionIdRef.current);
       }
     }
-    rawCodesRef.current = [];
-    capturedMapRef.current.clear();
-    setCapturedEntries([]);
+    setScanBuffer(createEmptyRawScanSessionBuffer());
+    setSelectedIds(new Set());
     setScanState(ScanSessionState.CANCELLED);
     setHasPendingScanAttempt(false);
     showToast('Đã hủy phiên quét hiện tại.');
     onNavigate(P5_ROUTE_PATHS.DETAIL);
+  };
+
+  const executeCleanReturnToList = () => {
+    setReturnGuardMode(null);
+    stopTimer();
+    if (sessionIdRef.current) {
+      const current = scanSimulationService.getSession(sessionIdRef.current);
+      if (
+        current &&
+        current.state !== ScanSessionState.STOPPED &&
+        current.state !== ScanSessionState.CANCELLED
+      ) {
+        scanSimulationService.cancel(sessionIdRef.current);
+      }
+    }
+    setScanBuffer(createEmptyRawScanSessionBuffer());
+    setSelectedIds(new Set());
+    setScanState(ScanSessionState.CANCELLED);
+    setHasPendingScanAttempt(false);
+    onNavigate(P5_ROUTE_PATHS.LIST);
+  };
+
+  const handleRequestReturnToList = () => {
+    if (analyzingLoading) return;
+    const hasUnrecorded =
+      scanBuffer.observations.length > 0 ||
+      scanState === ScanSessionState.SCANNING;
+    if (scanState === ScanSessionState.SCANNING) {
+      handlePauseScan();
+    }
+    const decision = evaluateReturnToListGuard({
+      isActiveScanner: true,
+      hasUnrecordedScanData: hasUnrecorded,
+      isDraft: true,
+      isPersistedDraft: true,
+      isDirty: false,
+    });
+    if (decision.mode === 'DIRECT') {
+      executeCleanReturnToList();
+      return;
+    }
+    setReturnGuardMode(decision.mode);
   };
 
   // Guard: requires DRAFT document + valid selected location
@@ -498,7 +604,8 @@ export const StocktakeRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
 
   const isScanning = scanState === ScanSessionState.SCANNING;
   const isPaused = scanState === ScanSessionState.PAUSED;
-  const uniqueCount = capturedEntries.length;
+  const uniqueCount = scanBuffer.observations.length;
+  const selectedCount = selectedIds.size;
   const canRecord =
     !isScanning &&
     !analyzingLoading &&
@@ -511,6 +618,56 @@ export const StocktakeRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
       ? '2459:591'
       : '2459:449';
 
+  const dedupedCount = Math.max(
+    0,
+    scanBuffer.rawPhysicalReadCount -
+      uniqueCount -
+      scanBuffer.suppressedReadCount
+  );
+
+  const fabActions: GlobalFloatingActionItem[] = [
+    ...(selectedCount > 0
+      ? [
+          {
+            id: 'p5-scan-bulk-delete',
+            label: `Xóa đã chọn (${selectedCount})`,
+            icon: <Trash2 className="w-[17px] h-[17px]" />,
+            onClick: () => setBulkDeleteOpen(true),
+            tone: 'danger' as const,
+            disabled: analyzingLoading,
+          } satisfies GlobalFloatingActionItem,
+        ]
+      : []),
+    {
+      id: 'p5-scan-record',
+      label:
+        uniqueCount > 0
+          ? `Ghi nhận (${uniqueCount} EPC)`
+          : 'Ghi nhận & Phân tích',
+      icon: <CheckCircle2 className="w-[17px] h-[17px]" />,
+      onClick: handleRecordClick,
+      variant: 'primary',
+      disabled: !canRecord,
+      disabledReason: !canRecord
+        ? scanState === ScanSessionState.SCANNING
+          ? 'Vui lòng dừng quét trước khi ghi nhận'
+          : 'Bắt đầu và dừng quét trước khi ghi nhận'
+        : undefined,
+    },
+    {
+      id: 'p5-scan-cancel',
+      label: 'Hủy',
+      icon: <CloseIcon className="w-[17px] h-[17px]" />,
+      onClick: handleRequestCancel,
+      variant: 'secondary',
+      disabled: !canCancel,
+    },
+    createReturnToListFabAction(handleRequestReturnToList, {
+      id: 'p5-scan-return-to-list',
+      disabled: analyzingLoading,
+    }),
+  ];
+
   return (
     <MobileAppShell screenId="P5-RFID-SCANNER" sourceNodeId={sourceNodeId}>
       <AppHeader
@@ -521,7 +678,7 @@ export const StocktakeRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
         sourceReference={sourceNodeId}
       />
 
-      <main className="flex-1 bg-[#F9FAFB] px-[16px] py-[16px] pb-[152px] space-y-[14px]">
+      <main className="flex-1 flex flex-col min-h-0 bg-[#F9FAFB] px-[16px] pt-[12px] pb-[calc(12px+env(safe-area-inset-bottom,0px))] gap-[12px]">
         {/* Light Blue Selected Stocktake Location Panel */}
         <section className="rounded-[12px] border border-[#BEDBFF] bg-[#EFF6FF] px-[14px] py-[12px]">
           <p className="text-[12px] font-medium text-[#1447E6]">
@@ -532,296 +689,73 @@ export const StocktakeRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
           </p>
         </section>
 
-        {/* Trạng thái quét */}
-        <section className="space-y-[8px]">
-          <h2 className="text-[14px] font-semibold text-[#101828]">
-            Trạng thái quét
-          </h2>
-          <div className="min-h-[42px] px-[14px] py-[8px] rounded-[8px] border border-[#E5E7EB] bg-white flex items-center gap-[8px]">
-            {isScanning ? (
-              <>
-                <Loader2
-                  size={16}
-                  className="text-[#155DFC] animate-spin shrink-0"
-                  aria-hidden="true"
-                />
-                <span className="text-[14px] font-medium text-[#155DFC]">
-                  Đang quét...
-                </span>
-              </>
-            ) : isPaused ? (
-              <>
-                <span
-                  className="w-[8px] h-[8px] rounded-full bg-[#894B00] shrink-0"
-                  aria-hidden="true"
-                />
-                <span className="text-[14px] font-medium text-[#894B00]">
-                  Đã dừng quét
-                </span>
-              </>
-            ) : (
-              <>
-                <span
-                  className="w-[8px] h-[8px] rounded-full bg-[#00A63E] shrink-0"
-                  aria-hidden="true"
-                />
-                <span className="text-[14px] font-medium text-[#00A63E]">
-                  Sẵn sàng quét
-                </span>
-              </>
-            )}
-          </div>
-        </section>
-
-        {/* Counter Card */}
-        <section className="rounded-[14px] border border-[#E5E7EB] bg-white p-[16px] flex flex-col items-center text-center">
-          <p className="text-[32px] font-bold leading-[38px] tabular-nums text-[#155DFC]">
-            {uniqueCount}
-          </p>
-          <p className="mt-[4px] text-[13px] text-[#6A7282]">EPC đã quét</p>
-          {rawCaptureCount > uniqueCount && (
-            <p className="mt-[2px] text-[11px] text-[#6A7282] tabular-nums">
-              Đã khử trùng {rawCaptureCount - uniqueCount} lượt quét lặp
-            </p>
-          )}
-        </section>
-
-        {/* Analysis Error Banner (Preserves Captured Data for Retry) */}
-        {analysisError && (
-          <div
-            role="alert"
-            className="rounded-[10px] border border-[#FFC9C9] bg-[#FEF2F2] px-[12px] py-[10px] text-[13px] font-medium text-[#C10007]"
-          >
-            {analysisError}
-          </div>
-        )}
-
-        {/* Primary Scan Control Button */}
-        <div>
-          {(scanState === ScanSessionState.IDLE ||
-            scanState === ScanSessionState.STOPPED ||
-            scanState === ScanSessionState.CANCELLED) && (
-            <button
-              type="button"
-              onClick={handleStartScan}
-              className="w-full min-h-[42px] px-[16px] py-[8px] rounded-[8px] bg-[#00A63E] hover:bg-[#008236] text-white text-[14px] font-semibold flex items-center justify-center gap-[8px] transition-colors cursor-pointer"
-            >
-              <Play size={16} aria-hidden="true" />
-              <span>Bắt đầu Quét</span>
-            </button>
-          )}
-
-          {isScanning && (
-            <button
-              type="button"
-              onClick={handlePauseScan}
-              className="w-full min-h-[42px] px-[16px] py-[8px] rounded-[8px] bg-[#894B00] hover:bg-[#6E3C00] text-white text-[14px] font-semibold flex items-center justify-center gap-[8px] transition-colors cursor-pointer"
-            >
-              <Pause size={16} aria-hidden="true" />
-              <span>Dừng Quét</span>
-            </button>
-          )}
-
-          {isPaused && (
-            <button
-              type="button"
-              onClick={handleResumeScan}
-              className="w-full min-h-[42px] px-[16px] py-[8px] rounded-[8px] bg-[#155DFC] hover:bg-[#1447E6] text-white text-[14px] font-semibold flex items-center justify-center gap-[8px] transition-colors cursor-pointer"
-            >
-              <Play size={16} aria-hidden="true" />
-              <span>Tiếp tục Quét</span>
-            </button>
-          )}
-        </div>
-
-        {/* Collapsible Prototype Scenario Selector (14 Deterministic Scenarios) */}
-        <section className="rounded-[10px] border border-[#E5E7EB] bg-white overflow-hidden">
-          <button
-            type="button"
-            onClick={() => setDemoPanelOpen((p) => !p)}
-            className="w-full px-[12px] py-[9px] flex items-center justify-between text-left text-[12px] font-semibold text-[#4A5565] hover:bg-[#F9FAFB] cursor-pointer"
-          >
-            <span className="truncate">
-              Kịch bản mô phỏng: {activeScenario?.label ?? 'Mặc định'}
-            </span>
-            {demoPanelOpen ? (
-              <ChevronUp size={15} className="shrink-0" aria-hidden="true" />
-            ) : (
-              <ChevronDown size={15} className="shrink-0" aria-hidden="true" />
-            )}
-          </button>
-
-          {demoPanelOpen && (
-            <div className="px-[12px] pb-[12px] pt-[6px] border-t border-[#F3F4F6] space-y-[8px]">
-              <select
-                aria-label="Chọn kịch bản quét P5"
-                value={selectedScenarioId}
-                disabled={isScanning}
-                onChange={(e) =>
-                  setSelectedScenarioId(e.target.value as P5ScanScenarioId)
-                }
-                className="w-full h-[36px] px-[10px] rounded-[8px] border border-[#D1D5DC] bg-white text-[12px] text-[#101828]"
+        {/* Standardized Scanner Status + Counter + Direct Scan CTA (R2.7 + Refinement #03) */}
+        <RawScannerStatusCard
+          scanState={scanState}
+          scannedCount={uniqueCount}
+          onPrimaryScanToggle={handlePrimaryScanToggle}
+          primaryButtonDisabled={analyzingLoading}
+          secondaryCaption={
+            dedupedCount > 0
+              ? `Đã khử trùng ${dedupedCount} lượt quét lặp`
+              : null
+          }
+          alertBanner={
+            analysisError ? (
+              <div
+                role="alert"
+                className="rounded-[10px] border border-[#FFC9C9] bg-[#FEF2F2] px-[12px] py-[10px] text-[13px] font-medium text-[#C10007]"
               >
-                {scenarios.map((sc) => (
-                  <option key={sc.id} value={sc.id}>
-                    {sc.label}
-                  </option>
-                ))}
-              </select>
-              {activeScenario && (
-                <p className="text-[11px] leading-[16px] text-[#6A7282]">
-                  {activeScenario.description}
-                </p>
-              )}
+                {analysisError}
+              </div>
+            ) : null
+          }
+        />
 
-              <form
-                onSubmit={handleManualInject}
-                className="flex items-center gap-[6px]"
-              >
-                <input
-                  type="text"
-                  value={manualEpcInput}
-                  onChange={(e) => setManualEpcInput(e.target.value)}
-                  placeholder="Tiêm mã EPC thủ công (vd: EPC-0008)"
-                  className="flex-1 min-w-0 h-[34px] px-[10px] rounded-[8px] border border-[#D1D5DC] text-[12px] text-[#101828]"
-                />
-                <button
-                  type="submit"
-                  className="h-[34px] px-[12px] rounded-[8px] bg-[#101828] text-white text-[12px] font-semibold shrink-0 cursor-pointer"
-                >
-                  Thêm
-                </button>
-              </form>
-            </div>
-          )}
-        </section>
-
-        {/* Raw Deduplicated EPC List */}
-        <section className="space-y-[10px]">
-          <h2 className="text-[14px] font-semibold text-[#101828] tabular-nums">
-            Danh sách EPC ({uniqueCount})
-          </h2>
-
-          <EpcInlineFeedbackToast feedback={feedback} />
-
-          {uniqueCount === 0 ? (
-            <div className="rounded-[12px] border border-[#E5E7EB] bg-white px-[16px] py-[32px] flex flex-col items-center text-center">
-              <ScanLine
-                size={36}
-                strokeWidth={1.5}
-                className="text-[#99A1AF]"
-                aria-hidden="true"
-              />
-              <p className="mt-[10px] text-[14px] font-semibold text-[#364153]">
-                Chưa quét EPC nào
-              </p>
-              <p className="mt-[4px] text-[12px] text-[#6A7282]">
-                Hãy nhấn &ldquo;Bắt đầu quét&rdquo; bạn nha
-              </p>
-            </div>
-          ) : (() => {
-            const norm = normalizeEpcSearchQuery(searchQuery);
-            const filteredEntries = norm
-              ? capturedEntries.filter((entry) => {
-                  const code = entry.epcCode.trim().toLowerCase();
-                  return searchMode === 'EXACT'
-                    ? code === norm
-                    : code.includes(norm);
-                })
-              : capturedEntries;
-            const qrCandidates = capturedEntries.slice(0, 6).map((e) => ({
-              epcCode: e.epcCode,
-              tabLabel: 'Đã quét',
-            }));
-            return (
-              <>
-                <EpcListSearchBar
-                  value={searchQuery}
-                  onChange={setManualSearchQuery}
-                  searchMode={searchMode}
-                  onQrScanResult={applyQrSearchResult}
-                  qrCandidates={qrCandidates}
-                  qrContextLabel="Danh sách EPC đang quét kiểm kê"
-                  onQrScannerOpenChange={setQrModalOpen}
-                  openQrTrigger={qrOpenToken}
-                  totalCount={uniqueCount}
-                  filteredCount={filteredEntries.length}
-                />
-
-                {filteredEntries.length === 0 && norm ? (
-                  <EpcSearchEmptyState
-                    onClearSearch={clearSearch}
-                    onRescanQr={requestOpenQrScanner}
-                  />
-                ) : (
-                  <div className="space-y-[8px]">
-                    {filteredEntries.map((entry) => (
-                      <div
-                        key={entry.epcCode}
-                        className="rounded-[10px] border border-[#E5E7EB] bg-white px-[12px] py-[10px] flex items-center gap-[8px]"
-                      >
-                        <EpcSequenceBadge
-                          label={formatEpcSequenceNumber(entry.sequenceNumber)}
-                        />
-                        <div className="min-w-0 flex-1">
-                          <p className="text-[13px] font-semibold text-[#101828] font-mono break-all">
-                            {entry.epcCode}
-                          </p>
-                          {entry.skuCode && (
-                            <p className="mt-[2px] text-[12px] text-[#6A7282] truncate">
-                              {entry.skuCode}
-                            </p>
-                          )}
-                        </div>
-                        <EpcCopyButton
-                          epcCode={entry.epcCode}
-                          onCopyFeedback={showFeedback}
-                        />
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </>
-            );
-          })()}
-        </section>
-        <div className="h-[72px]" aria-hidden="true" />
+        {/* Unified Raw EPC List (NO Result Tabs during scanning) */}
+        <RawScanningEpcListSection
+          observations={scanBuffer.observations}
+          hideSkuMetadataLine
+          isScanning={isScanning}
+          onPauseScannerForRemoval={handlePauseScan}
+          suppressedEpcCodes={scanBuffer.suppressedEpcCodes}
+          onAllowRescanSuppressed={handleAllowRescanSuppressed}
+          searchQuery={searchQuery}
+          searchMode={searchMode}
+          onManualSearchChange={setManualSearchQuery}
+          onQrScanResult={applyQrSearchResult}
+          onClearSearch={clearSearch}
+          qrOpenToken={qrOpenToken}
+          onRequestOpenQrScanner={requestOpenQrScanner}
+          qrContextLabel="Danh sách EPC đang quét kiểm kê"
+          onQrScannerOpenChange={setQrModalOpen}
+          selectedIds={selectedIds}
+          onSelectionChange={setSelectedIds}
+          bulkDeleteOpen={bulkDeleteOpen}
+          onBulkDeleteOpenChange={setBulkDeleteOpen}
+          onConfirmRemoveSingle={handleConfirmRemoveSingle}
+          onConfirmRemoveBulk={handleConfirmRemoveBulk}
+          feedback={feedback}
+          showFeedback={showFeedback}
+          disabled={analyzingLoading}
+          onModalVisibilityChange={setListModalOpen}
+          emptyStateText='Chưa quét EPC nào. Hãy nhấn "Bắt đầu Quét" bạn nha.'
+        />
       </main>
 
-      {/* R2.4 Global Floating Action Menu (replaces stacked bottom footer; live scan controls remain direct) */}
+      {/* Global Floating Action Menu */}
       <GlobalFloatingActionMenu
-        actions={[
-          {
-            id: 'p5-scan-record',
-            label:
-              uniqueCount > 0
-                ? `Ghi nhận (${uniqueCount} EPC)`
-                : 'Ghi nhận & Phân tích',
-            icon: <CheckCircle2 className="w-[17px] h-[17px]" />,
-            onClick: handleRecordClick,
-            variant: 'primary',
-            disabled: !canRecord,
-            disabledReason: !canRecord
-              ? scanState === ScanSessionState.SCANNING
-                ? 'Vui lòng dừng quét trước khi ghi nhận'
-                : 'Bắt đầu và dừng quét trước khi ghi nhận'
-              : undefined,
-          },
-          {
-            id: 'p5-scan-cancel',
-            label: 'Hủy',
-            icon: <CloseIcon className="w-[17px] h-[17px]" />,
-            onClick: handleRequestCancel,
-            variant: 'secondary',
-            disabled: !canCancel,
-          },
-        ]}
+        actions={fabActions}
+        selectionBadgeCount={selectedCount}
         hidden={
           analyzingLoading ||
           zeroConfirmOpen ||
           cancelConfirmOpen ||
           pendingDuplicateConflicts.length > 0 ||
-          qrModalOpen
+          qrModalOpen ||
+          bulkDeleteOpen ||
+          listModalOpen ||
+          returnGuardMode !== null
         }
       />
 
@@ -850,14 +784,14 @@ export const StocktakeRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
         </div>
       )}
 
-      {/* Zero-Capture Explicit Confirmation Modal (Section XXII) */}
+      {/* Zero-Capture Explicit Confirmation Modal (Section XXII / AC-15) */}
       <TransferConfirmationDialog
         open={zeroConfirmOpen}
         title="Xác nhận không có EPC"
         description="Không quét được EPC nào. Bạn có chắc muốn ghi nhận kết quả kiểm kê vị trí này?"
         confirmLabel="Ghi nhận 0 EPC"
         cancelLabel="Quay lại"
-        confirmTone="dark"
+        confirmTone="primary"
         onCancel={() => setZeroConfirmOpen(false)}
         onConfirm={() => {
           setZeroConfirmOpen(false);
@@ -913,6 +847,12 @@ export const StocktakeRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
         buttonLayout="stacked"
         onCancel={() => setCancelConfirmOpen(false)}
         onConfirm={handleConfirmCancel}
+      />
+
+      <ReturnToListGuardDialog
+        mode={returnGuardMode}
+        onStay={() => setReturnGuardMode(null)}
+        onConfirmReturn={executeCleanReturnToList}
       />
     </MobileAppShell>
   );

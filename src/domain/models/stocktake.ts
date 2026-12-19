@@ -64,7 +64,31 @@ export type StocktakeListStatusTab = 'ALL' | 'DRAFT' | 'CONFIRMED' | 'CANCELLED'
 
 export type StocktakeResultTabKey = 'UNSCANNED' | 'VALID' | 'INVALID';
 
-export type StocktakeSummaryTabKey = 'MATCHED' | 'DISCREPANCY';
+export type StocktakeScopeLevel = 'WAREHOUSE' | 'ROOM' | 'SHELF' | 'BIN';
+
+export const WAREHOUSE_SCOPE_LOCATION_PREFIX = 'WH_SCOPE:';
+
+export function buildWarehouseScopeLocationId(warehouseId: string): string {
+  return `${WAREHOUSE_SCOPE_LOCATION_PREFIX}${warehouseId}`;
+}
+
+export function isWarehouseScopeLocationId(
+  locationId: string | null | undefined
+): boolean {
+  return Boolean(
+    locationId && locationId.startsWith(WAREHOUSE_SCOPE_LOCATION_PREFIX)
+  );
+}
+
+export function extractWarehouseIdFromScopeLocationId(
+  locationId: string | null | undefined
+): string | null {
+  if (!locationId || !isWarehouseScopeLocationId(locationId)) return null;
+  const extracted = locationId.slice(WAREHOUSE_SCOPE_LOCATION_PREFIX.length).trim();
+  return extracted || null;
+}
+
+export type StocktakeSummaryTabKey = 'MATCHED' | 'SHORTAGE' | 'EXCESS';
 
 export type StocktakeSkuDiscrepancyKind =
   | 'MATCHED'
@@ -207,12 +231,21 @@ export interface StocktakeLocationEntry {
   binName: string;
   parentLocationPath: string;
   locationPathSnapshot: string;
+  /** Phase 08 Refinement #12: Flexible stocktake scope level (defaults to 'BIN' for legacy entries) */
+  scopeLevel?: StocktakeScopeLevel;
+  /** Phase 08 Refinement #12: Canonical warehouse ID owning this scope */
+  scopeWarehouseId?: string;
+  /** Phase 08 Refinement #12: Canonical active descendant leaf location IDs captured at snapshot creation */
+  scopeLocationIds?: string[];
   expectedEpcs: ExpectedSnapshotEpc[];
   expectedSkuGroups: ExpectedSkuGroupSnapshot[];
   snapshotIntegrityIssues: SnapshotIntegrityIssue[];
   progressStatus: StocktakeLocationProgressStatus;
   confirmedResult: StocktakeLocationAnalysis | null;
   confirmedAt: string | null;
+  /** Auto-persisted scan analysis immediately upon Ghi nhận before explicit Xác nhận vị trí */
+  draftWorkingResult?: StocktakeLocationAnalysis | null;
+  draftRecordedAt?: string | null;
 }
 
 export interface CrossLocationConflict {
@@ -230,8 +263,13 @@ export interface StocktakeLocationSummaryBreakdown {
   binName: string;
   parentLocationPath: string;
   locationPathSnapshot: string;
+  scopeLevel?: StocktakeScopeLevel;
   matchedGroups: StocktakeSkuAnalysisGroup[];
   discrepancyGroups: StocktakeSkuAnalysisGroup[];
+  /** Phase 08 Refinement #12: Canonical exact-EPC-set shortage SKU groups (missing > 0) */
+  shortageGroups?: StocktakeSkuAnalysisGroup[];
+  /** Phase 08 Refinement #12: Canonical exact-EPC-set excess SKU groups (excess > 0) */
+  excessGroups?: StocktakeSkuAnalysisGroup[];
 }
 
 export interface StocktakeDocumentSummary {
@@ -242,6 +280,12 @@ export interface StocktakeDocumentSummary {
   matchedSkuCount: number;
   shortageSkuCount: number;
   excessSkuCount: number;
+  /** Phase 08 Refinement #12: Unique canonical discrepant SKU count = |ShortageSkus ∪ ExcessSkus| */
+  uniqueDiscrepantSkuCount?: number;
+  /** Phase 08 Refinement #12: Total frozen expected EPCs across selected scope(s) */
+  totalExpectedEpcCount?: number;
+  /** Phase 08 Refinement #12: Total unique valid recorded EPCs across selected scope(s) */
+  totalRecordedValidEpcCount?: number;
   totalLocations: number;
   confirmedLocations: number;
   crossLocationConflicts: CrossLocationConflict[];

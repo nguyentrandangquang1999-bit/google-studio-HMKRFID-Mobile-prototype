@@ -5,16 +5,20 @@
  * Tapping a PL opens Phương thức tạo phiếu nhập (RFID / Thường).
  */
 
-import { ChevronRight, Filter, PackageSearch, Search, X } from 'lucide-react';
+import { PackageSearch } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
+import { GlobalListFilterBar } from '../../../components/shared/GlobalListFilterBar';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import { createReturnToListFabAction } from '../../../components/shared/ReturnToListControls';
+import { resolveModuleReturnDestination } from '../../../services/navigation/returnToListPolicy';
 import {
   PackingListDocument,
   SupplierReceivingType,
 } from '../../../domain/models/packingReceiving';
-import { PackingListStatusBadge } from '../components/PackingReceivingBadges';
+import { PackingListCard } from '../components/PackingListCard';
 import {
   PackingListFilterSheet,
   ReceivingTypeDialog,
@@ -24,7 +28,6 @@ import {
   computePackingListSummary,
   DEFAULT_PACKING_LIST_FILTERS,
   filterPackingLists,
-  formatIsoDateShort,
   getOperationalPackingListsForWarehouse,
   PackingListFilters,
 } from '../services/packingListReadModel';
@@ -34,8 +37,13 @@ export const PackingListSelectionScreen: React.FC<ModuleRouteRendererProps> = ({
   activeWarehouse,
   onNavigate,
 }) => {
-  const { packingLists, receivingDocuments, openNewReceiptFromPackingList } =
-    usePackingReceiving();
+  const {
+    packingLists,
+    receivingDocuments,
+    selectPlBackOrigin,
+    setSelectPlBackOrigin,
+    openNewReceiptFromPackingList,
+  } = usePackingReceiving();
 
   const [filters, setFilters] = useState<PackingListFilters>(
     DEFAULT_PACKING_LIST_FILTERS
@@ -63,16 +71,38 @@ export const PackingListSelectionScreen: React.FC<ModuleRouteRendererProps> = ({
     return [...map.entries()].map(([id, name]) => ({ id, name }));
   }, [packingLists, activeWarehouse.id]);
 
+  const activeFilterCount =
+    (filters.supplierId ? 1 : 0) +
+    (filters.receivedDateFrom || filters.receivedDateTo ? 1 : 0);
+  const hasActiveFilterSheet = activeFilterCount > 0;
+
   const pickedSummary = useMemo(
     () =>
       pickedPl ? computePackingListSummary(pickedPl, receivingDocuments) : null,
     [pickedPl, receivingDocuments]
   );
 
+  const handleBack = () => {
+    if (selectPlBackOrigin === 'PACKING_LISTS') {
+      setSelectPlBackOrigin('RECEIVING_LIST');
+      onNavigate(
+        resolveModuleReturnDestination('P10', { p10Origin: 'PACKING_LISTS' }) ||
+          P10_ROUTE_PATHS.PACKING_LISTS
+      );
+      return;
+    }
+    onNavigate(
+      resolveModuleReturnDestination('P10', {
+        p10Origin: 'RECEIVING_DOCUMENTS',
+      }) || P10_ROUTE_PATHS.RECEIVING_DOCUMENTS
+    );
+  };
+
   const handleSelectType = (type: SupplierReceivingType) => {
     if (!pickedPl) return;
     const pl = pickedPl;
     setPickedPl(null);
+    setSelectPlBackOrigin('RECEIVING_LIST');
     openNewReceiptFromPackingList(pl, type, 'RECEIVING_LIST');
     onNavigate(P10_ROUTE_PATHS.RECEIPT_DETAIL);
   };
@@ -81,50 +111,29 @@ export const PackingListSelectionScreen: React.FC<ModuleRouteRendererProps> = ({
     <MobileAppShell screenId="P10-SELECT-PL" sourceNodeId="1710:480">
       <AppHeader
         title="Chọn PL Tạo phiếu"
-        onBack={() => onNavigate(P10_ROUTE_PATHS.RECEIVING_DOCUMENTS)}
-        backAriaLabel="Quay lại Danh sách Nhập hàng"
+        onBack={handleBack}
+        backAriaLabel={
+          selectPlBackOrigin === 'PACKING_LISTS'
+            ? 'Quay lại Phiếu đóng gói'
+            : 'Quay lại Danh sách Nhập hàng'
+        }
         sourceReference="1710:480"
       />
 
       <main className="flex-1 bg-[#F9FAFB] flex flex-col">
-        <div className="bg-white px-[16px] py-[12px] border-b border-[#E5E7EB] flex items-center gap-[8px]">
-          <div className="relative flex-1 min-w-0">
-            <Search
-              size={16}
-              className="absolute left-[10px] top-1/2 -translate-y-1/2 text-[#6A7282] pointer-events-none"
-            />
-            <input
-              type="text"
-              value={filters.searchQuery}
-              onChange={(e) =>
-                setFilters((p) => ({ ...p, searchQuery: e.target.value }))
-              }
-              placeholder="Tìm mã PL, nhà cung cấp..."
-              className="w-full min-h-[40px] pl-[34px] pr-[28px] rounded-[8px] border border-[#D1D5DC] bg-white text-[13px] text-[#101828] focus:outline-none focus:border-[#155DFC]"
-            />
-            {filters.searchQuery && (
-              <button
-                type="button"
-                onClick={() => setFilters((p) => ({ ...p, searchQuery: '' }))}
-                aria-label="Xóa tìm kiếm"
-                className="absolute right-[8px] top-1/2 -translate-y-1/2 text-[#6A7282] p-[2px] cursor-pointer"
-              >
-                <X size={14} />
-              </button>
-            )}
-          </div>
+        <GlobalListFilterBar
+          searchQuery={filters.searchQuery}
+          onSearchChange={(val) =>
+            setFilters((p) => ({ ...p, searchQuery: val }))
+          }
+          searchPlaceholder="Tìm mã PL, nhà cung cấp..."
+          searchAriaLabel="Tìm mã PL, nhà cung cấp"
+          onOpenFilter={() => setFilterOpen(true)}
+          filterAriaLabel="Mở bộ lọc Chọn PL"
+          activeFilterCount={activeFilterCount}
+        />
 
-          <button
-            type="button"
-            onClick={() => setFilterOpen(true)}
-            className="min-h-[40px] px-[12px] rounded-[8px] border border-[#D1D5DC] bg-white text-[13px] font-medium text-[#364153] flex items-center gap-[6px] shrink-0 cursor-pointer"
-          >
-            <Filter size={15} />
-            <span>Lọc</span>
-          </button>
-        </div>
-
-        <div className="flex-1 p-[16px] space-y-[12px]">
+        <div className="flex-1 p-[16px] pb-[100px] space-y-[12px]">
           {eligiblePls.length === 0 ? (
             <div className="rounded-[12px] border border-[#E5E7EB] bg-white p-[24px] text-center space-y-[8px]">
               <div className="w-[44px] h-[44px] rounded-full bg-[#F3F4F6] text-[#6A7282] mx-auto flex items-center justify-center">
@@ -136,57 +145,26 @@ export const PackingListSelectionScreen: React.FC<ModuleRouteRendererProps> = ({
               <p className="text-[12px] text-[#6A7282]">
                 Chỉ các Packing List ở trạng thái Chờ Nhập hàng hoặc Đang Nhập hàng tại {activeWarehouse.name} mới có thể tạo phiếu nhập.
               </p>
+              {(filters.searchQuery || hasActiveFilterSheet) && (
+                <button
+                  type="button"
+                  onClick={() => setFilters(DEFAULT_PACKING_LIST_FILTERS)}
+                  className="mt-[4px] inline-flex items-center px-[12px] py-[6px] rounded-[8px] border border-[#D1D5DC] bg-white text-[12px] font-medium text-[#364153] cursor-pointer"
+                >
+                  Đặt lại bộ lọc
+                </button>
+              )}
             </div>
           ) : (
             eligiblePls.map((pl) => {
               const summary = computePackingListSummary(pl, receivingDocuments);
               return (
-                <button
+                <PackingListCard
                   key={pl.id}
-                  type="button"
+                  packingList={pl}
+                  summary={summary}
                   onClick={() => setPickedPl(pl)}
-                  className="w-full text-left rounded-[12px] border border-[#E5E7EB] bg-white p-[14px] hover:border-[#155DFC] transition-colors cursor-pointer space-y-[8px]"
-                >
-                  <div className="flex items-start justify-between gap-[8px]">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-[8px] flex-wrap">
-                        <span className="text-[15px] font-semibold text-[#101828]">
-                          {pl.documentCode}
-                        </span>
-                        <PackingListStatusBadge status={pl.status} />
-                      </div>
-                      <p className="mt-[2px] text-[13px] text-[#4A5565] truncate">
-                        {pl.supplierName}
-                      </p>
-                    </div>
-                    <ChevronRight
-                      size={18}
-                      className="text-[#99A1AF] shrink-0 mt-[2px]"
-                    />
-                  </div>
-
-                  <div className="flex items-center justify-between text-[12px] pt-[8px] border-t border-[#F3F4F6]">
-                    <span className="text-[#6A7282]">
-                      Ngày tạo: {formatIsoDateShort(pl.createdAt)}
-                    </span>
-                    <span className="font-semibold text-[#101828]">
-                      SL: {summary.receivedTotal} / {summary.expectedTotal}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center gap-[6px] flex-wrap text-[11px]">
-                    {summary.hasRfidLines && (
-                      <span className="px-[7px] py-[2px] rounded-[6px] bg-[#DBEAFE] text-[#1447E6] font-medium">
-                        RFID: {summary.rfidLineCount} SKU
-                      </span>
-                    )}
-                    {summary.hasNonRfidLines && (
-                      <span className="px-[7px] py-[2px] rounded-[6px] bg-[#F3F4F6] text-[#4A5565] font-medium">
-                        Thường: {summary.nonRfidLineCount} SKU
-                      </span>
-                    )}
-                  </div>
-                </button>
+                />
               );
             })
           )}
@@ -195,6 +173,7 @@ export const PackingListSelectionScreen: React.FC<ModuleRouteRendererProps> = ({
 
       <PackingListFilterSheet
         open={filterOpen}
+        title="Bộ lọc Chọn PL"
         filters={filters}
         suppliers={suppliers}
         onApply={setFilters}
@@ -214,6 +193,14 @@ export const PackingListSelectionScreen: React.FC<ModuleRouteRendererProps> = ({
           onClose={() => setPickedPl(null)}
         />
       )}
+      <GlobalFloatingActionMenu
+        actions={[
+          createReturnToListFabAction(handleBack, {
+            id: 'p10-select-pl-return-to-list',
+          }),
+        ]}
+        hidden={filterOpen || Boolean(pickedPl)}
+      />
     </MobileAppShell>
   );
 };

@@ -1,5 +1,5 @@
 import { AlertTriangle, CheckCircle2, ScanLine } from 'lucide-react';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { AppRoutePath } from '../../../app/RouteRegistry';
 import { AppHeader } from '../../../components/shared/AppHeader';
 import {
@@ -15,11 +15,23 @@ import {
   SkuSortFilterSheet,
   useScopedSkuPresentation,
 } from '../../../components/shared/EpcSortFilterControls';
+import {
+  BulkInvalidEpcRemovalDialog,
+  InvalidSkuBulkSelectionBar,
+} from '../../../components/shared/InvalidSkuBulkRemovalControls';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import { ReturnToListGuardDialog } from '../../../components/shared/ReturnToListControls';
+import { WarehouseRouteSummaryBox } from '../../../components/shared/WarehouseRouteDisplay';
 import {
   TransferDocument,
   TransferReceivingProgressStatus,
 } from '../../../domain/models/transfer';
+import {
+  evaluateReturnToListGuard,
+  resolveModuleReturnDestination,
+  ReturnToListGuardDecisionKind,
+} from '../../../services/navigation/returnToListPolicy';
+import { formatEpcSequenceNumber } from '../../../services/utils/epcListUtils';
 import {
   buildPresentationScopeKey,
   processSkuListPresentation,
@@ -27,6 +39,11 @@ import {
   SkuFilterTag,
   SkuSortKey,
 } from '../../../services/utils/epcSortFilterUtils';
+import {
+  formatInvalidSkuRemovalSuccessToast,
+  InvalidSkuGroupDescriptor,
+  useInvalidSkuBulkSelection,
+} from '../../../services/utils/invalidSkuBulkRemovalUtils';
 import { TransferConfirmationDialog } from '../../transfer-out/components/TransferConfirmationDialog';
 import { ReceivingActionFooter } from '../components/ReceivingActionFooter';
 import { ReceivingDetailMetadata } from '../components/ReceivingDetailMetadata';
@@ -43,6 +60,7 @@ import {
   getReceiptCodeForTransfer,
   ReceivingSkuGroup,
 } from '../services/receivingSelectors';
+import { executeReceivingPostSaveOrchestration } from '../services/receivingPostSaveOrchestrator';
 import {
   buildP2CancellationReviewSignature,
   evaluateRfidReceiptEligibilityAgainstDataset,
@@ -75,11 +93,15 @@ export const RfidReceivingEditorView: React.FC<
     controlledFailureReason,
     setControlledFailureReason,
     openEpcDetail,
+    removeInvalidEpcs,
     saveProgress,
+    discardWorkingReceipt,
     cancelReceivingDraft,
     completeRfid,
     showToast,
     toastMessage,
+    setLastPersistedNavigationTarget,
+    clearLastPersistedNavigationTarget,
     saveIndicatorState,
     pendingRecovery,
     restorePendingRecovery,
@@ -91,21 +113,17 @@ export const RfidReceivingEditorView: React.FC<
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [shortageConfirmOpen, setShortageConfirmOpen] = useState(false);
   const [cancelDraftOpen, setCancelDraftOpen] = useState(false);
+  const [returnGuardKind, setReturnGuardKind] = useState<Exclude<
+    ReturnToListGuardDecisionKind,
+    'DIRECT_NAVIGATE'
+  > | null>(null);
+  const [returnSaveError, setReturnSaveError] = useState<string | null>(null);
   const [cancelReviewSignature, setCancelReviewSignature] = useState<
     string | null
   >(null);
   const [completingLoading, setCompletingLoading] = useState(false);
   const [failureReason, setFailureReason] = useState<string | null>(null);
   const [recoveredFromFailure, setRecoveredFromFailure] = useState(false);
-  const completingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (completingTimerRef.current) {
-        clearTimeout(completingTimerRef.current);
-      }
-    };
-  }, []);
 
   const sourceWarehouseName =
     dataset.warehouses.find((w) => w.id === transfer.sourceWarehouseId)?.name ??
@@ -171,6 +189,31 @@ export const RfidReceivingEditorView: React.FC<
       skuPresentation.filters,
     ]
   );
+
+  const p2InvalidSkuDescriptor = useMemo<
+    InvalidSkuGroupDescriptor<ReceivingSkuGroup>
+  >(
+    () => ({
+      getGroupId: (g) => g.skuKey,
+      isUnknownGroup: (g) =>
+        !g.skuId ||
+        g.skuKey.startsWith('UNKNOWN') ||
+        g.skuKey.startsWith('UNRESOLVED'),
+      getInvalidEpcCount: (g) => g.invalidCount,
+      getRetainedValidEpcCount: (g) => g.validCount,
+      getTargetInvalidIds: (g) => g.invalidRecordedEpcs.map((e) => e.epcCode),
+      isPreservedExpectedGroup: (g) => g.expectedCount > 0,
+    }),
+    []
+  );
+
+  const invalidBulkSelection = useInvalidSkuBulkSelection({
+    allInvalidGroups: grouped.invalidGroups,
+    visibleInvalidGroups:
+      activeResultTab === 'INVALID' ? presentedGroups.visibleItems : [],
+    descriptor: p2InvalidSkuDescriptor,
+    resetKey: `${skuScopeKey}::${skuPresentation.searchQuery}::${skuPresentation.sortKey}::${skuPresentation.filters.join(',')}`,
+  });
 
   const skuSortOptions: Array<{ key: SkuSortKey; label: string }> = [
     { key: 'DEFAULT', label: SKU_SORT_LABELS.DEFAULT },
@@ -240,6 +283,14 @@ export const RfidReceivingEditorView: React.FC<
         readOnly: false,
       });
       onNavigate(P2_ROUTE_PATHS.EPC_DETAIL);
+    } else {
+      openEpcDetail({
+        transferId: transfer.id,
+        skuKey: group.skuKey,
+        mode: 'EXPECTED',
+        readOnly: true,
+      });
+      onNavigate(P2_ROUTE_PATHS.EPC_DETAIL);
     }
   };
 
@@ -250,13 +301,33 @@ export const RfidReceivingEditorView: React.FC<
   );
 
   const handleSaveProgress = () => {
-    const result = saveProgress();
-    if (!result.success) {
-      showToast(result.errorMessage ?? 'Không thể lưu tạm phiếu nhận.');
+    if (isMutating || completingLoading) return;
+    const outcome = executeReceivingPostSaveOrchestration({
+      intent: 'SAVE_DRAFT_OPEN_DETAIL',
+      runPersistence: () => saveProgress(),
+      navigate: (targetPath) => onNavigate(targetPath as AppRoutePath),
+      onPreserveNavigationTarget: (target) =>
+        setLastPersistedNavigationTarget(target),
+    });
+
+    if (outcome.phase === 'PERSISTENCE_FAILED') {
+      showToast(
+        outcome.mutation.errorMessage ?? 'Không thể lưu tạm phiếu nhận.'
+      );
       return;
     }
-    showToast(`Đã lưu tạm tiến độ ${getReceiptCodeForTransfer(transfer)}`);
-    onNavigate(P2_ROUTE_PATHS.LIST);
+
+    if (outcome.phase === 'PERSISTENCE_SUCCEEDED_NAVIGATION_FAILED') {
+      showToast(
+        `Phiếu nhận ${outcome.target.receiptCode} đã lưu tạm thành công. Không thể tự động chuyển màn hình.`
+      );
+      return;
+    }
+
+    clearLastPersistedNavigationTarget();
+    showToast(
+      `Đã lưu tạm phiếu nhận ${outcome.target.receiptCode}. Đang hiển thị chi tiết phiếu tạm.`
+    );
   };
 
   const handleOpenCancelDraft = () => {
@@ -299,21 +370,37 @@ export const RfidReceivingEditorView: React.FC<
     setConfirmOpen(false);
     setShortageConfirmOpen(false);
     setCompletingLoading(true);
-    completingTimerRef.current = setTimeout(() => {
-      completingTimerRef.current = null;
-      const result = completeRfid({
-        shortageConfirmed,
-        reviewedShortageSignature: shortageConfirmed
-          ? reviewedShortageSig
-          : undefined,
-      });
-      setCompletingLoading(false);
-      if (!result.success) {
-        setFailureReason(
-          result.errorMessage ?? 'Không thể hoàn thành phiếu nhận.'
-        );
-      }
-    }, 350);
+    const outcome = executeReceivingPostSaveOrchestration({
+      intent: 'COMPLETE_RECEIPT_OPEN_DETAIL',
+      runPersistence: () =>
+        completeRfid({
+          shortageConfirmed,
+          reviewedShortageSignature: shortageConfirmed
+            ? reviewedShortageSig
+            : undefined,
+        }),
+      navigate: (targetPath) => onNavigate(targetPath as AppRoutePath),
+      onPreserveNavigationTarget: (target) =>
+        setLastPersistedNavigationTarget(target),
+    });
+    setCompletingLoading(false);
+
+    if (outcome.phase === 'PERSISTENCE_FAILED') {
+      setFailureReason(
+        outcome.mutation.errorMessage ?? 'Không thể hoàn thành phiếu nhận.'
+      );
+      return;
+    }
+
+    if (outcome.phase === 'PERSISTENCE_SUCCEEDED_NAVIGATION_FAILED') {
+      showToast(
+        `Hoàn thành phiếu nhận ${outcome.target.receiptCode} thành công. Không thể tự động chuyển màn hình.`
+      );
+      return;
+    }
+
+    clearLastPersistedNavigationTarget();
+    showToast(`Hoàn thành phiếu nhận ${outcome.target.receiptCode} thành công!`);
   };
 
   const handleRequestComplete = () => {
@@ -353,10 +440,11 @@ export const RfidReceivingEditorView: React.FC<
       />
 
       <main className="flex-1 bg-[#F9FAFB] flex flex-col">
-        {/* Common Transfer Metadata */}
+        {/* Common Transfer Metadata (Aligned to P1 Anchor — REQ-04) */}
         <ReceivingDetailMetadata
           status={transfer.status}
           goodsType={transfer.goodsType}
+          receiptProgressStatus={transfer.receipt?.progressStatus ?? null}
           createdByName={transfer.createdByName}
           createdAt={transfer.createdAt}
           receivedByName={transfer.receivedByName}
@@ -375,7 +463,7 @@ export const RfidReceivingEditorView: React.FC<
         </div>
 
         {/* Global Scan Section (Updated 29/04 Master UI) */}
-        <section className="bg-white border-b border-[#E5E7EB] px-[16px] py-[16px]">
+        <section className="mt-[12px] bg-white border-y border-[#E5E7EB] px-[16px] py-[16px]">
           <h2 className="text-[15px] font-semibold text-[#101828]">
             Quét hàng loạt
           </h2>
@@ -422,6 +510,20 @@ export const RfidReceivingEditorView: React.FC<
               />
             )}
 
+            {activeResultTab === 'INVALID' &&
+              presentedGroups.visibleItems.length > 0 && (
+                <InvalidSkuBulkSelectionBar
+                  visibleCount={presentedGroups.visibleItems.length}
+                  selectAllState={invalidBulkSelection.selectAllState}
+                  impact={invalidBulkSelection.impact}
+                  onToggleSelectAll={
+                    invalidBulkSelection.toggleSelectAllVisible
+                  }
+                  onRequestBulkRemove={invalidBulkSelection.requestOpenDialog}
+                  disabled={isMutating || completingLoading}
+                />
+              )}
+
             {activeResultTab === 'UNSCANNED' && (
               <>
                 {grouped.unscannedGroups.length === 0 ? (
@@ -431,7 +533,9 @@ export const RfidReceivingEditorView: React.FC<
                       className="mx-auto text-[#00A63E]"
                     />
                     <p className="mt-[8px] text-[14px] font-medium text-[#101828]">
-                      Không còn EPC chưa quét
+                      {grouped.totalMissingEpcCount === 0
+                        ? 'Không còn EPC chưa quét'
+                        : 'Không còn SKU nào chưa quét'}
                     </p>
                   </div>
                 ) : presentedGroups.visibleItems.length === 0 ? (
@@ -442,8 +546,13 @@ export const RfidReceivingEditorView: React.FC<
                     }}
                   />
                 ) : (
-                  presentedGroups.visibleItems.map((group) => (
-                    <ReceivingGroupedSkuCard key={group.skuKey} group={group} />
+                  presentedGroups.visibleItems.map((group, idx) => (
+                    <ReceivingGroupedSkuCard
+                      key={group.skuKey}
+                      group={group}
+                      sequenceLabel={formatEpcSequenceNumber(idx + 1)}
+                      onSelect={handleOpenSkuDetail}
+                    />
                   ))
                 )}
               </>
@@ -468,10 +577,11 @@ export const RfidReceivingEditorView: React.FC<
                     }}
                   />
                 ) : (
-                  presentedGroups.visibleItems.map((group) => (
+                  presentedGroups.visibleItems.map((group, idx) => (
                     <ReceivingGroupedSkuCard
                       key={group.skuKey}
                       group={group}
+                      sequenceLabel={formatEpcSequenceNumber(idx + 1)}
                       onSelect={handleOpenSkuDetail}
                     />
                   ))
@@ -508,10 +618,16 @@ export const RfidReceivingEditorView: React.FC<
                     }}
                   />
                 ) : (
-                  presentedGroups.visibleItems.map((group) => (
+                  presentedGroups.visibleItems.map((group, idx) => (
                     <ReceivingGroupedSkuCard
                       key={group.skuKey}
                       group={group}
+                      sequenceLabel={formatEpcSequenceNumber(idx + 1)}
+                      selectable
+                      selected={invalidBulkSelection.isSelected(group.skuKey)}
+                      onToggleSelect={() =>
+                        invalidBulkSelection.toggleGroup(group.skuKey)
+                      }
                       onSelect={handleOpenSkuDetail}
                     />
                   ))
@@ -552,7 +668,7 @@ export const RfidReceivingEditorView: React.FC<
         <div className="h-[72px]" aria-hidden="true" />
       </main>
 
-      {/* R2.4 & R2.5 Global Floating Action Menu */}
+      {/* R2.4 & R2.5 + Refinement #09 Global Floating Action Menu */}
       <ReceivingActionFooter
         canComplete={canCompleteOrConfirmShortage}
         isBusy={isMutating || completingLoading}
@@ -561,15 +677,50 @@ export const RfidReceivingEditorView: React.FC<
         onComplete={handleRequestComplete}
         canCancelDraft={hasPersistedReceivingDraft}
         onCancelDraft={handleOpenCancelDraft}
+        onReturnToList={() => {
+          setReturnSaveError(null);
+          const decision = evaluateReturnToListGuard({
+            lifecycle: 'DRAFT',
+            isPersistedDraft: hasPersistedReceivingDraft,
+            isDirty: Boolean(workingReceipt?.isDirty),
+            canSaveDraft: true,
+          });
+          if (decision.kind === 'DIRECT_NAVIGATE') {
+            discardWorkingReceipt();
+            onNavigate(resolveModuleReturnDestination('P2'));
+            return;
+          }
+          setReturnGuardKind(decision.kind);
+        }}
         hidden={
           confirmOpen ||
           shortageConfirmOpen ||
           cancelDraftOpen ||
+          Boolean(returnGuardKind) ||
           completingLoading ||
           failureReason !== null ||
           skuFilterSheetOpen ||
-          Boolean(pendingRecovery)
+          Boolean(pendingRecovery) ||
+          invalidBulkSelection.dialogOpen
         }
+      />
+
+      <BulkInvalidEpcRemovalDialog
+        open={invalidBulkSelection.dialogOpen}
+        impact={invalidBulkSelection.impact}
+        isSubmitting={invalidBulkSelection.isSubmitting}
+        onCancel={invalidBulkSelection.closeDialog}
+        onConfirm={() => {
+          void invalidBulkSelection.confirmRemoval((currentImpact) => {
+            removeInvalidEpcs(currentImpact.targetInvalidIds);
+            showToast(
+              formatInvalidSkuRemovalSuccessToast(
+                currentImpact.invalidEpcToDeleteCount,
+                currentImpact.retainedValidEpcCount
+              )
+            );
+          });
+        }}
       />
 
       <DraftRecoveryDialog
@@ -605,6 +756,8 @@ export const RfidReceivingEditorView: React.FC<
       <RfidReceiptConfirmDialog
         open={confirmOpen}
         validEpcCount={grouped.totalValidEpcCount}
+        sourceWarehouseName={sourceWarehouseName}
+        destinationWarehouseName={destWarehouseName}
         onCancel={() => setConfirmOpen(false)}
         onConfirm={() => executeCompletion(false)}
       />
@@ -612,7 +765,25 @@ export const RfidReceivingEditorView: React.FC<
       <TransferConfirmationDialog
         open={shortageConfirmOpen}
         title="Xác nhận nhận thiếu EPC?"
-        description={`Đã quét ${grouped.totalValidEpcCount}/${grouped.totalExpectedEpcCount} EPC dự kiến. ${grouped.totalMissingEpcCount} EPC còn thiếu sẽ chuyển trạng thái Mất (LOST) và ghi nhận chênh lệch thiếu.`}
+        description={
+          <div className="space-y-[10px]">
+            <WarehouseRouteSummaryBox
+              sourceWarehouseName={sourceWarehouseName}
+              destinationWarehouseName={destWarehouseName}
+            />
+            <p className="text-[13px] leading-[20px] text-[#4A5565]">
+              Đã quét{' '}
+              <strong className="text-[#101828] tabular-nums">
+                {grouped.totalValidEpcCount}/{grouped.totalExpectedEpcCount}
+              </strong>{' '}
+              EPC dự kiến.{' '}
+              <strong className="text-[#C10007] tabular-nums">
+                {grouped.totalMissingEpcCount} EPC còn thiếu
+              </strong>{' '}
+              sẽ chuyển trạng thái Mất (LOST) và ghi nhận chênh lệch thiếu.
+            </p>
+          </div>
+        }
         confirmLabel="Xác nhận hoàn thành thiếu"
         cancelLabel="Tiếp tục quét"
         confirmTone="danger"
@@ -632,6 +803,60 @@ export const RfidReceivingEditorView: React.FC<
         open={failureReason !== null}
         errorReason={failureReason ?? ''}
         onRetry={handleRetryAfterFailure}
+      />
+
+      <ReturnToListGuardDialog
+        open={Boolean(returnGuardKind)}
+        kind={returnGuardKind}
+        canSaveDraft
+        documentCode={getReceiptCodeForTransfer(transfer)}
+        saveError={returnSaveError}
+        isSaving={isMutating}
+        onStay={() => {
+          setReturnSaveError(null);
+          setReturnGuardKind(null);
+        }}
+        onSaveAndReturn={() => {
+          setReturnSaveError(null);
+          const outcome = executeReceivingPostSaveOrchestration({
+            intent: 'SAVE_DRAFT_EXIT',
+            runPersistence: () => saveProgress(),
+            navigate: (targetPath) => {
+              discardWorkingReceipt();
+              onNavigate(targetPath as AppRoutePath);
+            },
+            onPreserveNavigationTarget: (target) =>
+              setLastPersistedNavigationTarget(target),
+          });
+          if (outcome.phase === 'PERSISTENCE_FAILED') {
+            setReturnSaveError(
+              outcome.mutation.errorMessage ??
+                'Không thể lưu tạm phiếu nhận. Vui lòng thử lại.'
+            );
+            return;
+          }
+          setReturnGuardKind(null);
+          if (outcome.phase === 'PERSISTENCE_SUCCEEDED_NAVIGATION_FAILED') {
+            showToast(
+              `Đã lưu tạm phiếu nhận ${outcome.target.receiptCode}, nhưng chưa thể quay về danh sách.`
+            );
+            return;
+          }
+          clearLastPersistedNavigationTarget();
+          showToast(`Đã lưu tạm phiếu nhận ${outcome.target.receiptCode}.`);
+        }}
+        onDiscardAndReturn={() => {
+          setReturnSaveError(null);
+          setReturnGuardKind(null);
+          discardWorkingReceipt();
+          onNavigate(resolveModuleReturnDestination('P2'));
+        }}
+        onConfirmCleanDraftReturn={() => {
+          setReturnSaveError(null);
+          setReturnGuardKind(null);
+          discardWorkingReceipt();
+          onNavigate(resolveModuleReturnDestination('P2'));
+        }}
       />
 
       {toastMessage && (

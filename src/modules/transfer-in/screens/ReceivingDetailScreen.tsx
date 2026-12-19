@@ -15,7 +15,9 @@ import {
   formatActiveEpcSortLabel,
   useScopedEpcPresentation,
 } from '../../../components/shared/EpcSortFilterControls';
+import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import { createReturnToListFabAction } from '../../../components/shared/ReturnToListControls';
 import {
   CancelledReceivingAttemptRecord,
   isTransferDocument,
@@ -203,7 +205,7 @@ const CancelledReceivingAttemptReadOnlyView: React.FC<{
         backAriaLabel="Quay lại danh sách phiếu nhận"
       />
 
-      <main className="flex-1 bg-[#F9FAFB] px-[16px] py-[14px] pb-[28px] space-y-[14px]">
+      <main className="flex-1 bg-[#F9FAFB] px-[16px] py-[14px] pb-[104px] space-y-[14px]">
         <EpcInlineFeedbackToast feedback={feedback} />
 
         <div className="bg-[#FEF2F2] border border-[#FECACA] rounded-[12px] px-[12px] py-[10px] space-y-[4px] text-[12px] text-[#B91C1C]">
@@ -224,10 +226,22 @@ const CancelledReceivingAttemptReadOnlyView: React.FC<{
         </div>
 
         <div className="bg-white border border-[#E5E7EB] rounded-[14px] p-[14px] space-y-[10px]">
-          <div className="flex items-center justify-between">
-            <span className="text-[13px] text-[#6A7282]">Trạng thái lượt nhận</span>
+          <div className="flex items-center justify-between gap-[8px]">
+            <span className="text-[13px] text-[#6A7282]">Trạng thái</span>
             <span className="inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#FEE2E2] text-[#B91C1C] text-[12px] font-semibold">
               Đã hủy
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-[8px]">
+            <span className="text-[13px] text-[#6A7282]">Loại</span>
+            <span
+              className={
+                isNonRfid
+                  ? 'inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#F3E8FF] text-[#8200DB] text-[12px] font-semibold'
+                  : 'inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#EFF6FF] text-[#155DFC] text-[12px] font-semibold'
+              }
+            >
+              {isNonRfid ? 'Thường' : 'RFID'}
             </span>
           </div>
           <div className="pt-[8px] border-t border-[#F3F4F6] grid grid-cols-2 gap-[10px]">
@@ -475,22 +489,64 @@ const CancelledReceivingAttemptReadOnlyView: React.FC<{
         appliedFilters={filters}
         onApply={applySortAndFilters}
       />
+
+      {/* Refinement #09: Read-only Return-to-List FAB (ZERO mutation actions) */}
+      <GlobalFloatingActionMenu
+        actions={[
+          createReturnToListFabAction(onBackToList, {
+            id: 'p2-cancelled-return-to-list',
+          }),
+        ]}
+        hidden={sortFilterSheetOpen}
+        ariaLabel="Điều hướng danh sách phiếu nhận hàng"
+      />
     </MobileAppShell>
   );
 };
 
 /**
- * Post-completion Success Dialog host (P2-F01 — Node 2458:2188).
+ * Post-completion Success Dialog host (P2-F01 — Node 2458:2188 + Refinement #10 REQ-02).
+ * Renders the actual persisted ReceivingReadOnlyDetailView underneath when available (never blank),
+ * with primary CTA to stay on persisted Detail and secondary CTA to return to list.
  */
 const ReceivingCompletionSuccessHost: React.FC<{
   completion: PendingCompletionSuccess;
+  persistedTransfer: TransferDocument | null;
   toastMessage: string | null;
+  onNavigate: ModuleRouteRendererProps['onNavigate'];
+  onBack: ModuleRouteRendererProps['onBack'];
+  onViewDetail: () => void;
   onDismissToList: () => void;
-}> = ({ completion, toastMessage, onDismissToList }) => {
+}> = ({
+  completion,
+  persistedTransfer,
+  toastMessage,
+  onNavigate,
+  onBack,
+  onViewDetail,
+  onDismissToList,
+}) => {
   const titlePrefix =
     completion.goodsType === TransferGoodsType.RFID
       ? 'Phiếu Nhận'
       : 'Phiếu nhận';
+
+  if (persistedTransfer) {
+    return (
+      <>
+        <ReceivingReadOnlyDetailView
+          transfer={persistedTransfer}
+          onNavigate={onNavigate}
+          onBack={onBack}
+        />
+        <ReceivingSuccessDialog
+          open
+          onViewDetail={onViewDetail}
+          onDismiss={onDismissToList}
+        />
+      </>
+    );
+  }
 
   return (
     <MobileAppShell
@@ -508,7 +564,11 @@ const ReceivingCompletionSuccessHost: React.FC<{
 
       <main className="flex-1 bg-[#F9FAFB]" aria-hidden="true" />
 
-      <ReceivingSuccessDialog open onDismiss={onDismissToList} />
+      <ReceivingSuccessDialog
+        open
+        onViewDetail={onViewDetail}
+        onDismiss={onDismissToList}
+      />
 
       {toastMessage && (
         <div
@@ -537,6 +597,9 @@ export const ReceivingDetailScreen: React.FC<ModuleRouteRendererProps> = ({
     clearCancelledAttempt,
     pendingCompletionSuccess,
     dismissCompletionSuccess,
+    openReceipt,
+    lastPersistedNavigationTarget,
+    clearLastPersistedNavigationTarget,
     toastMessage,
   } = useReceivingWorkflow();
 
@@ -580,16 +643,27 @@ export const ReceivingDetailScreen: React.FC<ModuleRouteRendererProps> = ({
       onNavigate(P2_ROUTE_PATHS.LIST);
     };
 
+    const handleViewDetail = () => {
+      const targetId = pendingCompletionSuccess.transferId;
+      openReceipt(targetId);
+    };
+
     return (
       <ReceivingCompletionSuccessHost
         completion={pendingCompletionSuccess}
+        persistedTransfer={selectedTransfer}
         toastMessage={toastMessage}
+        onNavigate={onNavigate}
+        onBack={onBack}
+        onViewDetail={handleViewDetail}
         onDismissToList={handleDismissToList}
       />
     );
   }
 
   if (viewMode === 'FALLBACK' || !selectedTransfer) {
+    const canRecoverPersistedTarget = Boolean(lastPersistedNavigationTarget);
+
     return (
       <MobileAppShell
         screenId="P2-RECEIVING-DETAIL-FALLBACK"
@@ -602,19 +676,60 @@ export const ReceivingDetailScreen: React.FC<ModuleRouteRendererProps> = ({
           backAriaLabel="Quay lại danh sách phiếu nhận"
         />
         <main className="flex-1 bg-[#F9FAFB] px-[16px] py-[48px] text-center">
-          <p className="text-[15px] font-semibold text-[#101828]">
-            Chưa chọn phiếu nhận hợp lệ cho {activeWarehouse.name}
-          </p>
-          <p className="mt-[6px] text-[13px] text-[#6A7282]">
-            Vui lòng quay lại danh sách phiếu nhận để chọn phiếu cần xử lý.
-          </p>
-          <button
-            type="button"
-            onClick={() => onNavigate(P2_ROUTE_PATHS.LIST)}
-            className="mt-[18px] h-[44px] px-[20px] rounded-[10px] bg-[#155DFC] text-white text-[14px] font-semibold cursor-pointer"
-          >
-            Về danh sách phiếu nhận
-          </button>
+          {canRecoverPersistedTarget && lastPersistedNavigationTarget ? (
+            <div
+              data-p2-nav-recovery-card="true"
+              className="mx-auto max-w-[340px] bg-white border border-[#E5E7EB] rounded-[14px] p-[18px] space-y-[12px]"
+            >
+              <p className="text-[15px] font-semibold text-[#101828]">
+                Phiếu nhận {lastPersistedNavigationTarget.receiptCode} đã được lưu thành công
+              </p>
+              <p className="text-[13px] text-[#6A7282]">
+                Không thể tự động chuyển màn hình. Bạn có thể mở trực tiếp chi tiết phiếu đã lưu mà không tạo trùng dữ liệu.
+              </p>
+              <div className="flex flex-col gap-[8px] pt-[4px]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const targetId = lastPersistedNavigationTarget.transferId;
+                    clearLastPersistedNavigationTarget();
+                    if (openReceipt(targetId)) {
+                      onNavigate(P2_ROUTE_PATHS.DETAIL);
+                    }
+                  }}
+                  className="w-full h-[44px] px-[20px] rounded-[10px] bg-[#155DFC] text-white text-[14px] font-semibold hover:bg-[#1447E6] cursor-pointer"
+                >
+                  Mở chi tiết phiếu {lastPersistedNavigationTarget.receiptCode}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearLastPersistedNavigationTarget();
+                    onNavigate(P2_ROUTE_PATHS.LIST);
+                  }}
+                  className="w-full h-[44px] px-[20px] rounded-[10px] border border-[#D1D5DC] bg-white text-[#364153] text-[14px] font-semibold hover:bg-[#F9FAFB] cursor-pointer"
+                >
+                  Về danh sách phiếu nhận
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+              <p className="text-[15px] font-semibold text-[#101828]">
+                Chưa chọn phiếu nhận hợp lệ cho {activeWarehouse.name}
+              </p>
+              <p className="mt-[6px] text-[13px] text-[#6A7282]">
+                Vui lòng quay lại danh sách phiếu nhận để chọn phiếu cần xử lý.
+              </p>
+              <button
+                type="button"
+                onClick={() => onNavigate(P2_ROUTE_PATHS.LIST)}
+                className="mt-[18px] h-[44px] px-[20px] rounded-[10px] bg-[#155DFC] text-white text-[14px] font-semibold cursor-pointer"
+              >
+                Về danh sách phiếu nhận
+              </button>
+            </>
+          )}
         </main>
       </MobileAppShell>
     );
@@ -644,6 +759,7 @@ export const ReceivingDetailScreen: React.FC<ModuleRouteRendererProps> = ({
   return (
     <NonRfidReceivingEditorView
       transfer={selectedTransfer}
+      onNavigate={onNavigate}
       onBack={onBack}
     />
   );

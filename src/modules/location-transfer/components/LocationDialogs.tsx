@@ -48,7 +48,7 @@ export const LocationQrSuccessDialog: React.FC<{
         <button
           type="button"
           onClick={onConfirm}
-          className="mt-[20px] w-full min-h-[40px] px-[16px] py-[8px] rounded-[8px] bg-[#030213] hover:bg-[#1E2939] text-white text-[14px] font-semibold transition-colors cursor-pointer"
+          className="mt-[20px] w-full min-h-[44px] px-[16px] py-[10px] rounded-[10px] bg-[#155DFC] hover:bg-[#1447E6] text-white text-[14px] font-semibold transition-colors cursor-pointer"
         >
           Đồng ý &amp; Chuyển hướng
         </button>
@@ -256,14 +256,24 @@ export const LocationTransferLoadingDialog: React.FC<{ open: boolean }> = ({
 };
 
 /**
- * Node 2458:4163 — Popup confirm Chuyển EPC thành công (Section XXXVIII).
+ * Node 2458:4163 — Popup confirm Chuyển EPC thành công (Section XXXVIII + Refinement #13 REQ-06).
+ * Uses HMK Primary Blue CTA ("Về danh sách") and preserves non-blank underlying screen.
  */
 export const LocationTransferSuccessDialog: React.FC<{
   open: boolean;
   movedCount: number;
   destinationPath: string;
+  documentCode?: string;
+  ctaLabel?: string;
   onConfirm: () => void;
-}> = ({ open, movedCount, destinationPath, onConfirm }) => {
+}> = ({
+  open,
+  movedCount,
+  destinationPath,
+  documentCode,
+  ctaLabel = 'Về danh sách',
+  onConfirm,
+}) => {
   if (!open) return null;
 
   return (
@@ -274,7 +284,7 @@ export const LocationTransferSuccessDialog: React.FC<{
       data-source-node-id="2458:4163"
       className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center px-[16px]"
     >
-      <div className="w-full max-w-[361px] bg-white rounded-[10px] p-[24px] shadow-xl border border-[#E5E7EB] flex flex-col items-center text-center">
+      <div className="w-full max-w-[361px] bg-white rounded-[16px] p-[24px] shadow-xl border border-[#E5E7EB] flex flex-col items-center text-center">
         <div className="w-[56px] h-[56px] rounded-full bg-[#DCFCE7] flex items-center justify-center text-[#00A63E]">
           <CheckCircle2 size={32} strokeWidth={2} aria-hidden="true" />
         </div>
@@ -286,7 +296,13 @@ export const LocationTransferSuccessDialog: React.FC<{
           Chuyển {formatCountTwoDigits(movedCount)} EPC thành công!
         </h2>
 
-        <div className="mt-[16px] w-full rounded-[10px] bg-[#F0FDF4] border border-[#B9F8CF] px-[14px] py-[12px] text-center">
+        {documentCode && (
+          <p className="mt-[4px] text-[13px] font-semibold text-[#4A5565]">
+            Mã phiếu: {documentCode}
+          </p>
+        )}
+
+        <div className="mt-[14px] w-full rounded-[10px] bg-[#F0FDF4] border border-[#B9F8CF] px-[14px] py-[12px] text-center">
           <p className="text-[14px] font-semibold leading-[21px] text-[#016630] break-words">
             {destinationPath}
           </p>
@@ -295,9 +311,9 @@ export const LocationTransferSuccessDialog: React.FC<{
         <button
           type="button"
           onClick={onConfirm}
-          className="mt-[20px] w-full min-h-[40px] px-[16px] py-[8px] rounded-[8px] bg-[#030213] hover:bg-[#1E2939] text-white text-[14px] font-semibold transition-colors cursor-pointer"
+          className="mt-[20px] w-full min-h-[44px] px-[16px] py-[10px] rounded-[10px] bg-[#155DFC] hover:bg-[#1447E6] text-white text-[14px] font-semibold transition-colors cursor-pointer"
         >
-          Đồng ý
+          {ctaLabel}
         </button>
       </div>
     </div>

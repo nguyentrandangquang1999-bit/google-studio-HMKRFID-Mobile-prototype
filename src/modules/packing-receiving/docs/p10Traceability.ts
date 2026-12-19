@@ -72,7 +72,7 @@ export const P10_V2_SOURCE_COVERAGE_MATRIX: readonly P10FigmaNodeTraceability[] 
   { nodeId: '1710:2772', cluster: 'RFID_EDITOR', title: 'Chỉnh sửa / Hủy gán EPC trong Phiếu Nhập Nháp đã mở lại', implementedBy: 'ReceivingEpcDetailScreen' },
 
   // RFID Scanner & EPC Detail (8)
-  { nodeId: '1710:907', cluster: 'RFID_SCANNER_AND_EPC_DETAIL', title: 'Quét EPC (Nhận hàng) — Quét RFID thô (không có Tìm EPC theo Notice 1626:14)', implementedBy: 'ReceivingRfidScannerScreen' },
+  { nodeId: '1710:907', cluster: 'RFID_SCANNER_AND_EPC_DETAIL', title: 'Quét EPC (Nhập hàng) — Quét RFID thô (không có Tìm EPC theo Notice 1626:14)', implementedBy: 'ReceivingRfidScannerScreen' },
   { nodeId: '1710:1029', cluster: 'RFID_SCANNER_AND_EPC_DETAIL', title: 'Chi tiết EPC — Tab Hợp lệ (Chế độ xem + nút Tìm EPC)', implementedBy: 'ReceivingEpcDetailScreen' },
   { nodeId: '1710:1152', cluster: 'RFID_SCANNER_AND_EPC_DETAIL', title: 'Chi tiết EPC — Tìm kiếm mã EPC trong danh sách đã quét', implementedBy: 'ReceivingEpcDetailScreen' },
   { nodeId: '1710:1198', cluster: 'RFID_SCANNER_AND_EPC_DETAIL', title: 'Chi tiết EPC — Tab Không hợp lệ (hiển thị lý do lỗi & nút xóa)', implementedBy: 'ReceivingEpcDetailScreen' },

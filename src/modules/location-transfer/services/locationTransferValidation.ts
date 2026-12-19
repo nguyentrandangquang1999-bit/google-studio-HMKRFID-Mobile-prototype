@@ -5,10 +5,16 @@ import {
 } from '../../../domain/models/epcLifecycle';
 import {
   LocationScanMode,
+  LocationTransferOperation,
+  P3DestinationScopeSnapshot,
   P3EpcValidationOutcome,
   P3GroupedEpcSummary,
+  P3LocationScopeLevel,
   P3RecordedEpc,
+  P3ScopeSnapshotEpcItem,
+  P3ScopeSnapshotSkuItem,
   P3SkuEpcGroup,
+  P3UnscannedLocalSkuItem,
 } from '../../../domain/models/locationTransfer';
 import { isSkuOperationalForTransactions } from '../../../domain/models/parentProduct';
 import {
@@ -17,6 +23,7 @@ import {
   TrackingMode,
 } from '../../../domain/models/types';
 import { normalizeVietnameseSearchText } from '../../foundation/searchUtils';
+import { resolveP3DestinationScope } from './locationHierarchyService';
 
 export const UNRESOLVED_P3_SKU_KEY = 'UNRESOLVED::UNKNOWN';
 
@@ -227,8 +234,18 @@ export function validateScannedEpcForLocationTransfer(
     };
   }
 
-  // 5. Already at exact destination location (blocking non-movable)
-  if (epc.locationId === params.destinationLocationId) {
+  // 5. Already at exact destination scope (blocking non-movable across all 4 levels: Kho/Phòng/Kệ/Ô)
+  const resolvedDest = resolveP3DestinationScope(
+    dataset,
+    params.activeWarehouseId,
+    params.destinationLocationId
+  );
+  const targetPhysicalLocationId =
+    resolvedDest.valid && resolvedDest.scope
+      ? resolvedDest.scope.targetPhysicalLocationId
+      : params.destinationLocationId;
+
+  if (epc.locationId === targetPhysicalLocationId) {
     return {
       ...base,
       validationOutcome: P3EpcValidationOutcome.INVALID_ALREADY_AT_DESTINATION,
@@ -453,17 +470,111 @@ export function getEligibleLocalScanSkus(
 }
 
 /**
+ * Phase 08 Refinement #13 (REQ-02):
+ * Computes the canonical Destination-Scoped SKU/EPC Snapshot for any selected 4-level scope
+ * (`WAREHOUSE`, `ROOM`, `SHELF`, `BIN`) strictly from live SharedDomainDataset.
+ * - Deduplicates EPCs strictly by `epc.id` (zero double counting across nested levels).
+ * - Only includes operational RFID SKUs and active/returned non-in-transit EPCs inside the scope.
+ * - Never fabricates SKUs or EPCs and never mutates live domain state.
+ */
+export function buildP3LocationScopeSnapshot(
+  dataset: SharedDomainDataset,
+  activeWarehouseId: string,
+  rawScopeId: string | null | undefined
+): P3DestinationScopeSnapshot | null {
+  if (!rawScopeId) return null;
+  const resolved = resolveP3DestinationScope(
+    dataset,
+    activeWarehouseId,
+    rawScopeId
+  );
+  if (!resolved.valid || !resolved.scope) {
+    return null;
+  }
+
+  const scope = resolved.scope;
+  const descendantSet = new Set(scope.descendantLocationIds);
+  const skuById = new Map(dataset.skus.map((s) => [s.id, s]));
+  const seenEpcIds = new Set<string>();
+  const epcsBySkuId = new Map<string, P3ScopeSnapshotEpcItem[]>();
+
+  for (const epc of dataset.epcs) {
+    if (seenEpcIds.has(epc.id)) continue;
+    if (epc.warehouseId !== activeWarehouseId) continue;
+    if (
+      epc.lifecycleState !== ProductEpcLifecycleState.ACTIVE &&
+      epc.lifecycleState !== ProductEpcLifecycleState.RETURNED
+    ) {
+      continue;
+    }
+    if (epc.activeTransferId) continue;
+
+    const sku = skuById.get(epc.skuId);
+    if (
+      !sku ||
+      sku.trackingMode !== TrackingMode.RFID ||
+      !isSkuOperationalForTransactions(sku)
+    ) {
+      continue;
+    }
+
+    const inScope =
+      scope.scopeLevel === 'WAREHOUSE'
+        ? true
+        : epc.locationId !== null && descendantSet.has(epc.locationId);
+
+    if (!inScope) continue;
+
+    seenEpcIds.add(epc.id);
+    const list = epcsBySkuId.get(sku.id) ?? [];
+    list.push({
+      epcId: epc.id,
+      epcCode: epc.epcCode,
+      skuId: sku.id,
+      locationId: epc.locationId,
+      lifecycleState: epc.lifecycleState,
+    });
+    epcsBySkuId.set(sku.id, list);
+  }
+
+  const skuItems: P3ScopeSnapshotSkuItem[] = [];
+  for (const [skuId, epcs] of epcsBySkuId.entries()) {
+    const sku = skuById.get(skuId);
+    if (!sku) continue;
+    epcs.sort((a, b) => a.epcCode.localeCompare(b.epcCode));
+    skuItems.push({
+      skuId: sku.id,
+      skuCode: sku.code,
+      skuName: sku.name,
+      epcs,
+      epcCount: epcs.length,
+    });
+  }
+
+  skuItems.sort((a, b) => a.skuCode.localeCompare(b.skuCode));
+
+  return {
+    scopeId: scope.scopeId,
+    scopeLevel: scope.scopeLevel,
+    fullPath: scope.fullPath,
+    skuItems,
+    totalEpcCount: seenEpcIds.size,
+  };
+}
+
+/**
  * Phase 07 R2.2 (`HUMAN_BA_P3_DESTINATION_RESULT_TABS_V1.0`):
  * Merges a newly recorded Global or Local RFID scan batch into the active P3 working operation
  * for the same warehouse and destination without losing prior scans or duplicating canonical EPCs.
  */
 export function mergeP3ScanBatchIntoOperation(
-  existing: import('../../../domain/models/locationTransfer').LocationTransferOperation | null,
+  existing: LocationTransferOperation | null,
   incoming: {
     operationId: string;
     activeWarehouseId: string;
     destinationLocationId: string;
     destinationLocationPath: string;
+    destinationScopeLevel?: P3LocationScopeLevel;
     scanMode: LocationScanMode;
     selectedSkuId: string | null;
     selectedSkuCode: string | null;
@@ -471,7 +582,7 @@ export function mergeP3ScanBatchIntoOperation(
     recordedInvalidEpcs: P3RecordedEpc[];
     nowIso: string;
   }
-): import('../../../domain/models/locationTransfer').LocationTransferOperation {
+): LocationTransferOperation {
   const canMerge =
     existing !== null &&
     existing.activeWarehouseId === incoming.activeWarehouseId &&
@@ -483,6 +594,7 @@ export function mergeP3ScanBatchIntoOperation(
       activeWarehouseId: incoming.activeWarehouseId,
       destinationLocationId: incoming.destinationLocationId,
       destinationLocationPath: incoming.destinationLocationPath,
+      destinationScopeLevel: incoming.destinationScopeLevel,
       scanMode: incoming.scanMode,
       selectedSkuId:
         incoming.scanMode === LocationScanMode.LOCAL
@@ -540,6 +652,8 @@ export function mergeP3ScanBatchIntoOperation(
     activeWarehouseId: incoming.activeWarehouseId,
     destinationLocationId: incoming.destinationLocationId,
     destinationLocationPath: incoming.destinationLocationPath,
+    destinationScopeLevel:
+      incoming.destinationScopeLevel ?? existing.destinationScopeLevel,
     scanMode: staysSingleLocalSku
       ? LocationScanMode.LOCAL
       : LocationScanMode.GLOBAL,
@@ -555,13 +669,14 @@ export function mergeP3ScanBatchIntoOperation(
 /**
  * Computes the presentation-only "Chưa quét" Local Scan SKU scope.
  * Never fabricates expected EPC identities or dumps warehouse stock.
- * Only lists SKUs explicitly added via "Tìm và Thêm SKU" that do not yet have any scanned EPCs.
+ * Only lists SKUs explicitly added that do not yet have any scanned EPCs.
  */
 export function computeP3UnscannedLocalSkus(
   dataset: SharedDomainDataset,
   localSelectedSkuIds: readonly string[],
-  grouping: P3GroupedEpcSummary
-): import('../../../domain/models/locationTransfer').P3UnscannedLocalSkuItem[] {
+  grouping: P3GroupedEpcSummary,
+  snapshot?: P3DestinationScopeSnapshot | null
+): P3UnscannedLocalSkuItem[] {
   if (localSelectedSkuIds.length === 0) {
     return [];
   }
@@ -572,8 +687,14 @@ export function computeP3UnscannedLocalSkus(
     }
   }
 
-  const result: import('../../../domain/models/locationTransfer').P3UnscannedLocalSkuItem[] =
-    [];
+  const snapshotCountBySku = new Map<string, number>();
+  if (snapshot) {
+    for (const item of snapshot.skuItems) {
+      snapshotCountBySku.set(item.skuId, item.epcCount);
+    }
+  }
+
+  const result: P3UnscannedLocalSkuItem[] = [];
   for (const skuId of localSelectedSkuIds) {
     if (scannedSkuIds.has(skuId)) continue;
     const sku = dataset.skus.find((s) => s.id === skuId);
@@ -582,8 +703,103 @@ export function computeP3UnscannedLocalSkus(
       skuId: sku.id,
       skuCode: sku.code,
       skuName: sku.name,
+      snapshotEpcCount: snapshotCountBySku.get(sku.id),
     });
   }
   return result;
 }
+
+/**
+ * Phase 08 Refinement #13 (REQ-03):
+ * Removes all recorded EPCs (valid and invalid) belonging to the specified SKU IDs
+ * from an active P3 working operation when the operator confirms removing those SKUs.
+ * Never mutates EPC Master or inventory.
+ */
+export function removeSkusFromP3Operation(
+  operation: LocationTransferOperation,
+  skuIds: readonly string[]
+): {
+  operation: LocationTransferOperation;
+  removedValidCount: number;
+  removedInvalidCount: number;
+} {
+  const targetSkuIds = new Set(skuIds.filter(Boolean));
+  if (targetSkuIds.size === 0) {
+    return { operation, removedValidCount: 0, removedInvalidCount: 0 };
+  }
+
+  const nextValid = operation.recordedValidEpcs.filter(
+    (e) => !e.skuId || !targetSkuIds.has(e.skuId)
+  );
+  const nextInvalid = operation.recordedInvalidEpcs.filter(
+    (e) => !e.skuId || !targetSkuIds.has(e.skuId)
+  );
+  const removedValidCount = operation.recordedValidEpcs.length - nextValid.length;
+  const removedInvalidCount =
+    operation.recordedInvalidEpcs.length - nextInvalid.length;
+
+  if (removedValidCount === 0 && removedInvalidCount === 0) {
+    return { operation, removedValidCount: 0, removedInvalidCount: 0 };
+  }
+
+  return {
+    operation: {
+      ...operation,
+      recordedValidEpcs: nextValid,
+      recordedInvalidEpcs: nextInvalid,
+      updatedAt: new Date().toISOString(),
+    },
+    removedValidCount,
+    removedInvalidCount,
+  };
+}
+
+/**
+ * Phase 08 Refinement #09 (REQ-02):
+ * Removes selected canonical VALID EPC codes from an active P3 Location Transfer operation.
+ * - Acts strictly on canonical EPC IDs (never positional array index).
+ * - Preserves all remaining valid & invalid EPCs untouched.
+ * - ZERO mutation to EPC Master or inventory; removed EPCs can be explicitly rescanned
+ *   with fresh live domain revalidation.
+ */
+export function removeValidEpcsFromP3Operation(
+  operation: LocationTransferOperation,
+  epcCodes: readonly string[]
+): {
+  operation: LocationTransferOperation;
+  removedCount: number;
+  removedEpcCodes: string[];
+} {
+  const targetCodes = new Set(
+    epcCodes.map((c) => c.trim().toUpperCase()).filter(Boolean)
+  );
+  if (targetCodes.size === 0) {
+    return { operation, removedCount: 0, removedEpcCodes: [] };
+  }
+
+  const removedEpcCodes: string[] = [];
+  const nextValid = operation.recordedValidEpcs.filter((item) => {
+    const norm = item.epcCode.trim().toUpperCase();
+    if (targetCodes.has(norm)) {
+      removedEpcCodes.push(item.epcCode);
+      return false;
+    }
+    return true;
+  });
+
+  if (removedEpcCodes.length === 0) {
+    return { operation, removedCount: 0, removedEpcCodes: [] };
+  }
+
+  return {
+    operation: {
+      ...operation,
+      recordedValidEpcs: nextValid,
+      updatedAt: new Date().toISOString(),
+    },
+    removedCount: removedEpcCodes.length,
+    removedEpcCodes,
+  };
+}
+
 

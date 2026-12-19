@@ -19,6 +19,7 @@ import {
 } from '../../../components/shared/EpcSortFilterControls';
 import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import { createReturnToListFabAction } from '../../../components/shared/ReturnToListControls';
 import {
   EpcBatchDocument,
   RecordedBatchValidResult,
@@ -393,16 +394,12 @@ export const EpcBatchCompletedScreen: React.FC<
         </section>
       </div>
 
-      {/* Section 04 — Read-Only Global Floating Action Menu ("Quay lại" ONLY; direct Reopen stays in warning section) */}
+      {/* Section 04 — Read-Only Global Floating Action Menu ("Về danh sách" ONLY; direct Reopen stays in warning section) */}
       <GlobalFloatingActionMenu
         actions={[
-          {
-            id: 'back-to-list',
-            label: 'Quay lại',
-            tone: 'neutral',
-            icon: <ArrowLeft size={17} aria-hidden="true" />,
-            onClick: onBackToList,
-          },
+          createReturnToListFabAction(onBackToList, {
+            id: 'p9-completed-return-to-list',
+          }),
         ]}
         hidden={
           confirmOpen ||

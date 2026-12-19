@@ -5,13 +5,23 @@ import {
   Info,
   MapPin,
 } from 'lucide-react';
-import React from 'react';
+import React, { useEffect, useMemo } from 'react';
+import {
+  BulkInvalidEpcRemovalDialog,
+  InvalidSkuBulkSelectionBar,
+} from '../../../components/shared/InvalidSkuBulkRemovalControls';
 import {
   StocktakeResultTabKey,
   StocktakeSkuAnalysisGroup,
 } from '../../../domain/models/stocktake';
-import { StocktakeGroupedSkuCard } from './StocktakeGroupedSkuCard';
+import { formatEpcSequenceNumber } from '../../../services/utils/epcListUtils';
+import {
+  InvalidSkuBulkRemovalImpact,
+  InvalidSkuGroupDescriptor,
+  useInvalidSkuBulkSelection,
+} from '../../../services/utils/invalidSkuBulkRemovalUtils';
 import { formatTabCountTwoDigits } from '../services/stocktakeSkuReadModel';
+import { StocktakeGroupedSkuCard } from './StocktakeGroupedSkuCard';
 
 export interface StocktakeViewedLocationOption {
   locationId: string;
@@ -35,12 +45,24 @@ export interface StocktakeResultTabsPanelProps {
   expectedEpcCount: number;
   isLocationScanned: boolean;
   onSelectSkuGroup: (group: StocktakeSkuAnalysisGroup) => void;
+  /** Phase 08 Refinement #12 REQ-02: Hide redundant 'Vị trí đang xem' block when single scope is already displayed above */
+  hideLocationContext?: boolean;
+  /** Phase 08 Refinement #12 REQ-06: Hide header '{N} EPC dự kiến' when unified StocktakeQuantitySummaryCard is shown above */
+  hideHeaderExpectedCount?: boolean;
+  /** Phase 08 Refinement #16: Optional SKU-level Bulk Invalid EPC Removal on editable DRAFT working analysis */
+  allowBulkInvalidRemoval?: boolean;
+  onBulkRemoveInvalidEpcs?: (
+    epcCodes: string[],
+    impact: InvalidSkuBulkRemovalImpact
+  ) => void;
+  onInvalidBulkModalOpenChange?: (open: boolean) => void;
 }
 
 /**
  * Reusable 3-Tab Stocktake Result Panel (Góp ý #1.1 — HUMAN_BA_P5_STOCKTAKE_UX_OVERRIDE_V1.0).
  * Reuses Updated 29/04 Master visual language (2695:196, 2695:253, 2695:339) and StocktakeGroupedSkuCard.
- * - Enforces single-location viewing scope ("Vị trí đang xem") so EPCs across multiple bins never mix.
+ * - Enforces single-location viewing scope ("Vị trí đang xem") for legacy multi-location documents.
+ * - Hides redundant location context block when single Location Scope is already shown above (Refinement #12 REQ-02).
  * - Supports Create Preview mode (read-only live preview + helper banner) and Document Detail mode.
  */
 export const StocktakeResultTabsPanel: React.FC<StocktakeResultTabsPanelProps> = ({
@@ -57,9 +79,45 @@ export const StocktakeResultTabsPanel: React.FC<StocktakeResultTabsPanelProps> =
   expectedEpcCount,
   isLocationScanned,
   onSelectSkuGroup,
+  hideLocationContext = false,
+  hideHeaderExpectedCount = false,
+  allowBulkInvalidRemoval = false,
+  onBulkRemoveInvalidEpcs,
+  onInvalidBulkModalOpenChange,
 }) => {
   const currentLocation =
     locations.find((l) => l.locationId === viewedLocationId) ?? locations[0];
+
+  const isBulkInvalidEnabled =
+    mode === 'DOCUMENT_DETAIL' &&
+    allowBulkInvalidRemoval &&
+    Boolean(onBulkRemoveInvalidEpcs);
+
+  const p5PanelInvalidDescriptor = useMemo<
+    InvalidSkuGroupDescriptor<StocktakeSkuAnalysisGroup>
+  >(
+    () => ({
+      getGroupId: (g) => g.skuKey,
+      isUnknownGroup: (g) => !g.skuId || g.skuKey.startsWith('UNKNOWN'),
+      getInvalidEpcCount: (g) => g.invalidObservedEpcs.length,
+      getRetainedValidEpcCount: (g) => g.validObservedEpcs.length,
+      getTargetInvalidIds: (g) => g.invalidObservedEpcs.map((e) => e.epcCode),
+      isPreservedExpectedGroup: (g) => g.expectedEpcs.length > 0,
+    }),
+    []
+  );
+
+  const invalidBulkSelection = useInvalidSkuBulkSelection({
+    allInvalidGroups: invalidGroups,
+    visibleInvalidGroups:
+      isBulkInvalidEnabled && activeTab === 'INVALID' ? invalidGroups : [],
+    descriptor: p5PanelInvalidDescriptor,
+    resetKey: `${mode}::${currentLocation?.locationId ?? 'NONE'}::${activeTab}`,
+  });
+
+  useEffect(() => {
+    onInvalidBulkModalOpenChange?.(invalidBulkSelection.dialogOpen);
+  }, [invalidBulkSelection.dialogOpen, onInvalidBulkModalOpenChange]);
 
   if (!currentLocation) {
     return null;
@@ -101,9 +159,11 @@ export const StocktakeResultTabsPanel: React.FC<StocktakeResultTabsPanelProps> =
         <h2 className="text-[15px] font-semibold leading-[22px] text-[#101828]">
           {sectionTitle}
         </h2>
-        <span className="shrink-0 text-[12px] font-medium text-[#6A7282] tabular-nums">
-          {expectedEpcCount} EPC dự kiến
-        </span>
+        {!hideHeaderExpectedCount && (
+          <span className="shrink-0 text-[12px] font-medium text-[#6A7282] tabular-nums">
+            {expectedEpcCount} EPC dự kiến
+          </span>
+        )}
       </div>
 
       {/* Create Preview Helper Banner (P5-UX-006 / AC-14) */}
@@ -123,40 +183,42 @@ export const StocktakeResultTabsPanel: React.FC<StocktakeResultTabsPanelProps> =
         </div>
       )}
 
-      {/* Viewed Location Scope Indicator / Compact Multi-Location Selector (P5-UX-007) */}
-      <div className="rounded-[12px] border border-[#E5E7EB] bg-[#F9FAFB] px-[12px] py-[10px] space-y-[6px]">
-        <div className="flex items-center gap-[6px] text-[12px] font-medium text-[#4A5565]">
-          <MapPin size={14} className="shrink-0 text-[#155DFC]" aria-hidden="true" />
-          <span>Vị trí đang xem:</span>
-        </div>
-
-        {locations.length > 1 ? (
-          <div className="relative">
-            <select
-              aria-label="Chọn vị trí đang xem"
-              value={currentLocation.locationId}
-              onChange={(e) => onChangeViewedLocation(e.target.value)}
-              className="w-full h-[38px] pl-[12px] pr-[34px] rounded-[10px] border border-[#BEDBFF] bg-white text-[13px] font-semibold text-[#101828] appearance-none focus:outline-none focus:border-[#155DFC] cursor-pointer"
-            >
-              {locations.map((loc) => (
-                <option key={loc.locationId} value={loc.locationId}>
-                  {loc.locationPathSnapshot}
-                  {loc.badgeText ? ` (${loc.badgeText})` : ''}
-                </option>
-              ))}
-            </select>
-            <ChevronDown
-              size={16}
-              className="pointer-events-none absolute right-[10px] top-1/2 -translate-y-1/2 text-[#6A7282]"
-              aria-hidden="true"
-            />
+      {/* Viewed Location Scope Indicator (hidden per Refinement #12 REQ-02 when single scope is already shown above) */}
+      {!hideLocationContext && (
+        <div className="rounded-[12px] border border-[#E5E7EB] bg-[#F9FAFB] px-[12px] py-[10px] space-y-[6px]">
+          <div className="flex items-center gap-[6px] text-[12px] font-medium text-[#4A5565]">
+            <MapPin size={14} className="shrink-0 text-[#155DFC]" aria-hidden="true" />
+            <span>Vị trí đang xem:</span>
           </div>
-        ) : (
-          <p className="text-[13px] font-semibold leading-[19px] text-[#101828] break-words">
-            {currentLocation.locationPathSnapshot}
-          </p>
-        )}
-      </div>
+
+          {locations.length > 1 ? (
+            <div className="relative">
+              <select
+                aria-label="Chọn vị trí đang xem"
+                value={currentLocation.locationId}
+                onChange={(e) => onChangeViewedLocation(e.target.value)}
+                className="w-full h-[38px] pl-[12px] pr-[34px] rounded-[10px] border border-[#BEDBFF] bg-white text-[13px] font-semibold text-[#101828] appearance-none focus:outline-none focus:border-[#155DFC] cursor-pointer"
+              >
+                {locations.map((loc) => (
+                  <option key={loc.locationId} value={loc.locationId}>
+                    {loc.locationPathSnapshot}
+                    {loc.badgeText ? ` (${loc.badgeText})` : ''}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown
+                size={16}
+                className="pointer-events-none absolute right-[10px] top-1/2 -translate-y-1/2 text-[#6A7282]"
+                aria-hidden="true"
+              />
+            </div>
+          ) : (
+            <p className="text-[13px] font-semibold leading-[19px] text-[#101828] break-words">
+              {currentLocation.locationPathSnapshot}
+            </p>
+          )}
+        </div>
+      )}
 
       {/* Three Canonical Updated 29/04 Tabs: Chưa quét | Hợp lệ | Không hợp lệ */}
       <div
@@ -217,6 +279,19 @@ export const StocktakeResultTabsPanel: React.FC<StocktakeResultTabsPanelProps> =
         </div>
       )}
 
+      {/* Refinement #16: SKU-Level Bulk Invalid EPC Selection Toolbar (editable DRAFT working analysis only) */}
+      {isBulkInvalidEnabled &&
+        activeTab === 'INVALID' &&
+        invalidGroups.length > 0 && (
+          <InvalidSkuBulkSelectionBar
+            visibleCount={invalidGroups.length}
+            selectAllState={invalidBulkSelection.selectAllState}
+            impact={invalidBulkSelection.impact}
+            onToggleSelectAll={invalidBulkSelection.toggleSelectAllVisible}
+            onRequestBulkRemove={invalidBulkSelection.requestOpenDialog}
+          />
+        )}
+
       {/* SKU Card List or Truthful Empty State */}
       {activeGroups.length === 0 ? (
         <div className="rounded-[14px] border border-[#E5E5E5] bg-[#FAFAFA] px-[14px] py-[24px] text-center">
@@ -248,15 +323,45 @@ export const StocktakeResultTabsPanel: React.FC<StocktakeResultTabsPanelProps> =
         </div>
       ) : (
         <div className="space-y-[10px]">
-          {activeGroups.map((group) => (
-            <StocktakeGroupedSkuCard
-              key={`${currentLocation.locationId}:${group.skuKey}`}
-              group={group}
-              variant="SCAN_RESULT"
-              onSelect={onSelectSkuGroup}
-            />
-          ))}
+          {activeGroups.map((group, idx) => {
+            const showCheckbox = isBulkInvalidEnabled && activeTab === 'INVALID';
+            return (
+              <StocktakeGroupedSkuCard
+                key={`${currentLocation.locationId}:${group.skuKey}`}
+                group={group}
+                variant="SCAN_RESULT"
+                sequenceLabel={formatEpcSequenceNumber(idx + 1)}
+                selectable={showCheckbox}
+                selected={
+                  showCheckbox && invalidBulkSelection.isSelected(group.skuKey)
+                }
+                onToggleSelect={
+                  showCheckbox
+                    ? () => invalidBulkSelection.toggleGroup(group.skuKey)
+                    : undefined
+                }
+                onSelect={onSelectSkuGroup}
+              />
+            );
+          })}
         </div>
+      )}
+
+      {isBulkInvalidEnabled && onBulkRemoveInvalidEpcs && (
+        <BulkInvalidEpcRemovalDialog
+          open={invalidBulkSelection.dialogOpen}
+          impact={invalidBulkSelection.impact}
+          isSubmitting={invalidBulkSelection.isSubmitting}
+          onCancel={invalidBulkSelection.closeDialog}
+          onConfirm={() => {
+            void invalidBulkSelection.confirmRemoval((currentImpact) => {
+              onBulkRemoveInvalidEpcs(
+                currentImpact.targetInvalidIds,
+                currentImpact
+              );
+            });
+          }}
+        />
       )}
     </section>
   );

@@ -24,9 +24,18 @@ import { AppHeader } from '../../../components/shared/AppHeader';
 import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
 import {
+  createReturnToListFabAction,
+  ReturnToListGuardDialog,
+} from '../../../components/shared/ReturnToListControls';
+import {
   isPackingListDocument,
   SupplierReceivingStatus,
 } from '../../../domain/models/packingReceiving';
+import {
+  evaluateReturnToListGuard,
+  resolveModuleReturnDestination,
+  ReturnToListGuardDecisionKind,
+} from '../../../services/navigation/returnToListPolicy';
 import { P10_ROUTE_PATHS } from '../p10Routes';
 import {
   buildCommittedReceiptLineViews,
@@ -43,9 +52,15 @@ export const ReceivingQuantityScreen: React.FC<ModuleRouteRendererProps> = ({
     dataset,
     receivingDocuments,
     workingReceipt,
+    workingReceiptDirty,
+    isWorkingReceiptPersistedDraft,
+    receiptEntryOrigin,
     activeReceiptLineId,
     setNonRfidQuantity,
     setHasPendingQuantityEdit,
+    saveCurrentDraft,
+    discardWorkingEdits,
+    showToast,
   } = usePackingReceiving();
 
   const isCompleted =
@@ -93,9 +108,13 @@ export const ReceivingQuantityScreen: React.FC<ModuleRouteRendererProps> = ({
 
   const committedLine = useMemo(() => {
     if (!workingReceipt || !isCompleted) return null;
-    const views = buildCommittedReceiptLineViews(workingReceipt, plSummary);
+    const views = buildCommittedReceiptLineViews(
+      workingReceipt,
+      plSummary,
+      receivingDocuments
+    );
     return views.find((cl) => cl.packingListLineId === activeReceiptLineId) ?? null;
-  }, [workingReceipt, isCompleted, plSummary, activeReceiptLineId]);
+  }, [workingReceipt, isCompleted, plSummary, receivingDocuments, activeReceiptLineId]);
 
   const initialValue =
     !isReadOnly && line && line.sessionQuantity > 0
@@ -103,6 +122,13 @@ export const ReceivingQuantityScreen: React.FC<ModuleRouteRendererProps> = ({
       : '';
   const [rawInput, setRawInput] = useState(initialValue);
   const [touched, setTouched] = useState(false);
+  const [returnGuardOpen, setReturnGuardOpen] = useState(false);
+  const [returnGuardKind, setReturnGuardKind] = useState<Exclude<
+    ReturnToListGuardDecisionKind,
+    'DIRECT_NAVIGATE'
+  > | null>(null);
+  const [returnCanSaveDraft, setReturnCanSaveDraft] = useState(false);
+  const [returnSaveError, setReturnSaveError] = useState<string | null>(null);
 
   // FINAL-F05: Sync pending quantity edit flag with navigation guard
   useEffect(() => {
@@ -196,6 +222,72 @@ export const ReceivingQuantityScreen: React.FC<ModuleRouteRendererProps> = ({
     onNavigate(P10_ROUTE_PATHS.RECEIPT_DETAIL);
   };
 
+  const hasPendingQuantityInput = !isReadOnly && rawInput !== initialValue;
+  const returnDestination = resolveModuleReturnDestination('P10', {
+    p10Origin:
+      receiptEntryOrigin === 'PL_DETAIL'
+        ? 'PACKING_LISTS'
+        : 'RECEIVING_DOCUMENTS',
+  });
+
+  const handleRequestReturnToList = () => {
+    setReturnSaveError(null);
+    if (isReadOnly) {
+      onNavigate(returnDestination);
+      return;
+    }
+    const decision = evaluateReturnToListGuard({
+      lifecycle: isWorkingReceiptPersistedDraft ? 'DRAFT' : 'NEW_WORKING',
+      isDirty: workingReceiptDirty || hasPendingQuantityInput,
+      isPersistedDraft: isWorkingReceiptPersistedDraft,
+      canSaveDraft: !hasPendingQuantityInput,
+    });
+    if (decision.kind === 'DIRECT_NAVIGATE') {
+      setHasPendingQuantityEdit(false);
+      if (!isWorkingReceiptPersistedDraft) {
+        discardWorkingEdits();
+      }
+      onNavigate(returnDestination);
+      return;
+    }
+    setReturnGuardKind(decision.kind);
+    setReturnCanSaveDraft(decision.canSaveDraft);
+    setReturnGuardOpen(true);
+  };
+
+  const handleSaveDraftAndReturn = () => {
+    setReturnSaveError(null);
+    const res = saveCurrentDraft();
+    if (!res.success) {
+      setReturnSaveError(
+        res.errorMessage ?? 'Không thể lưu tạm phiếu nhập. Vui lòng thử lại.'
+      );
+      return;
+    }
+    setHasPendingQuantityEdit(false);
+    setReturnGuardOpen(false);
+    showToast(
+      `Đã lưu tạm ${res.document?.documentCode ?? workingReceipt.documentCode}`,
+      'info'
+    );
+    onNavigate(returnDestination);
+  };
+
+  const handleDiscardAndReturn = () => {
+    setHasPendingQuantityEdit(false);
+    setReturnGuardOpen(false);
+    setReturnSaveError(null);
+    discardWorkingEdits();
+    onNavigate(returnDestination);
+  };
+
+  const handleCleanDraftReturn = () => {
+    setHasPendingQuantityEdit(false);
+    setReturnGuardOpen(false);
+    setReturnSaveError(null);
+    onNavigate(returnDestination);
+  };
+
   const sourceNodeId = excessDelta > 0 ? '1710:2653' : '1710:2491';
 
   return (
@@ -246,7 +338,7 @@ export const ReceivingQuantityScreen: React.FC<ModuleRouteRendererProps> = ({
         </section>
 
         {isReadOnly ? (
-          <section className="rounded-[12px] border border-[#E5E7EB] bg-white p-[16px] space-y-[10px]">
+          <section className="rounded-[12px] border border-[#E5E7EB] bg-white p-[16px] space-y-[12px]">
             <p className="text-[13px] font-medium text-[#4A5565]">
               {isCancelled
                 ? 'Số lượng tạm đã đóng băng trước khi hủy (chỉ xem)'
@@ -258,9 +350,41 @@ export const ReceivingQuantityScreen: React.FC<ModuleRouteRendererProps> = ({
                 : (committedLine?.committedQuantity ?? 0)}{' '}
               <span className="text-[14px] font-medium text-[#6A7282]">SP</span>
             </p>
-            {!isCancelled && (committedLine?.excessQuantity ?? 0) > 0 && (
+            {!isCancelled && committedLine && (
+              <div className="space-y-[6px] pt-[10px] border-t border-[#F3F4F6] text-[13px]">
+                <div className="flex items-center justify-between text-[#4A5565]">
+                  <span>Dự kiến trên Packing List</span>
+                  <span className="font-semibold text-[#101828]">
+                    {committedLine.expectedQuantity} SP
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[#4A5565]">
+                  <span>Đã nhận trước phiên này</span>
+                  <span className="font-semibold text-[#364153]">
+                    {committedLine.priorReceivedBeforeReceipt} SP
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[#4A5565]">
+                  <span>Thực nhận phiên này</span>
+                  <span className="font-semibold text-[#1447E6]">
+                    +{committedLine.committedQuantity} SP
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[#4A5565]">
+                  <span>Đã nhận sau phiên này</span>
+                  <span className="font-semibold text-[#008236]">
+                    {committedLine.cumulativeAfterReceipt} SP
+                  </span>
+                </div>
+              </div>
+            )}
+            {!isCancelled && committedLine && committedLine.excessQuantity > 0 && (
               <div className="rounded-[10px] border border-[#FFD6A7] bg-[#FFF7ED] p-[10px] text-[12px] font-medium text-[#CA3500]">
-                Nhận dư +{committedLine!.excessQuantity} so với dự kiến.
+                Nhận dư +{committedLine.excessQuantity} so với dự kiến (Đã nhận
+                trước {committedLine.priorReceivedBeforeReceipt} + Phiên này{' '}
+                {committedLine.committedQuantity} ={' '}
+                {committedLine.cumulativeAfterReceipt} /{' '}
+                {committedLine.expectedQuantity}).
               </div>
             )}
           </section>
@@ -362,6 +486,9 @@ export const ReceivingQuantityScreen: React.FC<ModuleRouteRendererProps> = ({
                   icon: <ArrowLeft size={17} aria-hidden="true" />,
                   onClick: () => onNavigate(P10_ROUTE_PATHS.RECEIPT_DETAIL),
                 },
+                createReturnToListFabAction(handleRequestReturnToList, {
+                  id: 'p10-qty-return-to-list',
+                }),
               ]
             : [
                 {
@@ -385,8 +512,32 @@ export const ReceivingQuantityScreen: React.FC<ModuleRouteRendererProps> = ({
                   icon: <X size={17} aria-hidden="true" />,
                   onClick: handleCancelEdit,
                 },
+                createReturnToListFabAction(handleRequestReturnToList, {
+                  id: 'p10-qty-return-to-list',
+                }),
               ]
         }
+        hidden={returnGuardOpen}
+      />
+
+      <ReturnToListGuardDialog
+        open={returnGuardOpen}
+        kind={returnGuardKind}
+        canSaveDraft={returnCanSaveDraft}
+        documentCode={workingReceipt.documentCode}
+        customDescription={
+          hasPendingQuantityInput && returnGuardKind === 'PROMPT_UNSAVED_CHANGES'
+            ? 'Số lượng bạn vừa nhập chưa được ghi nhận vào phiếu. Nếu về danh sách ngay bây giờ, các thay đổi chưa lưu sẽ bị bỏ qua.'
+            : undefined
+        }
+        saveError={returnSaveError}
+        onStay={() => {
+          setReturnGuardOpen(false);
+          setReturnSaveError(null);
+        }}
+        onSaveAndReturn={handleSaveDraftAndReturn}
+        onDiscardAndReturn={handleDiscardAndReturn}
+        onConfirmCleanDraftReturn={handleCleanDraftReturn}
       />
     </MobileAppShell>
   );

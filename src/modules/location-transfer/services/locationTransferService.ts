@@ -15,6 +15,7 @@ import {
   PermissionCheckInputActor,
 } from '../../../domain/models/permissions';
 import {
+  LocationTransferMovedEpcSnapshot,
   LocationTransferOperationRecord,
   SharedDomainDataset,
 } from '../../../domain/models/types';
@@ -26,7 +27,10 @@ import {
   MockDomainRepository,
   PersistenceOutcome,
 } from '../../../services/repositories/mockRepository';
-import { validateLeafDestinationLocation } from './locationHierarchyService';
+import {
+  formatLocationDisplayLabel,
+  resolveP3DestinationScope,
+} from './locationHierarchyService';
 import {
   isValidP3Outcome,
   validateScannedBatchForLocationTransfer,
@@ -219,16 +223,17 @@ function deductSourceBucketByType(
 function creditDestinationBucketByType(
   dataset: SharedDomainDataset,
   warehouseId: string,
-  destinationLocationId: string,
+  destinationLocationId: string | null,
   skuId: string,
   targetType: InventoryType,
   amount: number
 ): void {
   if (amount <= 0) return;
+  const normalizedDest = destinationLocationId ?? undefined;
   const existing = dataset.inventoryRecords.find(
     (r) =>
       r.warehouseId === warehouseId &&
-      r.locationId === destinationLocationId &&
+      (r.locationId ?? undefined) === normalizedDest &&
       r.skuId === skuId &&
       recordMatchesBucketType(dataset, r, targetType)
   );
@@ -237,13 +242,43 @@ function creditDestinationBucketByType(
     existing.quantity += amount;
     return;
   }
-  dataset.inventoryRecords.push({
-    warehouseId,
-    locationId: destinationLocationId,
-    skuId,
-    inventoryType: targetType,
-    quantity: amount,
-  });
+  dataset.inventoryRecords.push(
+    normalizedDest !== undefined
+      ? {
+          warehouseId,
+          locationId: normalizedDest,
+          skuId,
+          inventoryType: targetType,
+          quantity: amount,
+        }
+      : {
+          warehouseId,
+          skuId,
+          inventoryType: targetType,
+          quantity: amount,
+        }
+  );
+}
+
+/**
+ * Allocates the next sequential readable Location Transfer document code (CVT-001, CVT-002, ...).
+ */
+export function allocateNextLocationTransferCode(
+  dataset: SharedDomainDataset
+): string {
+  const existing = dataset.locationTransferOperations ?? [];
+  let maxNumber = 0;
+  for (const op of existing) {
+    const match = /^CVT-(\d+)$/i.exec(op.documentCode?.trim() ?? '');
+    if (match) {
+      const parsed = Number.parseInt(match[1], 10);
+      if (Number.isFinite(parsed) && parsed > maxNumber) {
+        maxNumber = parsed;
+      }
+    }
+  }
+  const nextNumber = Math.max(maxNumber, existing.length) + 1;
+  return `CVT-${String(nextNumber).padStart(3, '0')}`;
 }
 
 /**
@@ -298,12 +333,12 @@ export function commitP3ScanRecordAutoFix(
   }
 
   const preSnap = repository.getSnapshot();
-  const destCheck = validateLeafDestinationLocation(
+  const destCheck = resolveP3DestinationScope(
     preSnap,
-    params.destinationLocationId,
-    params.activeWarehouseId
+    params.activeWarehouseId,
+    params.destinationLocationId
   );
-  if (!destCheck.valid) {
+  if (!destCheck.valid || !destCheck.scope) {
     return {
       success: false,
       errorCode: 'INVALID_DESTINATION',
@@ -314,6 +349,7 @@ export function commitP3ScanRecordAutoFix(
       duplicateCount: 0,
     };
   }
+  const destTargetPhysicalId = destCheck.scope.targetPhysicalLocationId;
 
   const nowIso = params.capturedAt ?? new Date().toISOString();
   const seenCodes = new Set<string>();
@@ -365,11 +401,20 @@ export function commitP3ScanRecordAutoFix(
           (w) => w.id === params.activeWarehouseId
         );
         const defaultLoc = wh?.defaultReceivingLocationId ?? null;
-        // Avoid placing at destinationLocationId prior to explicit P3 completion
-        const stagingLocationId =
-          defaultLoc && defaultLoc !== params.destinationLocationId
+        // Avoid placing at destination's physical location prior to explicit P3 completion
+        let stagingLocationId: string | null =
+          defaultLoc && defaultLoc !== destTargetPhysicalId
             ? defaultLoc
             : null;
+        if (stagingLocationId === destTargetPhysicalId) {
+          const fallbackLoc = working.locations.find(
+            (l) =>
+              l.warehouseId === params.activeWarehouseId &&
+              l.active !== false &&
+              l.id !== destTargetPhysicalId
+          );
+          stagingLocationId = fallbackLoc?.id ?? null;
+        }
         let applied = 0;
 
         for (const epcCode of autoFixCandidates) {
@@ -467,12 +512,12 @@ export function evaluateLocationTransferEligibilityAgainstDataset(
     };
   }
 
-  const destCheck = validateLeafDestinationLocation(
+  const destCheck = resolveP3DestinationScope(
     dataset,
-    destinationLocationId,
-    activeWarehouseId
+    activeWarehouseId,
+    destinationLocationId
   );
-  if (!destCheck.valid || !destCheck.hierarchy) {
+  if (!destCheck.valid || !destCheck.scope) {
     return {
       eligible: false,
       errorCode: 'INVALID_DESTINATION',
@@ -738,17 +783,18 @@ export function completeLocationTransfer(
         throw new Error(failureMessage);
       }
 
-      const destCheck = validateLeafDestinationLocation(
+      const destCheck = resolveP3DestinationScope(
         dataset,
-        params.destinationLocationId,
-        params.activeWarehouseId
+        params.activeWarehouseId,
+        params.destinationLocationId
       );
-      if (!destCheck.valid || !destCheck.hierarchy) {
+      if (!destCheck.valid || !destCheck.scope) {
         failureCode = 'INVALID_DESTINATION';
         failureMessage = destCheck.errorMessage ?? 'Vị trí đích không hợp lệ.';
         throw new Error(failureMessage);
       }
 
+      const destScope = destCheck.scope;
       const accepted = eligibility.revalidatedValidEpcs ?? [];
       const affectedTypeKeys = new Map<
         string,
@@ -785,6 +831,8 @@ export function completeLocationTransfer(
 
       const movedEpcIds: string[] = [];
       const movedEpcCodes: string[] = [];
+      const movedEpcDetails: LocationTransferMovedEpcSnapshot[] = [];
+      const distinctSourceLabels = new Set<string>();
 
       for (const item of accepted) {
         const entity = dataset.epcs.find(
@@ -805,6 +853,9 @@ export function completeLocationTransfer(
         );
         const isReturnedTemp = targetType !== InventoryType.ACTIVE_RFID;
         const sourceLocId = entity.locationId ?? null;
+        const sourceLocPath = formatLocationDisplayLabel(dataset, sourceLocId);
+        distinctSourceLabels.add(sourceLocPath);
+
         const deducted = deductSourceBucketByType(
           dataset,
           params.activeWarehouseId,
@@ -823,15 +874,25 @@ export function completeLocationTransfer(
         creditDestinationBucketByType(
           dataset,
           params.activeWarehouseId,
-          params.destinationLocationId,
+          destScope.targetPhysicalLocationId,
           item.skuId,
           targetType,
           1
         );
 
-        entity.locationId = params.destinationLocationId;
+        entity.locationId = destScope.targetPhysicalLocationId;
         movedEpcIds.push(entity.id);
         movedEpcCodes.push(entity.epcCode);
+        movedEpcDetails.push({
+          epcId: entity.id,
+          epcCode: entity.epcCode,
+          skuId: item.skuId,
+          skuCode: item.skuCode,
+          skuName: item.skuName,
+          sourceLocationId: sourceLocId,
+          sourceLocationPath: sourceLocPath,
+          lifecycleState: entity.lifecycleState,
+        });
       }
 
       for (const entry of affectedTypeKeys.values()) {
@@ -849,17 +910,32 @@ export function completeLocationTransfer(
       }
 
       const now = new Date().toISOString();
+      const documentCode = allocateNextLocationTransferCode(dataset);
+      const sourceLabelsArray = Array.from(distinctSourceLabels);
+      const sourceLocationSummary =
+        sourceLabelsArray.length === 1
+          ? sourceLabelsArray[0]
+          : sourceLabelsArray.length > 1
+          ? 'Nhiều vị trí nguồn'
+          : 'Không xác định';
+
       const opRecord: LocationTransferOperationRecord = {
         operationId: params.operationId,
+        documentCode,
         warehouseId: params.activeWarehouseId,
-        destinationLocationId: params.destinationLocationId,
-        destinationLocationPath: destCheck.hierarchy.fullPath,
+        destinationLocationId: destScope.scopeId,
+        destinationLocationPath: destScope.fullPath,
+        destinationScopeLevel: destScope.scopeLevel,
         scanMode: params.scanMode,
         selectedSkuId: params.selectedSkuId,
         movedEpcIds,
         movedEpcCodes,
         movedCount: movedEpcIds.length,
         completedAt: now,
+        actorId,
+        actorName,
+        sourceLocationSummary,
+        movedEpcDetails,
       };
 
       if (!Array.isArray(dataset.locationTransferOperations)) {
@@ -879,10 +955,13 @@ export function completeLocationTransfer(
         entityType: 'LOCATION_TRANSFER_OPERATION',
         entityId: params.operationId,
         afterState: {
-          destinationLocationId: params.destinationLocationId,
+          documentCode,
+          destinationLocationId: destScope.scopeId,
+          destinationScopeLevel: destScope.scopeLevel,
+          targetPhysicalLocationId: destScope.targetPhysicalLocationId,
           movedCount: movedEpcIds.length,
         },
-        summary: `Hoàn thành chuyển vị trí ${movedEpcIds.length} EPC đến ${destCheck.hierarchy.fullPath}.`,
+        summary: `Hoàn thành chuyển vị trí ${documentCode} (${movedEpcIds.length} EPC) đến ${destScope.fullPath}.`,
         occurredAt: now,
       });
 

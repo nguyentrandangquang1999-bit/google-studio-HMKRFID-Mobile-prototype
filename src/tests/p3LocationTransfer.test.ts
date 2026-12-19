@@ -1163,18 +1163,18 @@ runTest(
   'P3_TRACEABILITY_AND_BASELINE',
   'P3-T16_REGISTRY_ROUTES_AND_27_NODE_TRACEABILITY',
   () => {
-    // Foundation entry route preserved
+    // Foundation entry route preserved (upgraded to LIST in Phase 08 Refinement #13 REQ-07)
     assert.equal(
       ROUTE_REGISTRY['/locations/transfer'].routeId,
-      P3_ROUTE_IDS.SETUP
+      P3_ROUTE_IDS.LIST
     );
     assert.equal(ROUTE_REGISTRY['/locations/transfer'].moduleId, 'P3');
 
-    // Extended P3 routes registered cleanly
+    // Extended P3 routes registered cleanly (SETUP, DETAIL, QR_SCANNER, EPC_SCANNER, RESULTS, EPC_DETAIL)
     const p3Extended = listExtendedModuleRoutes().filter(
       (r) => r.moduleId === 'P3'
     );
-    assert.equal(p3Extended.length, 4);
+    assert.equal(p3Extended.length, 6);
     assert.equal(
       defaultRouteRegistry.resolveRouteDefinition(P3_ROUTE_PATHS.QR_SCANNER)
         .routeId,

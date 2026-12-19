@@ -4,7 +4,17 @@ import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
 import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import {
+  createReturnToListFabAction,
+  ReturnToListGuardDialog,
+} from '../../../components/shared/ReturnToListControls';
 import { P3SkuEpcGroup } from '../../../domain/models/locationTransfer';
+import {
+  evaluateReturnToListGuard,
+  resolveModuleReturnDestination,
+  ReturnToListGuardDecisionKind,
+} from '../../../services/navigation/returnToListPolicy';
+import { formatInvalidSkuRemovalSuccessToast } from '../../../services/utils/invalidSkuBulkRemovalUtils';
 import { TransferConfirmationDialog } from '../../transfer-out/components/TransferConfirmationDialog';
 import { LocationDestinationPanel } from '../components/LocationDestinationPanel';
 import {
@@ -23,13 +33,14 @@ import {
 import { useLocationTransfer } from '../state/LocationTransferContext';
 
 /**
- * Updated 29/04 Master Grouped Result Screen + Phase 07 R2.2 Unified 3-Tab Model.
- * Master Visual Authority: 2460:2235 (Hợp lệ) & 2460:2312 (Không hợp lệ).
- * UX Override Authority: HUMAN_BA_P3_DESTINATION_RESULT_TABS_V1.0 & HUMAN_BA_GLOBAL_EPC_LIST_OVERRIDE_V1.0.
- * - Canonical 3 tabs: Chưa quét / Hợp lệ / Không hợp lệ.
- * - Chưa quét is presentation-only and NEVER blocks "Hoàn thành & Chuyển".
- * - Global Scan & Local Scan merge into the unified working state without losing prior scans.
- * - Sticky stacked 52px / 14px-radius footer ("Hoàn thành & Chuyển" + "Hủy"). NO Lưu tạm.
+ * Phase 08 Refinement #13 (REQ-02, REQ-04, REQ-06):
+ * P3 Location Transfer Result Screen (/locations/transfer/results).
+ * - REQ-02: Uses "Danh sách SKU cần chuyển" wording consistently.
+ * - REQ-04: Removes Local Scan ("Quét") button from SKU Cards (`allowLocalScan={false}`).
+ *   Keeps "Quét bổ sung (Global Scan)", 3 tabs, EPC Detail drill-down, Single/Bulk EPC Removal,
+ *   "Hoàn thành & Chuyển", "Hủy", and "Về danh sách".
+ * - REQ-06: Preserves non-blank Result Screen behind LocationTransferSuccessDialog and navigates
+ *   directly to Danh sách Chuyển vị trí (`/locations/transfer`) on confirmation.
  */
 export const LocationTransferResultScreen: React.FC<
   ModuleRouteRendererProps
@@ -40,10 +51,10 @@ export const LocationTransferResultScreen: React.FC<
     activeResultTab,
     setActiveResultTab,
     localSelectedSkuIds,
-    removeLocalScanSku,
+    destinationSnapshot,
     prepareGlobalScan,
-    prepareLocalScan,
     openEpcDetail,
+    removeInvalidEpcs,
     discardActiveOperation,
     hasPendingScanAttempt,
     isMutating,
@@ -53,12 +64,18 @@ export const LocationTransferResultScreen: React.FC<
     completeCurrentOperation,
     resetWorkflowAfterCompletion,
     toastMessage,
+    showToast,
   } = useLocationTransfer();
 
   const [confirmCompleteOpen, setConfirmCompleteOpen] = useState(false);
   const [completingLoading, setCompletingLoading] = useState(false);
   const [failureReason, setFailureReason] = useState<string | null>(null);
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
+  const [returnGuardKind, setReturnGuardKind] = useState<Exclude<
+    ReturnToListGuardDecisionKind,
+    'DIRECT_NAVIGATE'
+  > | null>(null);
+  const [invalidBulkModalOpen, setInvalidBulkModalOpen] = useState(false);
   const completingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -81,8 +98,13 @@ export const LocationTransferResultScreen: React.FC<
 
   const unscannedLocalSkus = useMemo(
     () =>
-      computeP3UnscannedLocalSkus(dataset, localSelectedSkuIds, grouping),
-    [dataset, localSelectedSkuIds, grouping]
+      computeP3UnscannedLocalSkus(
+        dataset,
+        localSelectedSkuIds,
+        grouping,
+        destinationSnapshot
+      ),
+    [dataset, localSelectedSkuIds, grouping, destinationSnapshot]
   );
 
   // Live domain eligibility check (never bypassed by search filter; Chưa quét is never a blocker)
@@ -125,12 +147,6 @@ export const LocationTransferResultScreen: React.FC<
     }
   };
 
-  const handleScanLocalSku = (skuId: string, skuCode: string) => {
-    if (prepareLocalScan(skuId, skuCode)) {
-      onNavigate(P3_ROUTE_PATHS.EPC_SCANNER);
-    }
-  };
-
   const handleConfirmComplete = () => {
     if (!canComplete || completingLoading || isMutating) return;
     setConfirmCompleteOpen(false);
@@ -147,9 +163,13 @@ export const LocationTransferResultScreen: React.FC<
     }, 350);
   };
 
-  const handleDismissSuccessAndReset = () => {
+  /**
+   * REQ-06: Navigate directly to Danh sách Chuyển vị trí (`/locations/transfer`) and reset working state cleanly.
+   * Zero blank screen, zero "Chưa có kết quả quét chuyển vị trí", zero spurious discard guard.
+   */
+  const handleDismissSuccessToList = () => {
+    onNavigate(P3_ROUTE_PATHS.LIST);
     resetWorkflowAfterCompletion();
-    onNavigate(P3_ROUTE_PATHS.SETUP);
   };
 
   const handleConfirmCancelOperation = () => {
@@ -158,60 +178,28 @@ export const LocationTransferResultScreen: React.FC<
     onNavigate(P3_ROUTE_PATHS.SETUP);
   };
 
-  if (pendingCompletionSuccess) {
-    return (
-      <MobileAppShell
-        screenId="P3-LOCATION-TRANSFER-SUCCESS"
-        sourceNodeId="2458:4163"
-      >
-        <AppHeader
-          title="Kết quả quét"
-          variant="submenu"
-          onBack={handleDismissSuccessAndReset}
-          backAriaLabel="Quay lại màn chuyển vị trí"
-          sourceReference="2458:4163"
-        />
-        <main className="flex-1 bg-[#F9FAFB]" aria-hidden="true" />
-        <LocationTransferSuccessDialog
-          open
-          movedCount={pendingCompletionSuccess.movedCount}
-          destinationPath={pendingCompletionSuccess.destinationLocationPath}
-          onConfirm={handleDismissSuccessAndReset}
-        />
-        {toastMessage && (
-          <div
-            role="status"
-            className="fixed bottom-[24px] left-1/2 -translate-x-1/2 z-50 max-w-[380px] w-[calc(100%-32px)] bg-[#101828] text-white text-[13px] font-medium px-[16px] py-[12px] rounded-[12px] shadow-[0_8px_24px_rgba(16,24,40,0.28)] text-center"
-          >
-            {toastMessage}
-          </div>
-        )}
-      </MobileAppShell>
-    );
-  }
-
-  if (!activeOperation) {
+  if (!activeOperation && !pendingCompletionSuccess) {
     return (
       <MobileAppShell screenId="P3-RESULTS-EMPTY" sourceNodeId="2460:2235">
         <AppHeader
           title="Kết quả quét"
           variant="submenu"
-          onBack={() => onNavigate(P3_ROUTE_PATHS.SETUP)}
-          backAriaLabel="Quay lại màn chuyển vị trí"
+          onBack={() => onNavigate(P3_ROUTE_PATHS.LIST)}
+          backAriaLabel="Quay lại danh sách chuyển vị trí"
         />
         <main className="flex-1 bg-[#F9FAFB] px-[16px] py-[48px] text-center">
           <p className="text-[15px] font-semibold text-[#101828]">
             Chưa có kết quả quét chuyển vị trí
           </p>
           <p className="mt-[6px] text-[13px] text-[#6A7282]">
-            Vui lòng chọn vị trí đích và quét EPC để bắt đầu.
+            Vui lòng tạo phiếu chuyển vị trí mới hoặc quay về danh sách.
           </p>
           <button
             type="button"
-            onClick={() => onNavigate(P3_ROUTE_PATHS.SETUP)}
+            onClick={() => onNavigate(P3_ROUTE_PATHS.LIST)}
             className="mt-[18px] h-[44px] px-[20px] rounded-[10px] bg-[#155DFC] text-white text-[14px] font-semibold cursor-pointer"
           >
-            Về màn Chuyển vị trí
+            Về danh sách Chuyển vị trí
           </button>
         </main>
       </MobileAppShell>
@@ -220,6 +208,14 @@ export const LocationTransferResultScreen: React.FC<
 
   const masterSourceNodeId =
     activeResultTab === 'INVALID' ? '2460:2312' : '2460:2235';
+  const displayDestPath =
+    activeOperation?.destinationLocationPath ??
+    pendingCompletionSuccess?.destinationLocationPath ??
+    '';
+  const displayDestId =
+    activeOperation?.destinationLocationId ??
+    pendingCompletionSuccess?.destinationLocationId ??
+    'COMPLETED';
 
   return (
     <MobileAppShell
@@ -229,39 +225,58 @@ export const LocationTransferResultScreen: React.FC<
       <AppHeader
         title="Kết quả quét"
         variant="submenu"
-        onBack={onBack}
+        onBack={pendingCompletionSuccess ? handleDismissSuccessToList : onBack}
         backAriaLabel="Quay lại thiết lập chuyển vị trí"
         sourceReference={masterSourceNodeId}
       />
 
       <main className="flex-1 bg-[#F9FAFB] px-[16px] pt-[16px] pb-[96px] space-y-[14px]">
         {/* SECTION 1: Destination Information Panel */}
-        <LocationDestinationPanel
-          path={activeOperation.destinationLocationPath}
-          variant="result"
-        />
+        <LocationDestinationPanel path={displayDestPath} variant="result" />
 
         {/* Quick Global Scan Continuation without losing prior results */}
-        <button
-          type="button"
-          onClick={handleScanMoreGlobal}
-          className="w-full h-[40px] px-[14px] rounded-[10px] border border-[#00A63E] bg-white hover:bg-[#F0FDF4] text-[#008236] text-[13px] font-semibold flex items-center justify-center gap-[6px] transition-colors cursor-pointer"
-        >
-          <ScanLine size={16} aria-hidden="true" />
-          <span>Quét bổ sung (Global Scan)</span>
-        </button>
+        <div className="space-y-[6px]">
+          <button
+            type="button"
+            data-scan-action="Quét bổ sung (Global Scan)"
+            disabled={Boolean(pendingCompletionSuccess)}
+            onClick={handleScanMoreGlobal}
+            className="w-full min-h-[44px] px-[14px] rounded-[10px] border border-[#00A63E] bg-white hover:bg-[#F0FDF4] text-[#008236] text-[13.5px] font-semibold flex items-center justify-center gap-[6px] transition-colors cursor-pointer disabled:opacity-50"
+          >
+            <ScanLine size={16} aria-hidden="true" />
+            <span>Quét chung (Global Scan)</span>
+          </button>
+          <p className="text-[12px] leading-[16px] text-[#6A7282] text-center">
+            Quét tất cả EPC, hệ thống sẽ nhóm theo SKU sau
+          </p>
+        </div>
 
-        {/* SECTION 2–6: Unified 3-Tab Result Panel (Chưa quét / Hợp lệ / Không hợp lệ) */}
+        {/* SECTION 2–6: Unified 3-Tab Result Panel — NO Local Scan CTA on Result Screen (REQ-04) */}
         <LocationTransferResultPanel
-          destinationKey={`${activeWarehouse.id}::${activeOperation.destinationLocationId}`}
+          destinationKey={`${activeWarehouse.id}::${displayDestId}`}
           grouping={grouping}
           unscannedLocalSkus={unscannedLocalSkus}
           activeTab={activeResultTab}
           onTabChange={setActiveResultTab}
           onOpenGroupDetail={handleOpenGroupDetail}
-          onStartLocalScan={handleScanLocalSku}
-          onRemoveLocalSku={removeLocalScanSku}
-          sectionTitle={`Danh sách EPC để chuyển (${grouping.distinctSkuCount} SKU)`}
+          allowLocalScan={false}
+          allowBulkSkuManagement={false}
+          allowBulkInvalidRemoval={!pendingCompletionSuccess}
+          preservedExpectedSkuIds={localSelectedSkuIds}
+          invalidBulkDisabled={
+            Boolean(pendingCompletionSuccess) || completingLoading || isMutating
+          }
+          onBulkRemoveInvalidEpcs={(epcCodes, impact) => {
+            removeInvalidEpcs(epcCodes);
+            showToast(
+              formatInvalidSkuRemovalSuccessToast(
+                impact.invalidEpcToDeleteCount,
+                impact.retainedValidEpcCount
+              )
+            );
+          }}
+          onInvalidBulkModalOpenChange={setInvalidBulkModalOpen}
+          sectionTitle={`Danh sách SKU cần chuyển (${grouping.distinctSkuCount} SKU)`}
         />
 
         {/* Compact Prototype Controlled-Failure Toggle for DEMO 16 */}
@@ -278,7 +293,7 @@ export const LocationTransferResultScreen: React.FC<
         </section>
       </main>
 
-      {/* R2.4 Global Floating Action Menu (replaces stacked bottom footer; NO Lưu tạm per P3 rules) */}
+      {/* Global Floating Action Menu (NO Lưu tạm per P3 rules) */}
       <GlobalFloatingActionMenu
         actions={[
           {
@@ -300,13 +315,39 @@ export const LocationTransferResultScreen: React.FC<
             icon: <CloseIcon className="w-[17px] h-[17px]" />,
             onClick: () => setCancelConfirmOpen(true),
             variant: 'secondary',
+            disabled: Boolean(pendingCompletionSuccess),
           },
+          createReturnToListFabAction(
+            () => {
+              const hasWork =
+                grouping.totalValidEpcCount > 0 ||
+                grouping.totalInvalidEpcCount > 0;
+              const decision = evaluateReturnToListGuard({
+                lifecycle: 'NEW_WORKING',
+                hasUncompletedWorkingSession: hasWork,
+                canSaveDraft: false,
+              });
+              if (decision.kind === 'DIRECT_NAVIGATE') {
+                discardActiveOperation();
+                onNavigate(resolveModuleReturnDestination('P3'));
+                return;
+              }
+              setReturnGuardKind(decision.kind);
+            },
+            {
+              id: 'p3-results-return-to-list',
+              disabled: completingLoading || isMutating,
+            }
+          ),
         ]}
         hidden={
           confirmCompleteOpen ||
           completingLoading ||
+          Boolean(pendingCompletionSuccess) ||
           Boolean(failureReason) ||
-          cancelConfirmOpen
+          cancelConfirmOpen ||
+          Boolean(returnGuardKind) ||
+          invalidBulkModalOpen
         }
         sourceNodeId={masterSourceNodeId}
       />
@@ -314,12 +355,22 @@ export const LocationTransferResultScreen: React.FC<
       <LocationTransferConfirmationDialog
         open={confirmCompleteOpen}
         validEpcCount={grouping.totalValidEpcCount}
-        destinationPath={activeOperation.destinationLocationPath}
+        destinationPath={displayDestPath}
         onCancel={() => setConfirmCompleteOpen(false)}
         onConfirm={handleConfirmComplete}
       />
 
       <LocationTransferLoadingDialog open={completingLoading} />
+
+      {/* REQ-06: Rendered cleanly OVER the non-blank Result Screen; CTA navigates directly to P3 List */}
+      <LocationTransferSuccessDialog
+        open={Boolean(pendingCompletionSuccess)}
+        movedCount={pendingCompletionSuccess?.movedCount ?? 0}
+        destinationPath={pendingCompletionSuccess?.destinationLocationPath ?? ''}
+        documentCode={pendingCompletionSuccess?.documentCode}
+        ctaLabel="Về danh sách"
+        onConfirm={handleDismissSuccessToList}
+      />
 
       <LocationTransferFailureDialog
         open={Boolean(failureReason)}
@@ -338,6 +389,30 @@ export const LocationTransferResultScreen: React.FC<
         onCancel={() => setCancelConfirmOpen(false)}
         onConfirm={handleConfirmCancelOperation}
       />
+
+      <ReturnToListGuardDialog
+        open={Boolean(returnGuardKind)}
+        kind={returnGuardKind}
+        canSaveDraft={false}
+        customTitle="Về danh sách Chuyển vị trí?"
+        customDescription="Kết quả quét chuyển vị trí hiện tại chưa được hoàn thành. Nếu quay về ngay bây giờ, dữ liệu quét tạm sẽ bị hủy."
+        discardAndReturnLabel="Rời đi & Về danh sách"
+        onStay={() => setReturnGuardKind(null)}
+        onDiscardAndReturn={() => {
+          setReturnGuardKind(null);
+          discardActiveOperation();
+          onNavigate(resolveModuleReturnDestination('P3'));
+        }}
+      />
+
+      {toastMessage && (
+        <div
+          role="status"
+          className="fixed bottom-[24px] left-1/2 -translate-x-1/2 z-50 max-w-[380px] w-[calc(100%-32px)] bg-[#101828] text-white text-[13px] font-medium px-[16px] py-[12px] rounded-[12px] shadow-[0_8px_24px_rgba(16,24,40,0.28)] text-center"
+        >
+          {toastMessage}
+        </div>
+      )}
     </MobileAppShell>
   );
 };

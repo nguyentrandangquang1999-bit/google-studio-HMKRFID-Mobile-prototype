@@ -1,3 +1,4 @@
+import { MapPin } from 'lucide-react';
 import React from 'react';
 import {
   isStocktakeFinalized,
@@ -18,9 +19,11 @@ interface StocktakeDocumentCardProps {
 }
 
 /**
- * Stocktake List Document Card (Sections XII & XLII — Sources 2459:84, 2459:1537, 2459:1643).
- * Displays canonical documentCode, DRAFT/COMPLETED/CANCELLED badge, createdAt/cancelledAt,
- * location progress, and SKU-group counts (SKU Đủ & SKU Chênh lệch Dư/Thiếu).
+ * Stocktake List Document Card (Phase 08 Refinement #12 — REQ-03 & REQ-07).
+ * - Top Row: Document Code (PKK-xxx) + Status Badge.
+ * - General Info: Label above Value (Ngày tạo / Ngày hủy). No redundant "Vị trí: 01/01" counter.
+ * - Dedicated Location Scope Block: Full selected path up to actual checked level, wrapping cleanly.
+ * - Three-field SKU Summary: SKU Đủ | SKU Thiếu | SKU Dư (canonical unique SKU counters).
  */
 export const StocktakeDocumentCard: React.FC<StocktakeDocumentCardProps> = ({
   document,
@@ -30,17 +33,25 @@ export const StocktakeDocumentCard: React.FC<StocktakeDocumentCardProps> = ({
   const metrics = getStocktakeListCardMetrics(dataset, document);
   const isCompleted = isStocktakeFinalized(document.status);
   const isCancelled = document.status === StocktakeStatus.CANCELLED;
-  const hasDiscrepancySku =
-    metrics.excessSkuCount > 0 || metrics.shortageSkuCount > 0;
+
+  const displayLocations =
+    isCancelled && document.cancellationSnapshot?.frozenData?.selectedLocations
+      ? document.cancellationSnapshot.frozenData.selectedLocations
+      : document.selectedLocations;
+
+  const fullLocationScopeText =
+    displayLocations.length === 0
+      ? 'Chưa xác định vị trí'
+      : displayLocations.map((loc) => loc.locationPathSnapshot).join(' • ');
 
   return (
     <button
       type="button"
       onClick={() => onSelect(document)}
       data-source-node-id={isCompleted ? '2459:1643' : '2459:1537'}
-      className="w-full text-left rounded-[14px] border border-[#E5E7EB] bg-white p-[16px] shadow-[0_1px_2px_rgba(16,24,40,0.03)] hover:border-[#BEDBFF] active:bg-[#F9FAFB] transition-colors cursor-pointer"
+      className="w-full text-left rounded-[14px] border border-[#E5E7EB] bg-white p-[16px] shadow-[0_1px_2px_rgba(16,24,40,0.03)] hover:border-[#BEDBFF] active:bg-[#F9FAFB] transition-colors cursor-pointer space-y-[12px]"
     >
-      {/* Top Row: PKK Code + Status Badge */}
+      {/* 1. Header Row: PKK Code + Status Badge */}
       <div className="flex items-center justify-between gap-[10px]">
         <span className="text-[18px] font-bold leading-[24px] text-[#101828] truncate">
           {document.documentCode}
@@ -60,68 +71,91 @@ export const StocktakeDocumentCard: React.FC<StocktakeDocumentCardProps> = ({
         )}
       </div>
 
-      {/* Created At / Cancelled At & Location Progress */}
-      <div className="mt-[8px] flex items-center justify-between gap-[8px] text-[13px] text-[#6A7282]">
-        <span>
-          {isCancelled && document.cancelledAt ? (
-            <>
-              Ngày hủy:{' '}
-              <span className="text-[#C10007] font-medium tabular-nums">
-                {formatStocktakeDateTime(document.cancelledAt)}
-              </span>
-            </>
-          ) : (
-            <>
-              Ngày tạo:{' '}
-              <span className="text-[#364153] font-medium tabular-nums">
-                {formatStocktakeDateTime(document.createdAt)}
-              </span>
-            </>
-          )}
-        </span>
-        <span className="shrink-0 text-[12px] text-[#4A5565] tabular-nums">
-          Vị trí:{' '}
-          <strong className="font-semibold text-[#101828]">
-            {formatTwoDigits(metrics.totalLocationCount)}/
-            {formatTwoDigits(metrics.confirmedLocationCount)}
-          </strong>
-        </span>
+      {/* 2. General Info: Label above Value (no redundant Vị trí: 01/01 count) */}
+      <div>
+        {isCancelled && document.cancelledAt ? (
+          <>
+            <p className="text-[11px] font-medium leading-[15px] text-[#6A7282]">
+              Ngày hủy
+            </p>
+            <p className="mt-[2px] text-[13px] font-semibold leading-[18px] text-[#C10007] tabular-nums">
+              {formatStocktakeDateTime(document.cancelledAt)}
+            </p>
+          </>
+        ) : (
+          <>
+            <p className="text-[11px] font-medium leading-[15px] text-[#6A7282]">
+              Ngày tạo
+            </p>
+            <p className="mt-[2px] text-[13px] font-semibold leading-[18px] text-[#101828] tabular-nums">
+              {formatStocktakeDateTime(document.createdAt)}
+            </p>
+          </>
+        )}
       </div>
 
-      {/* Divider */}
-      <div className="my-[12px] border-t border-[#F3F4F6]" />
+      {/* 3. Dedicated Location Scope Section (Full Path up to Checked Level) */}
+      <div className="rounded-[10px] border border-[#DBEAFE] bg-[#EFF6FF]/75 px-[12px] py-[9px]">
+        <div className="flex items-center gap-[5px] text-[11px] font-semibold uppercase tracking-wide text-[#1447E6]">
+          <MapPin size={13} className="shrink-0 text-[#155DFC]" aria-hidden="true" />
+          <span>Vị trí kiểm kê</span>
+        </div>
+        <p className="mt-[4px] text-[13px] font-semibold leading-[18px] text-[#101828] break-words">
+          {fullLocationScopeText}
+        </p>
+      </div>
 
-      {/* Lower Two-Column SKU Metrics */}
-      <div className="grid grid-cols-2 gap-[12px]">
+      {/* 4. Divider & Three-Field SKU Summary: SKU Đủ | SKU Thiếu | SKU Dư */}
+      <div className="pt-[10px] border-t border-[#F3F4F6] grid grid-cols-3 gap-[8px]">
         <div className="min-w-0">
-          <p className="text-[12px] leading-[16px] text-[#6A7282]">SKU Đủ</p>
+          <p className="text-[11px] font-medium leading-[15px] text-[#6A7282]">
+            SKU Đủ
+          </p>
           {!metrics.hasAnyConfirmedLocation ? (
-            <p className="mt-[2px] text-[13px] italic text-[#99A1AF]">
+            <p className="mt-[3px] text-[12px] italic text-[#99A1AF]">
               (đang cập nhật)
             </p>
           ) : (
-            <p className="mt-[2px] text-[15px] font-semibold text-[#008236] tabular-nums">
+            <p className="mt-[3px] text-[16px] font-bold leading-[20px] text-[#008236] tabular-nums">
               {formatTwoDigits(metrics.matchedSkuCount)}
             </p>
           )}
         </div>
 
         <div className="min-w-0">
-          <p className="text-[12px] leading-[16px] text-[#6A7282]">
-            SKU Chênh lệch (Dư/Thiếu)
+          <p className="text-[11px] font-medium leading-[15px] text-[#6A7282]">
+            SKU Thiếu
           </p>
           {!metrics.hasAnyConfirmedLocation ? (
-            <p className="mt-[2px] text-[13px] italic text-[#99A1AF]">
+            <p className="mt-[3px] text-[12px] italic text-[#99A1AF]">
               (đang cập nhật)
             </p>
-          ) : !hasDiscrepancySku ? (
-            <p className="mt-[2px] text-[15px] font-semibold text-[#364153]">
-              Không
+          ) : (
+            <p
+              className={`mt-[3px] text-[16px] font-bold leading-[20px] tabular-nums ${
+                metrics.shortageSkuCount > 0 ? 'text-[#C10007]' : 'text-[#4A5565]'
+              }`}
+            >
+              {formatTwoDigits(metrics.shortageSkuCount)}
+            </p>
+          )}
+        </div>
+
+        <div className="min-w-0">
+          <p className="text-[11px] font-medium leading-[15px] text-[#6A7282]">
+            SKU Dư
+          </p>
+          {!metrics.hasAnyConfirmedLocation ? (
+            <p className="mt-[3px] text-[12px] italic text-[#99A1AF]">
+              (đang cập nhật)
             </p>
           ) : (
-            <p className="mt-[2px] text-[15px] font-semibold text-[#CA3500] tabular-nums">
-              {formatTwoDigits(metrics.excessSkuCount)}/
-              {formatTwoDigits(metrics.shortageSkuCount)}
+            <p
+              className={`mt-[3px] text-[16px] font-bold leading-[20px] tabular-nums ${
+                metrics.excessSkuCount > 0 ? 'text-[#1447E6]' : 'text-[#4A5565]'
+              }`}
+            >
+              {formatTwoDigits(metrics.excessSkuCount)}
             </p>
           )}
         </div>

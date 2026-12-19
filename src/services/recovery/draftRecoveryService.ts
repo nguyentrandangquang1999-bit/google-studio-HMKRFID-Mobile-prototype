@@ -43,6 +43,10 @@ export interface UnrecordedScannerPayload {
   /** Strictly tagged UNRECORDED — NEVER auto-committed as official scanned results */
   tag: 'UNRECORDED';
   epcCodes: string[];
+  /** R2.7 (AC-21): Explicitly removed scanner observation IDs so restore never resurrects them */
+  removedObservationIds?: string[];
+  /** R2.7 (AC-21): Canonical EPC codes suppressed in the scanner session */
+  suppressedEpcCodes?: string[];
   capturedAt: string;
 }
 
@@ -193,6 +197,30 @@ export function isValidRecoveryCheckpointShape(
   return true;
 }
 
+function sanitizeUnrecordedScannerPayload(
+  payload?: UnrecordedScannerPayload | null
+): UnrecordedScannerPayload | null {
+  if (!payload) return null;
+  const suppressedSet = new Set(
+    (payload.suppressedEpcCodes ?? [])
+      .map((code) => code.trim().toUpperCase())
+      .filter((code) => code.length > 0)
+  );
+  const filteredEpcCodes = payload.epcCodes.filter(
+    (code) => !suppressedSet.has(code.trim().toUpperCase())
+  );
+  return {
+    tag: 'UNRECORDED',
+    epcCodes: filteredEpcCodes,
+    removedObservationIds: payload.removedObservationIds
+      ? [...payload.removedObservationIds]
+      : undefined,
+    suppressedEpcCodes:
+      suppressedSet.size > 0 ? Array.from(suppressedSet) : undefined,
+    capturedAt: payload.capturedAt,
+  };
+}
+
 export function saveRecoveryCheckpoint<TPayload>(
   params: {
     moduleId: DraftRecoveryModuleId;
@@ -241,13 +269,9 @@ export function saveRecoveryCheckpoint<TPayload>(
     receivingType: params.receivingType ?? null,
     selectedLocationId: params.selectedLocationId ?? null,
     recordedWorkingPayload: params.recordedWorkingPayload,
-    pendingScannerPayload: params.pendingScannerPayload
-      ? {
-          tag: 'UNRECORDED',
-          epcCodes: [...params.pendingScannerPayload.epcCodes],
-          capturedAt: params.pendingScannerPayload.capturedAt,
-        }
-      : null,
+    pendingScannerPayload: sanitizeUnrecordedScannerPayload(
+      params.pendingScannerPayload
+    ),
     referencedCommittedOperationIds: params.referencedCommittedOperationIds
       ? [...params.referencedCommittedOperationIds]
       : [],
@@ -307,8 +331,14 @@ export function loadRecoveryCheckpoint<TPayload = unknown>(
     if (!isValidRecoveryCheckpointShape(parsed)) {
       return { checkpoint: null, corrupt: true, storageKey };
     }
+    const typed = parsed as DraftRecoveryCheckpoint<TPayload>;
+    if (typed.pendingScannerPayload) {
+      typed.pendingScannerPayload = sanitizeUnrecordedScannerPayload(
+        typed.pendingScannerPayload
+      );
+    }
     return {
-      checkpoint: parsed as DraftRecoveryCheckpoint<TPayload>,
+      checkpoint: typed,
       corrupt: false,
       storageKey,
     };

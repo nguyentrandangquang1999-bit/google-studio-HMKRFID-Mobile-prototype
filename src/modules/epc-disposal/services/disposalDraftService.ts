@@ -80,6 +80,8 @@ export interface CreateDisposalDraftParams {
   reasonCode?: DisposalReasonCode | null;
   customReason?: string | null;
   recordingRequestId?: string;
+  /** When true (UI raw-scan Ghi nhận), persists DRAFT even when batch contains only invalid EPCs so user can review tab Không hợp lệ */
+  allowInvalidOnlyDraft?: boolean;
   actorId?: string;
   actorName?: string;
   actor?: PermissionCheckInputActor;
@@ -190,7 +192,10 @@ export function createDisposalDraftFromScan(
     }
   }
 
-  if (refreshedBatch.validItems.length === 0) {
+  if (
+    refreshedBatch.validItems.length === 0 &&
+    (!params.allowInvalidOnlyDraft || refreshedBatch.invalidItems.length === 0)
+  ) {
     return {
       success: false,
       refreshedBatch,
@@ -243,6 +248,9 @@ export function createDisposalDraftFromScan(
       customReason: normalizedCustomReason,
       reasonDisplay,
       acceptedEpcLines,
+      rejectedScannedEpcs: refreshedBatch.invalidItems.map((item) => ({
+        ...item,
+      })),
       completedAt: null,
       completedById: null,
       completedByName: null,
@@ -291,6 +299,198 @@ export function createDisposalDraftFromScan(
   return {
     success: true,
     document: persisted ?? createdDoc,
+    refreshedBatch,
+    persistenceOutcome: commitResult.persistenceOutcome,
+  };
+}
+
+export interface AppendDisposalScanParams {
+  disposalId: string;
+  activeWarehouseId: string;
+  rawScannedCodes: string[];
+  actor?: PermissionCheckInputActor;
+}
+
+export interface AppendDisposalScanResult {
+  success: boolean;
+  document?: EpcDisposalDocument;
+  addedValidCount: number;
+  addedInvalidCount: number;
+  refreshedBatch?: DisposalScanBatchValidationResult;
+  errorCode?:
+    | 'PERMISSION_DENIED'
+    | 'NOT_FOUND'
+    | 'NOT_DRAFT'
+    | 'WAREHOUSE_MISMATCH'
+    | 'PERSISTENCE_FAILED'
+    | 'COMMIT_FAILED';
+  errorMessage?: string;
+  persistenceOutcome?: PersistenceOutcome;
+}
+
+/**
+ * Accumulates (`cộng dồn`) a 2nd+ raw scan batch into an existing DRAFT disposal document,
+ * classifying newly scanned valid EPCs into `acceptedEpcLines` (`Hợp lệ`) and newly scanned
+ * invalid EPCs into `rejectedScannedEpcs` (`Không hợp lệ`), deduplicating canonical EPC codes
+ * and immediately persisting to the repository.
+ */
+export function appendScanToDisposalDraft(
+  repo: MockDomainRepository,
+  params: AppendDisposalScanParams
+): AppendDisposalScanResult {
+  const perm = checkActorPermission(
+    params.actor,
+    AppCapability.DISPOSE_EPC,
+    params.activeWarehouseId
+  );
+  if (!perm.allowed) {
+    return {
+      success: false,
+      addedValidCount: 0,
+      addedInvalidCount: 0,
+      errorCode: 'PERMISSION_DENIED',
+      errorMessage: perm.message,
+    };
+  }
+
+  const liveSnapshot = repo.getSnapshot();
+  const target = liveSnapshot.disposalDocuments
+    .filter(isEpcDisposalDocument)
+    .find((d) => d.id === params.disposalId);
+
+  if (!target) {
+    return {
+      success: false,
+      addedValidCount: 0,
+      addedInvalidCount: 0,
+      errorCode: 'NOT_FOUND',
+      errorMessage: 'Không tìm thấy phiếu xuất hủy đang mở.',
+    };
+  }
+  if (target.status !== EpcDisposalStatus.DRAFT) {
+    return {
+      success: false,
+      addedValidCount: 0,
+      addedInvalidCount: 0,
+      errorCode: 'NOT_DRAFT',
+      errorMessage: 'Chỉ có thể quét bổ sung vào phiếu xuất hủy ở trạng thái Tạm.',
+    };
+  }
+  if (target.warehouseId !== params.activeWarehouseId) {
+    return {
+      success: false,
+      addedValidCount: 0,
+      addedInvalidCount: 0,
+      errorCode: 'WAREHOUSE_MISMATCH',
+      errorMessage: 'Kho đang thao tác không khớp với kho của phiếu xuất hủy.',
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const refreshedBatch = validateDisposalScanBatch(
+    liveSnapshot,
+    params.rawScannedCodes,
+    params.activeWarehouseId,
+    nowIso
+  );
+
+  let updatedDoc: EpcDisposalDocument | undefined;
+  let addedValidCount = 0;
+  let addedInvalidCount = 0;
+
+  const commitResult = repo.commitDomainUpdateWithResult(
+    (working) => {
+      const idx = working.disposalDocuments.findIndex(
+        (d) => isEpcDisposalDocument(d) && d.id === params.disposalId
+      );
+      if (idx < 0) {
+        throw new Error('Không tìm thấy phiếu xuất hủy.');
+      }
+      const doc = working.disposalDocuments[idx] as EpcDisposalDocument;
+      if (doc.status !== EpcDisposalStatus.DRAFT) {
+        throw new Error('Phiếu xuất hủy không còn ở trạng thái Tạm.');
+      }
+
+      const existingValidCodes = new Set(
+        doc.acceptedEpcLines.map((l) => l.epcCode.trim().toUpperCase())
+      );
+      const existingValidIds = new Set(
+        doc.acceptedEpcLines.map((l) => l.epcId).filter(Boolean)
+      );
+      const nextAccepted: DisposalAcceptedEpcLine[] = doc.acceptedEpcLines.map(
+        (l) => ({ ...l })
+      );
+
+      for (const validItem of refreshedBatch.validItems) {
+        const normCode = validItem.epcCode.trim().toUpperCase();
+        if (
+          existingValidCodes.has(normCode) ||
+          (validItem.epcId && existingValidIds.has(validItem.epcId))
+        ) {
+          continue;
+        }
+        existingValidCodes.add(normCode);
+        if (validItem.epcId) existingValidIds.add(validItem.epcId);
+        nextAccepted.push(buildAcceptedLineFromScannedEpc(validItem, nowIso));
+        addedValidCount += 1;
+      }
+
+      const existingRejected = (doc.rejectedScannedEpcs ?? []).filter(
+        (r) => !existingValidCodes.has(r.epcCode.trim().toUpperCase())
+      );
+      const existingRejectedCodes = new Set(
+        existingRejected.map((r) => r.epcCode.trim().toUpperCase())
+      );
+      const nextRejected = existingRejected.map((r) => ({ ...r }));
+
+      for (const invalidItem of refreshedBatch.invalidItems) {
+        const normCode = invalidItem.epcCode.trim().toUpperCase();
+        if (
+          existingValidCodes.has(normCode) ||
+          existingRejectedCodes.has(normCode)
+        ) {
+          continue;
+        }
+        existingRejectedCodes.add(normCode);
+        nextRejected.push({ ...invalidItem });
+        addedInvalidCount += 1;
+      }
+
+      const mergedDoc: EpcDisposalDocument = {
+        ...doc,
+        updatedAt: nowIso,
+        acceptedEpcLines: nextAccepted,
+        rejectedScannedEpcs: nextRejected,
+      };
+      working.disposalDocuments[idx] = mergedDoc;
+      updatedDoc = mergedDoc;
+      return working;
+    },
+    { requireDurablePersistence: true }
+  );
+
+  if (!commitResult.committed || !updatedDoc) {
+    const isPersistenceFailure =
+      commitResult.rejectionCode === 'PERSISTENCE_FAILED' ||
+      commitResult.persistenceOutcome === PersistenceOutcome.PERSISTENCE_FAILED;
+    return {
+      success: false,
+      addedValidCount: 0,
+      addedInvalidCount: 0,
+      errorCode: isPersistenceFailure ? 'PERSISTENCE_FAILED' : 'COMMIT_FAILED',
+      errorMessage:
+        commitResult.persistenceError ??
+        commitResult.updaterError ??
+        'Không thể lưu bổ sung kết quả quét vào phiếu xuất hủy tạm.',
+      persistenceOutcome: commitResult.persistenceOutcome,
+    };
+  }
+
+  return {
+    success: true,
+    document: updatedDoc,
+    addedValidCount,
+    addedInvalidCount,
     refreshedBatch,
     persistenceOutcome: commitResult.persistenceOutcome,
   };
@@ -1089,5 +1289,134 @@ export function cancelDisposalDraft(
     persistenceOutcome: commitRes.persistenceOutcome,
   };
 }
+
+export interface RemoveRejectedEpcsFromDraftParams {
+  disposalId: string;
+  activeWarehouseId: string;
+  epcCodes: string[];
+  actor?: PermissionCheckInputActor;
+}
+
+/**
+ * Removes dismissed invalid EPC entries from a DRAFT disposal document's
+ * post-record `rejectedScannedEpcs` review list.
+ * Never mutates `acceptedEpcLines`, EPC Master, or InventoryRecord.
+ */
+export function removeRejectedEpcsFromDisposalDraft(
+  repo: MockDomainRepository,
+  params: RemoveRejectedEpcsFromDraftParams
+): BulkRemoveDisposalDraftResult {
+  const perm = checkActorPermission(
+    params.actor,
+    AppCapability.DISPOSE_EPC,
+    params.activeWarehouseId
+  );
+  if (!perm.allowed) {
+    return {
+      success: false,
+      removedCount: 0,
+      errorCode: 'PERMISSION_DENIED',
+      errorMessage: perm.message,
+    };
+  }
+
+  const targetCodeSet = new Set(
+    params.epcCodes.map((c) => c.trim().toUpperCase()).filter(Boolean)
+  );
+  if (targetCodeSet.size === 0) {
+    return {
+      success: false,
+      removedCount: 0,
+      errorMessage: 'Chưa chọn EPC không hợp lệ nào để xóa.',
+    };
+  }
+
+  const snap = repo.getSnapshot();
+  const target = snap.disposalDocuments
+    .filter(isEpcDisposalDocument)
+    .find((d) => d.id === params.disposalId);
+
+  if (!target) {
+    return {
+      success: false,
+      removedCount: 0,
+      errorMessage: 'Không tìm thấy phiếu xuất hủy.',
+    };
+  }
+  if (target.warehouseId !== params.activeWarehouseId) {
+    return {
+      success: false,
+      removedCount: 0,
+      errorMessage: 'Phiếu xuất hủy không thuộc kho đang làm việc.',
+    };
+  }
+  if (target.status !== EpcDisposalStatus.DRAFT) {
+    return {
+      success: false,
+      removedCount: 0,
+      errorMessage: 'Chỉ có thể xóa danh sách EPC không hợp lệ khi phiếu đang ở trạng thái Tạm.',
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  let removedCount = 0;
+
+  const commitResult = repo.commitDomainUpdateWithResult(
+    (working) => {
+      const idx = working.disposalDocuments.findIndex(
+        (d) => d.id === params.disposalId
+      );
+      if (idx < 0) {
+        throw new Error('Không tìm thấy phiếu xuất hủy.');
+      }
+      const current = working.disposalDocuments[idx];
+      if (
+        !isEpcDisposalDocument(current) ||
+        current.status !== EpcDisposalStatus.DRAFT
+      ) {
+        throw new Error('Chỉ được xóa EPC không hợp lệ khi phiếu đang ở trạng thái Tạm.');
+      }
+      const existingRejected = current.rejectedScannedEpcs ?? [];
+      const nextRejected = existingRejected.filter(
+        (item) => !targetCodeSet.has(item.epcCode.trim().toUpperCase())
+      );
+      removedCount = existingRejected.length - nextRejected.length;
+      const updatedDoc: EpcDisposalDocument = {
+        ...current,
+        rejectedScannedEpcs: nextRejected,
+        updatedAt: nowIso,
+      };
+      working.disposalDocuments[idx] = updatedDoc;
+      return working;
+    },
+    { requireDurablePersistence: true }
+  );
+
+  if (!commitResult.committed) {
+    return {
+      success: false,
+      removedCount: 0,
+      errorCode:
+        commitResult.persistenceOutcome === PersistenceOutcome.PERSISTENCE_FAILED
+          ? 'PERSISTENCE_FAILED'
+          : 'COMMIT_FAILED',
+      errorMessage:
+        commitResult.updaterError ?? 'Không thể xóa EPC không hợp lệ đã chọn.',
+      persistenceOutcome: commitResult.persistenceOutcome,
+    };
+  }
+
+  const updated = commitResult.snapshot.disposalDocuments
+    .filter(isEpcDisposalDocument)
+    .find((d) => d.id === params.disposalId);
+
+  return {
+    success: true,
+    removedCount,
+    document: updated,
+    persistenceOutcome: commitResult.persistenceOutcome,
+  };
+}
+
 
 

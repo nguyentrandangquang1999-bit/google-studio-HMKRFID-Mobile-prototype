@@ -6,18 +6,28 @@ import {
   XCircle,
 } from 'lucide-react';
 import React from 'react';
+import { WarehouseRouteSummaryBox } from '../../../components/shared/WarehouseRouteDisplay';
 import { NonRfidLineComparison } from '../services/receivingSelectors';
 
 /**
- * P2 RFID Receipt Confirmation Dialog (Section XXXI — Node 2458:2119).
- * Horizontal equal-width footer: Hủy (outlined) | Hoàn thành (blue #155DFC).
+ * P2 RFID Receipt Confirmation Dialog (Section XXXI — Node 2458:2119 + Refinement #10 REQ-03).
+ * Horizontal equal-width footer: Hủy (outlined neutral) | Hoàn thành (HMK Primary Blue #155DFC).
  */
 export const RfidReceiptConfirmDialog: React.FC<{
   open: boolean;
   validEpcCount: number;
+  sourceWarehouseName?: string;
+  destinationWarehouseName?: string;
   onCancel: () => void;
   onConfirm: () => void;
-}> = ({ open, validEpcCount, onCancel, onConfirm }) => {
+}> = ({
+  open,
+  validEpcCount,
+  sourceWarehouseName,
+  destinationWarehouseName,
+  onCancel,
+  onConfirm,
+}) => {
   if (!open) return null;
 
   return (
@@ -47,7 +57,15 @@ export const RfidReceiptConfirmDialog: React.FC<{
           Xác nhận hoàn thành nhận hàng với thông tin sau:
         </p>
 
-        <div className="mt-[14px] rounded-[12px] bg-[#EFF6FF] border border-[#BEDBFF] p-[14px]">
+        {sourceWarehouseName && destinationWarehouseName && (
+          <WarehouseRouteSummaryBox
+            sourceWarehouseName={sourceWarehouseName}
+            destinationWarehouseName={destinationWarehouseName}
+            className="mt-[12px]"
+          />
+        )}
+
+        <div className="mt-[12px] rounded-[12px] bg-[#EFF6FF] border border-[#BEDBFF] p-[14px]">
           <p className="text-[14px] font-semibold text-[#193CB8]">RFID</p>
           <div className="mt-[8px] flex items-center justify-between gap-[8px] text-[14px]">
             <span className="text-[#364153]">EPC hợp lệ:</span>
@@ -79,15 +97,24 @@ export const RfidReceiptConfirmDialog: React.FC<{
 };
 
 /**
- * P2 Non-RFID Receipt Confirmation Dialog (Section XXXII — Node 2458:2143).
- * Displays actual / expected per SKU + amber discrepancy panel when discrepancies exist.
+ * P2 Non-RFID Receipt Confirmation Dialog (Section XXXII — Node 2458:2143 + Refinement #10 REQ-03).
+ * Displays Warehouse Route, actual / expected per SKU + discrepancy panel when discrepancies exist.
  */
 export const NonRfidReceiptConfirmDialog: React.FC<{
   open: boolean;
   comparisons: NonRfidLineComparison[];
+  sourceWarehouseName?: string;
+  destinationWarehouseName?: string;
   onCancel: () => void;
   onConfirm: () => void;
-}> = ({ open, comparisons, onCancel, onConfirm }) => {
+}> = ({
+  open,
+  comparisons,
+  sourceWarehouseName,
+  destinationWarehouseName,
+  onCancel,
+  onConfirm,
+}) => {
   if (!open) return null;
 
   const discrepantLines = comparisons.filter((c) => c.status !== 'MATCH');
@@ -119,7 +146,14 @@ export const NonRfidReceiptConfirmDialog: React.FC<{
           Xác nhận hoàn thành nhận hàng với thông tin sau:
         </p>
 
-        <div className="mt-[14px] overflow-y-auto space-y-[12px]">
+        <div className="mt-[12px] overflow-y-auto space-y-[12px]">
+          {sourceWarehouseName && destinationWarehouseName && (
+            <WarehouseRouteSummaryBox
+              sourceWarehouseName={sourceWarehouseName}
+              destinationWarehouseName={destinationWarehouseName}
+            />
+          )}
+
           {/* Neutral summary panel: Không-RFID (actual / expected) */}
           <div className="rounded-[12px] bg-[#F9FAFB] border border-[#E5E7EB] p-[14px]">
             <p className="text-[14px] font-semibold text-[#101828]">
@@ -142,7 +176,7 @@ export const NonRfidReceiptConfirmDialog: React.FC<{
             </div>
           </div>
 
-          {/* Amber discrepancy panel (only rendered when discrepancies exist) */}
+          {/* Discrepancy panel (only rendered when discrepancies exist) */}
           {discrepantLines.length > 0 && (
             <div className="rounded-[12px] bg-[#FEFCE8] border border-[#FFF085] p-[14px]">
               <div className="flex items-center gap-[8px] text-[#894B00]">
@@ -160,7 +194,13 @@ export const NonRfidReceiptConfirmDialog: React.FC<{
                     <span className="font-medium truncate">
                       {item.skuCode}:
                     </span>
-                    <span className="font-semibold tabular-nums shrink-0">
+                    <span
+                      className={`font-semibold tabular-nums shrink-0 ${
+                        item.status === 'SHORTAGE'
+                          ? 'text-[#7E22CE]'
+                          : 'text-[#894B00]'
+                      }`}
+                    >
                       {item.status === 'EXCESS'
                         ? `Thừa ${Math.abs(item.difference)}`
                         : `Thiếu ${Math.abs(item.difference)}`}
@@ -232,7 +272,8 @@ export const ReceivingLoadingDialog: React.FC<{
 export const ReceivingSuccessDialog: React.FC<{
   open: boolean;
   onDismiss: () => void;
-}> = ({ open, onDismiss }) => {
+  onViewDetail?: () => void;
+}> = ({ open, onDismiss, onViewDetail }) => {
   if (!open) return null;
 
   return (
@@ -250,13 +291,32 @@ export const ReceivingSuccessDialog: React.FC<{
         <h3 className="mt-[16px] text-[18px] font-bold text-[#101828]">
           Hoàn thành phiếu thành công!
         </h3>
-        <button
-          type="button"
-          onClick={onDismiss}
-          className="mt-[18px] h-[44px] px-[24px] rounded-[12px] bg-[#155DFC] text-white text-[14px] font-semibold hover:bg-[#1447E6] cursor-pointer"
-        >
-          Về danh sách
-        </button>
+        {onViewDetail ? (
+          <div className="mt-[18px] w-full flex flex-col gap-[8px]">
+            <button
+              type="button"
+              onClick={onViewDetail}
+              className="w-full h-[44px] px-[20px] rounded-[12px] bg-[#155DFC] text-white text-[14px] font-semibold hover:bg-[#1447E6] cursor-pointer"
+            >
+              Xem chi tiết phiếu
+            </button>
+            <button
+              type="button"
+              onClick={onDismiss}
+              className="w-full h-[44px] px-[20px] rounded-[12px] border border-[#D1D5DC] bg-white text-[#364153] text-[14px] font-semibold hover:bg-[#F9FAFB] cursor-pointer"
+            >
+              Về danh sách
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            onClick={onDismiss}
+            className="mt-[18px] h-[44px] px-[24px] rounded-[12px] bg-[#155DFC] text-white text-[14px] font-semibold hover:bg-[#1447E6] cursor-pointer"
+          >
+            Về danh sách
+          </button>
+        )}
       </div>
     </div>
   );

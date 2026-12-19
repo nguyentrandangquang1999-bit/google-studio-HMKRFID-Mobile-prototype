@@ -17,11 +17,9 @@ import {
   SharedDomainDataset,
   TrackingMode,
 } from '../../../domain/models/types';
-import {
-  resolveLeafLocationHierarchy,
-  validateLeafDestinationLocation,
-} from '../../location-transfer/services/locationHierarchyService';
+import { resolveLeafLocationHierarchy } from '../../location-transfer/services/locationHierarchyService';
 import { revalidateLocationAnalysisAgainstCurrentDomain } from './stocktakeDiscrepancyAnalyzer';
+import { resolveStocktakeLocationScope } from './stocktakeSnapshotService';
 
 export type StocktakeComparisonTabKey =
   | 'EXPECTED'
@@ -41,7 +39,7 @@ export interface StocktakeComparisonEpcRow {
   epcCode: string;
   skuCode: string;
   productName: string;
-  statusBadgeLabel: string;
+  statusBadgeLabel: string | null;
   statusBadgeTone: 'NEUTRAL' | 'SUCCESS' | 'WARNING' | 'EXCESS' | 'INFO';
   detailNote: string | null;
   secondaryMeta: string | null;
@@ -164,10 +162,11 @@ function buildUnscannedGroupsFromExpectedEpcs(
 }
 
 /**
- * Pure Read-Only Live Inventory Preview for Create Stocktake screen (Góp ý #1.1 / P5-UX-004..008).
- * - Uses the EXACT same eligibility criteria as captureLocationExpectedSnapshot:
- *   ACTIVE + RFID + warehouseId === activeWarehouseId + locationId === locationId + !activeTransferId.
- * - Excludes Non-RFID, Temp/Returned, SOLD, LOST, DISPOSED, IN_TRANSIT, and unassigned EPCs.
+ * Pure Read-Only Live Inventory Preview for Create Stocktake screen (Refinement #12 REQ-01).
+ * - Supports ALL 4 flexible scope levels (Kho -> Phòng -> Kệ -> Ô) using the EXACT same
+ *   descendant resolution & eligibility criteria as captureLocationExpectedSnapshot.
+ * - Deduplicates expected EPCs by canonical epc.id (never double-counts across nested descendants).
+ * - Excludes Non-RFID, Temp/Returned, SOLD, LOST, DISPOSED, IN_TRANSIT, and foreign-warehouse EPCs.
  * - NEVER creates a Stocktake Document, NEVER freezes an Official Snapshot, NEVER mutates repository.
  */
 export function buildLiveLocationInventoryPreview(
@@ -177,28 +176,42 @@ export function buildLiveLocationInventoryPreview(
 ): StocktakeLocationPreviewReadModel | null {
   if (!activeWarehouseId || !locationId) return null;
 
-  const leafCheck = validateLeafDestinationLocation(
+  const scope = resolveStocktakeLocationScope(
     dataset,
-    locationId,
-    activeWarehouseId
+    activeWarehouseId,
+    locationId
   );
-  if (!leafCheck.valid || !leafCheck.hierarchy) {
+  if (
+    !scope.valid ||
+    !scope.scopeId ||
+    !scope.scopeLevel ||
+    !scope.displayName ||
+    !scope.fullPath
+  ) {
     return null;
   }
 
-  const hierarchy = leafCheck.hierarchy;
+  const descendantSet = new Set(scope.descendantLocationIds ?? []);
   const skuMap = new Map(dataset.skus.map((s) => [s.id, s]));
+  const seenEpcIds = new Set<string>();
   const previewEpcs: ExpectedSnapshotEpc[] = [];
 
   for (const epc of dataset.epcs) {
+    if (seenEpcIds.has(epc.id)) continue;
     if (epc.warehouseId !== activeWarehouseId) continue;
-    if (epc.locationId !== locationId) continue;
     if (epc.lifecycleState !== 'ACTIVE') continue;
     if (epc.activeTransferId) continue;
+
+    if (scope.scopeLevel === 'BIN') {
+      if (epc.locationId !== scope.scopeId) continue;
+    } else if (scope.scopeLevel === 'ROOM' || scope.scopeLevel === 'SHELF') {
+      if (!epc.locationId || !descendantSet.has(epc.locationId)) continue;
+    }
 
     const sku = skuMap.get(epc.skuId);
     if (!sku || sku.trackingMode !== TrackingMode.RFID) continue;
 
+    seenEpcIds.add(epc.id);
     previewEpcs.push({
       epcId: epc.id,
       epcCode: epc.epcCode,
@@ -206,20 +219,19 @@ export function buildLiveLocationInventoryPreview(
       skuCode: sku.code,
       productName: sku.name,
       warehouseIdAtSnapshot: activeWarehouseId,
-      locationIdAtSnapshot: locationId,
+      locationIdAtSnapshot: epc.locationId ?? '',
       lifecycleStateAtSnapshot: epc.lifecycleState,
     });
   }
 
   previewEpcs.sort((a, b) => a.epcCode.localeCompare(b.epcCode));
   const unscannedGroups = buildUnscannedGroupsFromExpectedEpcs(previewEpcs);
-  const parentLocationPath = `${hierarchy.warehouseName} > ${hierarchy.roomName} > ${hierarchy.shelfName}`;
 
   return {
-    locationId: hierarchy.binId,
-    binName: hierarchy.binName,
-    parentLocationPath,
-    locationPathSnapshot: hierarchy.fullPath,
+    locationId: scope.scopeId,
+    binName: scope.displayName,
+    parentLocationPath: scope.parentLocationPath ?? '',
+    locationPathSnapshot: scope.fullPath,
     expectedEpcCount: previewEpcs.length,
     skuGroups: unscannedGroups,
     unscannedGroups,
@@ -255,16 +267,21 @@ export function buildLocationResultReadModel(
         ) ?? locationEntry
       : locationEntry;
 
-  if (
+  const activeDraftWorkingAnalysis =
     !isReadOnly &&
     workingAnalysisIfActive &&
     workingAnalysisIfActive.locationId === effectiveLocationEntry.locationId
-  ) {
+      ? workingAnalysisIfActive
+      : !isReadOnly && effectiveLocationEntry.draftWorkingResult
+        ? effectiveLocationEntry.draftWorkingResult
+        : null;
+
+  if (activeDraftWorkingAnalysis) {
     const effective = revalidateLocationAnalysisAgainstCurrentDomain(
       dataset,
       doc,
       effectiveLocationEntry,
-      workingAnalysisIfActive
+      activeDraftWorkingAnalysis
     );
     return {
       locationId: effectiveLocationEntry.locationId,
@@ -633,13 +650,14 @@ export function buildSkuEpcComparisonViewModel(
   const expectedRows: StocktakeComparisonEpcRow[] = group.expectedEpcs.map(
     (exp) => {
       if (isCreatePreview) {
+        // Phase 08 Refinement #12 REQ-05: Hide redundant 'Dự kiến (tạm tính)' badge in Dự kiến preview tab
         return {
           rowKey: `EXP-${exp.epcId}`,
           epcId: exp.epcId,
           epcCode: exp.epcCode,
           skuCode: exp.skuCode,
           productName: exp.productName,
-          statusBadgeLabel: 'Dự kiến (tạm tính)',
+          statusBadgeLabel: null,
           statusBadgeTone: 'NEUTRAL',
           detailNote: null,
           secondaryMeta: null,
@@ -652,23 +670,25 @@ export function buildSkuEpcComparisonViewModel(
         let driftNote: string | null = null;
         if (!options.isFinalized && options.dataset) {
           const live = options.dataset.epcs.find((e) => e.id === exp.epcId);
+          const expectedSnapshotLoc = exp.locationIdAtSnapshot || null;
           if (
             live &&
             (live.lifecycleState !== 'ACTIVE' ||
               live.warehouseId !== exp.warehouseIdAtSnapshot ||
-              live.locationId !== exp.locationIdAtSnapshot)
+              (live.locationId ?? null) !== expectedSnapshotLoc)
           ) {
             driftNote =
               'Trạng thái/vị trí hệ thống hiện tại đã thay đổi sau khi chụp Snapshot.';
           }
         }
+        // Phase 08 Refinement #12 REQ-05: Hide redundant 'Chưa quét' badge; preserve meaningful drift badge
         return {
           rowKey: `EXP-${exp.epcId}`,
           epcId: exp.epcId,
           epcCode: exp.epcCode,
           skuCode: exp.skuCode,
           productName: exp.productName,
-          statusBadgeLabel: driftNote ? 'Snapshot (đã đổi thực tế)' : 'Chưa quét',
+          statusBadgeLabel: driftNote ? 'Snapshot (đã đổi thực tế)' : null,
           statusBadgeTone: driftNote ? 'WARNING' : 'NEUTRAL',
           detailNote: driftNote,
           secondaryMeta: null,
@@ -744,13 +764,19 @@ export function buildSkuEpcComparisonViewModel(
         dataset: options.dataset,
         correctionIntents: options.correctionIntents,
       });
+      // Phase 08 Refinement #12 REQ-05: In Thiếu tab, suppress redundant plain 'Chưa tìm thấy' badge;
+      // preserve differentiated stale/conflict/relocated badges (e.g., 'Đã thay đổi vị trí', 'Đã bán', etc.)
+      const suppressPlainMissingBadge =
+        !desc.isStaleOrConflict && desc.statusBadgeLabel === 'Chưa tìm thấy';
       return {
         rowKey: `MIS-${exp.epcId}`,
         epcId: exp.epcId,
         epcCode: exp.epcCode,
         skuCode: exp.skuCode,
         productName: exp.productName,
-        statusBadgeLabel: desc.statusBadgeLabel,
+        statusBadgeLabel: suppressPlainMissingBadge
+          ? null
+          : desc.statusBadgeLabel,
         statusBadgeTone: desc.statusBadgeTone,
         detailNote: desc.detailNote,
         secondaryMeta: desc.secondaryMeta,
@@ -766,13 +792,17 @@ export function buildSkuEpcComparisonViewModel(
   const excessRows: StocktakeComparisonEpcRow[] = excessSourceEpcs.map(
     (obs) => {
       const desc = describeObservedActualEpc(obs, options.dataset);
+      // Preserve differentiated root-cause excess badges ('Dư — Sai vị trí', etc.), suppress bare generic 'Dư'
+      const suppressGenericExcessBadge = desc.statusBadgeLabel === 'Dư';
       return {
         rowKey: `EXC-${obs.epcCode}`,
         epcId: obs.epcId,
         epcCode: obs.epcCode,
         skuCode: obs.skuCode ?? group.skuCode,
         productName: obs.productName ?? group.productName,
-        statusBadgeLabel: desc.statusBadgeLabel,
+        statusBadgeLabel: suppressGenericExcessBadge
+          ? null
+          : desc.statusBadgeLabel,
         statusBadgeTone: desc.statusBadgeTone,
         detailNote: desc.detailNote,
         secondaryMeta: desc.secondaryMeta,

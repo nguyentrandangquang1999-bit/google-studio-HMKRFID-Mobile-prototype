@@ -1,26 +1,40 @@
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
+  CheckSquare,
   ChevronRight,
+  Minus,
+  Plus,
   ScanLine,
+  Square,
   X,
 } from 'lucide-react';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   EpcListSearchBar,
   EpcSearchEmptyState,
+  EpcSelectionCheckbox,
+  EpcSequenceBadge,
 } from '../../../components/shared/EpcListStandardControls';
 import {
   SkuSortFilterSheet,
   useScopedSkuPresentation,
 } from '../../../components/shared/EpcSortFilterControls';
 import {
+  BulkInvalidEpcRemovalDialog,
+  InvalidSkuBulkSelectionBar,
+} from '../../../components/shared/InvalidSkuBulkRemovalControls';
+import {
   P3GroupedEpcSummary,
   P3ResultTabKey,
   P3SkuEpcGroup,
   P3UnscannedLocalSkuItem,
 } from '../../../domain/models/locationTransfer';
-import { CANONICAL_EPC_RESULT_TAB_LABELS } from '../../../services/utils/epcListUtils';
+import {
+  CANONICAL_EPC_RESULT_TAB_LABELS,
+  formatEpcSequenceNumber,
+} from '../../../services/utils/epcListUtils';
 import {
   buildPresentationScopeKey,
   processSkuListPresentation,
@@ -28,6 +42,11 @@ import {
   SkuFilterTag,
   SkuSortKey,
 } from '../../../services/utils/epcSortFilterUtils';
+import {
+  InvalidSkuBulkRemovalImpact,
+  InvalidSkuGroupDescriptor,
+  useInvalidSkuBulkSelection,
+} from '../../../services/utils/invalidSkuBulkRemovalUtils';
 import { formatCountTwoDigits } from '../../transfer-out/services/transferSelectors';
 import { filterP3SkuGroupsBySearch } from '../services/locationTransferValidation';
 
@@ -41,17 +60,33 @@ export interface LocationTransferResultPanelProps {
   onOpenGroupDetail: (group: P3SkuEpcGroup) => void;
   onStartLocalScan?: (skuId: string, skuCode: string) => void;
   onRemoveLocalSku?: (skuId: string) => void;
+  /** REQ-04: Explicit flag controlling whether SKU cards expose Local Scan ("Quét"). True on Setup, false on Result. */
+  allowLocalScan?: boolean;
+  /** REQ-03: Explicit flag controlling whether Chưa quét tab exposes "+ Thêm SKU" and multi-select checkboxes for bulk removal. */
+  allowBulkSkuManagement?: boolean;
+  onOpenAddSkuPicker?: () => void;
+  selectedUnscannedSkuIds?: ReadonlySet<string>;
+  onToggleSelectUnscannedSku?: (skuId: string) => void;
+  onToggleSelectAllUnscanned?: (visibleIds: string[]) => void;
+  /** Refinement #16: SKU-level bulk removal of invalid EPCs in tab "Không hợp lệ" */
+  allowBulkInvalidRemoval?: boolean;
+  preservedExpectedSkuIds?: readonly string[];
+  onBulkRemoveInvalidEpcs?: (
+    epcCodes: string[],
+    impact: InvalidSkuBulkRemovalImpact
+  ) => void;
+  onInvalidBulkModalOpenChange?: (open: boolean) => void;
+  invalidBulkDisabled?: boolean;
   sectionTitle?: string;
 }
 
 /**
- * Phase 07 R2.2 — Unified 3-Tab P3 Result Panel
- * Source Authority:
- * - HUMAN_BA_P3_DESTINATION_RESULT_TABS_V1.0 (HUMAN_BA_UX_OVERRIDE)
- * - HUMAN_BA_GLOBAL_EPC_LIST_OVERRIDE_V1.0 (Canonical Tabs: Chưa quét / Hợp lệ / Không hợp lệ)
- *
- * Shared across P3 Setup (immediately upon selecting a valid destination) and P3 Results screen
- * to guarantee one unified state model without duplicate result lists.
+ * Unified 3-Tab P3 SKU Result Panel (Refinement #13 — REQ-02, REQ-03, REQ-04).
+ * - Section heading defaults to "Danh sách SKU cần chuyển".
+ * - Tab "Chưa quét" hosts Search-to-add SKU ("+ Thêm SKU"), Multi-Select Checkboxes,
+ *   Scoped Select All, Single Removal, and (on Setup only) Local Scan ("Quét").
+ * - Removes redundant status badges that repeat the active tab name ("Chưa quét", "Hợp lệ", "Lỗi").
+ * - Result Screen sets `allowLocalScan={false}` and `allowBulkSkuManagement={false}`.
  */
 export const LocationTransferResultPanel: React.FC<
   LocationTransferResultPanelProps
@@ -64,7 +99,18 @@ export const LocationTransferResultPanel: React.FC<
   onOpenGroupDetail,
   onStartLocalScan,
   onRemoveLocalSku,
-  sectionTitle = 'Danh sách EPC để chuyển',
+  allowLocalScan = Boolean(onStartLocalScan),
+  allowBulkSkuManagement = false,
+  onOpenAddSkuPicker,
+  selectedUnscannedSkuIds,
+  onToggleSelectUnscannedSku,
+  onToggleSelectAllUnscanned,
+  allowBulkInvalidRemoval = false,
+  preservedExpectedSkuIds = [],
+  onBulkRemoveInvalidEpcs,
+  onInvalidBulkModalOpenChange,
+  invalidBulkDisabled = false,
+  sectionTitle = 'Danh sách SKU cần chuyển',
 }) => {
   const scopeKey = buildPresentationScopeKey({
     moduleId: 'P3_RESULT_PANEL',
@@ -102,8 +148,8 @@ export const LocationTransferResultPanel: React.FC<
     activeTab === 'VALID'
       ? grouping.validGroups
       : activeTab === 'INVALID'
-        ? grouping.invalidGroups
-        : [];
+      ? grouping.invalidGroups
+      : [];
 
   const filteredGroups = useMemo(() => {
     const searchMatched = filterP3SkuGroupsBySearch(activeGroups, searchQuery);
@@ -154,6 +200,54 @@ export const LocationTransferResultPanel: React.FC<
       ? filteredUnscanned.length
       : filteredGroups.length;
 
+  const visibleUnscannedIds = useMemo(
+    () => filteredUnscanned.map((s) => s.skuId),
+    [filteredUnscanned]
+  );
+  const selectedVisibleUnscannedCount = useMemo(() => {
+    if (!selectedUnscannedSkuIds) return 0;
+    return visibleUnscannedIds.filter((id) => selectedUnscannedSkuIds.has(id))
+      .length;
+  }, [visibleUnscannedIds, selectedUnscannedSkuIds]);
+
+  const allVisibleUnscannedSelected =
+    visibleUnscannedIds.length > 0 &&
+    selectedVisibleUnscannedCount === visibleUnscannedIds.length;
+  const someVisibleUnscannedSelected =
+    selectedVisibleUnscannedCount > 0 && !allVisibleUnscannedSelected;
+
+  const preservedExpectedSkuIdSet = useMemo(
+    () => new Set(preservedExpectedSkuIds),
+    [preservedExpectedSkuIds]
+  );
+
+  const p3InvalidSkuDescriptor = useMemo<
+    InvalidSkuGroupDescriptor<P3SkuEpcGroup>
+  >(
+    () => ({
+      getGroupId: (g) => g.skuKey,
+      isUnknownGroup: (g) => g.isUnresolved || !g.skuId,
+      getInvalidEpcCount: (g) => g.invalidCount,
+      getRetainedValidEpcCount: (g) => g.validCount,
+      getTargetInvalidIds: (g) => g.invalidEpcs.map((e) => e.epcCode),
+      isPreservedExpectedGroup: (g) =>
+        Boolean(g.skuId && preservedExpectedSkuIdSet.has(g.skuId)),
+    }),
+    [preservedExpectedSkuIdSet]
+  );
+
+  const invalidBulkSelection = useInvalidSkuBulkSelection({
+    allInvalidGroups: grouping.invalidGroups,
+    visibleInvalidGroups:
+      activeTab === 'INVALID' && allowBulkInvalidRemoval ? filteredGroups : [],
+    descriptor: p3InvalidSkuDescriptor,
+    resetKey: `${scopeKey}::${searchQuery}::${sortKey}::${filters.join(',')}`,
+  });
+
+  useEffect(() => {
+    onInvalidBulkModalOpenChange?.(invalidBulkSelection.dialogOpen);
+  }, [invalidBulkSelection.dialogOpen, onInvalidBulkModalOpenChange]);
+
   return (
     <section
       aria-labelledby="p3-transfer-epc-list-heading"
@@ -177,7 +271,7 @@ export const LocationTransferResultPanel: React.FC<
       {/* 3 Canonical Result Tabs: Chưa quét / Hợp lệ / Không hợp lệ */}
       <div
         role="tablist"
-        aria-label="Phân loại danh sách EPC chuyển vị trí"
+        aria-label="Phân loại danh sách SKU cần chuyển"
         className="grid grid-cols-3 border-b border-[#E5E7EB]"
       >
         <button
@@ -268,7 +362,7 @@ export const LocationTransferResultPanel: React.FC<
         </div>
       )}
 
-      {/* Search Bar (QR Search enabled on EPC result tabs; disabled on SKU-only Chưa quét tab) */}
+      {/* Search Bar */}
       {(totalInCurrentTab > 0 || activeTab !== 'UNSCANNED') && (
         <EpcListSearchBar
           value={searchQuery}
@@ -301,15 +395,76 @@ export const LocationTransferResultPanel: React.FC<
         />
       )}
 
-      {/* TAB 1: CHƯA QUÉT (Presentation-only Local Scan SKU scope; never fabricates EPCs) */}
+      {/* Refinement #16: SKU-Level Bulk Invalid EPC Selection Toolbar */}
+      {activeTab === 'INVALID' &&
+        allowBulkInvalidRemoval &&
+        Boolean(onBulkRemoveInvalidEpcs) &&
+        filteredGroups.length > 0 && (
+          <InvalidSkuBulkSelectionBar
+            visibleCount={filteredGroups.length}
+            selectAllState={invalidBulkSelection.selectAllState}
+            impact={invalidBulkSelection.impact}
+            onToggleSelectAll={invalidBulkSelection.toggleSelectAllVisible}
+            onRequestBulkRemove={invalidBulkSelection.requestOpenDialog}
+            disabled={invalidBulkDisabled}
+          />
+        )}
+
+      {/* TAB 1: CHƯA QUÉT (Bulk SKU Management & Local Scan launch on Setup; read-only scope on Results) */}
       {activeTab === 'UNSCANNED' && (
         <div className="space-y-[10px]">
+          {allowBulkSkuManagement && onOpenAddSkuPicker && (
+            <div className="flex items-center justify-between gap-[10px]">
+              {visibleUnscannedIds.length > 0 && onToggleSelectAllUnscanned ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onToggleSelectAllUnscanned(visibleUnscannedIds)
+                  }
+                  className="inline-flex items-center gap-[8px] text-[13px] font-semibold text-[#364153] hover:text-[#155DFC] cursor-pointer"
+                >
+                  <span
+                    className={`w-[18px] h-[18px] rounded-[5px] border flex items-center justify-center ${
+                      allVisibleUnscannedSelected || someVisibleUnscannedSelected
+                        ? 'bg-[#155DFC] border-[#155DFC] text-white'
+                        : 'bg-white border-[#99A1AF] text-transparent'
+                    }`}
+                  >
+                    {allVisibleUnscannedSelected ? (
+                      <Check size={12} strokeWidth={3} />
+                    ) : someVisibleUnscannedSelected ? (
+                      <Minus size={12} strokeWidth={3} />
+                    ) : null}
+                  </span>
+                  <span>
+                    Chọn tất cả ({visibleUnscannedIds.length})
+                  </span>
+                </button>
+              ) : (
+                <span className="text-[12px] font-medium text-[#6A7282]">
+                  Chọn SKU thuộc vị trí đã chọn
+                </span>
+              )}
+
+              <button
+                type="button"
+                onClick={onOpenAddSkuPicker}
+                className="h-[36px] px-[12px] rounded-[8px] bg-[#155DFC] hover:bg-[#1447E6] text-white text-[13px] font-semibold inline-flex items-center gap-[5px] transition-colors cursor-pointer shrink-0"
+              >
+                <Plus size={15} aria-hidden="true" />
+                <span>Thêm SKU</span>
+              </button>
+            </div>
+          )}
+
           {unscannedLocalSkus.length === 0 ? (
             <div className="rounded-[14px] border border-[#E5E7EB] bg-white px-[16px] py-[24px] text-center">
               <p className="text-[13px] leading-[19px] text-[#6A7282]">
                 {grouping.distinctSkuCount === 0
-                  ? 'Chưa có SKU hoặc EPC nào được chọn. Sử dụng Quét chung (Global Scan) hoặc Tìm và Thêm SKU để bắt đầu.'
-                  : 'Tất cả SKU đã chọn đều đã có kết quả quét. Bạn có thể thêm SKU mới hoặc tiếp tục Quét chung (Global Scan).'}
+                  ? allowBulkSkuManagement
+                    ? 'Chưa có SKU nào được thêm. Nhấn "Thêm SKU" để chọn từ danh sách SKU thuộc vị trí đã chọn, hoặc dùng "Quét chung (Global Scan)".'
+                    : 'Chưa có SKU nào đang chờ quét.'
+                  : 'Tất cả SKU đã chọn đều đã có kết quả quét.'}
               </p>
             </div>
           ) : filteredUnscanned.length === 0 && hasSearchOrFilter ? (
@@ -320,54 +475,81 @@ export const LocationTransferResultPanel: React.FC<
               }}
             />
           ) : (
-            filteredUnscanned.map((sku) => (
-              <div
-                key={sku.skuId}
-                className="min-h-[64px] rounded-[12px] border border-[#E5E7EB] bg-white px-[14px] py-[12px] flex items-center justify-between gap-[10px]"
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-[6px]">
-                    <p className="text-[14px] font-semibold text-[#101828] truncate">
-                      {sku.skuCode}
-                    </p>
-                    <span className="shrink-0 px-[8px] py-[2px] rounded-full bg-[#F3F4F6] text-[#4A5565] text-[11px] font-semibold">
-                      Chưa quét
-                    </span>
-                  </div>
-                  <p className="mt-[2px] text-[12px] text-[#6A7282] truncate">
-                    {sku.skuName}
-                  </p>
-                </div>
+            filteredUnscanned.map((sku) => {
+              const isSelected = Boolean(
+                selectedUnscannedSkuIds?.has(sku.skuId)
+              );
+              return (
+                <div
+                  key={sku.skuId}
+                  className={`min-h-[64px] rounded-[12px] border px-[12px] py-[12px] flex items-center justify-between gap-[10px] transition-colors ${
+                    isSelected
+                      ? 'border-[#155DFC] bg-[#EFF6FF]/40'
+                      : 'border-[#E5E7EB] bg-white'
+                  }`}
+                >
+                  {allowBulkSkuManagement && onToggleSelectUnscannedSku && (
+                    <button
+                      type="button"
+                      onClick={() => onToggleSelectUnscannedSku(sku.skuId)}
+                      aria-label={`Chọn ${sku.skuCode}`}
+                      aria-pressed={isSelected}
+                      className="shrink-0 w-[28px] h-[28px] flex items-center justify-center rounded-[6px] hover:bg-[#F3F4F6] cursor-pointer"
+                    >
+                      {isSelected ? (
+                        <CheckSquare size={20} className="text-[#155DFC]" />
+                      ) : (
+                        <Square size={20} className="text-[#99A1AF]" />
+                      )}
+                    </button>
+                  )}
 
-                <div className="flex items-center gap-[6px] shrink-0">
-                  {onStartLocalScan && (
-                    <button
-                      type="button"
-                      onClick={() => onStartLocalScan(sku.skuId, sku.skuCode)}
-                      className="h-[36px] px-[12px] rounded-[8px] border border-[#00A63E] bg-white hover:bg-[#F0FDF4] text-[#00A63E] text-[12px] font-semibold inline-flex items-center gap-[5px] transition-colors cursor-pointer"
-                    >
-                      <ScanLine size={14} aria-hidden="true" />
-                      <span>Quét</span>
-                    </button>
-                  )}
-                  {onRemoveLocalSku && (
-                    <button
-                      type="button"
-                      onClick={() => onRemoveLocalSku(sku.skuId)}
-                      aria-label={`Bỏ chọn ${sku.skuCode}`}
-                      className="w-[36px] h-[36px] rounded-[8px] flex items-center justify-center text-[#E7000B] hover:bg-[#FEF2F2] transition-colors cursor-pointer"
-                    >
-                      <X size={16} aria-hidden="true" />
-                    </button>
-                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-[6px]">
+                      <p className="text-[14px] font-semibold text-[#101828] truncate">
+                        {sku.skuCode}
+                      </p>
+                      {typeof sku.snapshotEpcCount === 'number' && (
+                        <span className="shrink-0 text-[11px] font-medium text-[#6A7282] tabular-nums">
+                          · {sku.snapshotEpcCount} EPC
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-[2px] text-[12px] text-[#6A7282] truncate">
+                      {sku.skuName}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-[6px] shrink-0">
+                    {allowLocalScan && onStartLocalScan && (
+                      <button
+                        type="button"
+                        onClick={() => onStartLocalScan(sku.skuId, sku.skuCode)}
+                        className="h-[36px] px-[12px] rounded-[8px] border border-[#00A63E] bg-white hover:bg-[#F0FDF4] text-[#00A63E] text-[12px] font-semibold inline-flex items-center gap-[5px] transition-colors cursor-pointer"
+                      >
+                        <ScanLine size={14} aria-hidden="true" />
+                        <span>Quét</span>
+                      </button>
+                    )}
+                    {onRemoveLocalSku && (
+                      <button
+                        type="button"
+                        onClick={() => onRemoveLocalSku(sku.skuId)}
+                        aria-label={`Bỏ chọn ${sku.skuCode}`}
+                        className="w-[36px] h-[36px] rounded-[8px] flex items-center justify-center text-[#E7000B] hover:bg-[#FEF2F2] transition-colors cursor-pointer"
+                      >
+                        <X size={16} aria-hidden="true" />
+                      </button>
+                    )}
+                  </div>
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       )}
 
-      {/* TAB 2 & 3: HỢP LỆ & KHÔNG HỢP LỆ (Master 29/04 Grouped SKU Cards) */}
+      {/* TAB 2 & 3: HỢP LỆ & KHÔNG HỢP LỆ (No redundant status pills repeating active tab) */}
       {activeTab !== 'UNSCANNED' && (
         <div className="space-y-[12px]">
           {activeGroups.length === 0 ? (
@@ -399,8 +581,9 @@ export const LocationTransferResultPanel: React.FC<
               }}
             />
           ) : (
-            filteredGroups.map((group) => {
+            filteredGroups.map((group, idx) => {
               const isInvalidOrMixed = group.invalidCount > 0;
+              const sequenceLabel = formatEpcSequenceNumber(idx + 1);
 
               if (!isInvalidOrMixed) {
                 return (
@@ -409,15 +592,24 @@ export const LocationTransferResultPanel: React.FC<
                     type="button"
                     data-source-node-id="2460:2235"
                     onClick={() => onOpenGroupDetail(group)}
-                    className="w-full text-left rounded-[16px] bg-[#F0FDF4] border border-[#B9F8CF] p-[16px] hover:bg-[#DCFCE7]/60 transition-colors cursor-pointer"
+                    className="w-full text-left rounded-[16px] bg-white border border-[#B9F8CF] p-[16px] hover:bg-[#F0FDF4]/60 transition-colors cursor-pointer"
                   >
-                    <div className="flex items-start justify-between gap-[10px]">
-                      <span className="text-[16px] font-semibold leading-[22px] text-[#101828] break-words">
-                        {group.skuCode}
-                      </span>
-                      <span className="shrink-0 px-[10px] py-[3px] rounded-full bg-[#00A63E] text-white text-[12px] font-semibold">
-                        Hợp lệ
-                      </span>
+                    <div className="flex items-start justify-between gap-[8px]">
+                      <div className="flex items-center gap-[6px] min-w-0">
+                        <EpcSequenceBadge
+                          sequenceLabel={sequenceLabel}
+                          tone="success"
+                        />
+                        <p className="text-[16px] font-semibold leading-[22px] text-[#101828] break-words min-w-0">
+                          {group.skuCode}
+                        </p>
+                      </div>
+                      <ChevronRight
+                        size={18}
+                        data-sku-card-chevron="upper-right"
+                        className="text-[#99A1AF] shrink-0 mt-[2px]"
+                        aria-hidden="true"
+                      />
                     </div>
 
                     <p className="mt-[4px] text-[14px] leading-[20px] text-[#4A5565] break-words">
@@ -428,30 +620,38 @@ export const LocationTransferResultPanel: React.FC<
                       <span className="text-[14px] font-medium text-[#008236]">
                         Đã quét:
                       </span>
-                      <span className="inline-flex items-center gap-[4px] text-[14px] font-bold tabular-nums text-[#0D542B]">
-                        <span>{group.validCount} EPC</span>
-                        <ChevronRight size={16} aria-hidden="true" />
+                      <span className="text-[14px] font-bold tabular-nums text-[#0D542B]">
+                        {group.validCount} EPC
                       </span>
                     </div>
                   </button>
                 );
               }
 
-              return (
-                <button
-                  key={group.skuKey}
-                  type="button"
-                  data-source-node-id="2460:2312"
-                  onClick={() => onOpenGroupDetail(group)}
-                  className="w-full text-left rounded-[16px] bg-[#FEF2F2] border border-[#FFC9C9] p-[16px] hover:bg-[#FEE2E2]/60 transition-colors cursor-pointer"
-                >
-                  <div className="flex items-start justify-between gap-[10px]">
-                    <span className="text-[16px] font-semibold leading-[22px] text-[#101828] break-words">
-                      {group.skuCode}
-                    </span>
-                    <span className="shrink-0 px-[10px] py-[3px] rounded-full bg-[#E7000B] text-white text-[12px] font-semibold">
-                      Lỗi
-                    </span>
+              const isGroupSelected = invalidBulkSelection.isSelected(
+                group.skuKey
+              );
+              const showInvalidCheckbox =
+                allowBulkInvalidRemoval && Boolean(onBulkRemoveInvalidEpcs);
+
+              const invalidCardContent = (
+                <>
+                  <div className="flex items-start justify-between gap-[8px]">
+                    <div className="flex items-center gap-[6px] min-w-0">
+                      <EpcSequenceBadge
+                        sequenceLabel={sequenceLabel}
+                        tone="danger"
+                      />
+                      <p className="text-[16px] font-semibold leading-[22px] text-[#101828] break-words min-w-0">
+                        {group.skuCode}
+                      </p>
+                    </div>
+                    <ChevronRight
+                      size={18}
+                      data-sku-card-chevron="upper-right"
+                      className="text-[#99A1AF] shrink-0 mt-[2px]"
+                      aria-hidden="true"
+                    />
                   </div>
 
                   <p className="mt-[4px] text-[14px] leading-[20px] text-[#4A5565] break-words">
@@ -471,17 +671,77 @@ export const LocationTransferResultPanel: React.FC<
                       <span className="text-[14px] font-medium text-[#E7000B]">
                         Không hợp lệ:
                       </span>
-                      <span className="inline-flex items-center gap-[4px] text-[14px] font-bold tabular-nums text-[#82181A]">
-                        <span>{group.invalidCount} EPC</span>
-                        <ChevronRight size={16} aria-hidden="true" />
+                      <span className="text-[14px] font-bold tabular-nums text-[#82181A]">
+                        {group.invalidCount} EPC
                       </span>
                     </div>
                   </div>
+                </>
+              );
+
+              if (showInvalidCheckbox) {
+                return (
+                  <div
+                    key={group.skuKey}
+                    data-source-node-id="2460:2312"
+                    className={`w-full rounded-[16px] border p-[16px] transition-colors flex items-start gap-[8px] ${
+                      isGroupSelected
+                        ? 'bg-[#FFF5F5] border-[#155DFC]'
+                        : 'bg-[#FEF2F2] border-[#FFC9C9] hover:border-[#FCA5A5]'
+                    }`}
+                  >
+                    <div className="shrink-0 -mt-[4px]">
+                      <EpcSelectionCheckbox
+                        checked={isGroupSelected}
+                        disabled={invalidBulkDisabled}
+                        onChange={() =>
+                          invalidBulkSelection.toggleGroup(group.skuKey)
+                        }
+                        ariaLabel={`Chọn SKU ${group.skuCode}`}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onOpenGroupDetail(group)}
+                      className="min-w-0 flex-1 text-left cursor-pointer"
+                    >
+                      {invalidCardContent}
+                    </button>
+                  </div>
+                );
+              }
+
+              return (
+                <button
+                  key={group.skuKey}
+                  type="button"
+                  data-source-node-id="2460:2312"
+                  onClick={() => onOpenGroupDetail(group)}
+                  className="w-full text-left rounded-[16px] bg-[#FEF2F2] border border-[#FFC9C9] p-[16px] hover:bg-[#FEE2E2]/60 transition-colors cursor-pointer"
+                >
+                  {invalidCardContent}
                 </button>
               );
             })
           )}
         </div>
+      )}
+
+      {allowBulkInvalidRemoval && onBulkRemoveInvalidEpcs && (
+        <BulkInvalidEpcRemovalDialog
+          open={invalidBulkSelection.dialogOpen}
+          impact={invalidBulkSelection.impact}
+          isSubmitting={invalidBulkSelection.isSubmitting}
+          onCancel={invalidBulkSelection.closeDialog}
+          onConfirm={() => {
+            void invalidBulkSelection.confirmRemoval((currentImpact) => {
+              onBulkRemoveInvalidEpcs(
+                currentImpact.targetInvalidIds,
+                currentImpact
+              );
+            });
+          }}
+        />
       )}
 
       <SkuSortFilterSheet

@@ -2,6 +2,10 @@ import { AlertCircle, Package, Search, X } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import {
+  GlobalListFilterBar,
+  GlobalListStatusTag,
+} from '../../../components/shared/GlobalListFilterBar';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
 import { EpcBatchDocument, EpcBatchStatus } from '../../../domain/models/epcBatch';
 import {
@@ -9,13 +13,16 @@ import {
   EpcBatchReopenSuccessToast,
   EpcBatchSuccessToast,
 } from '../components/EpcBatchDialogs';
-import { EpcBatchFilterControls } from '../components/EpcBatchFilterControls';
+import { EpcBatchFilterSheet } from '../components/EpcBatchFilterSheet';
 import { EpcBatchListCard } from '../components/EpcBatchListCard';
 import { P8_ROUTE_PATHS } from '../p8Routes';
 import { calculateBatchPersistedCounters } from '../services/batchCounterCalculator';
 import {
+  BatchStatusFilterValue,
+  computeBatchStatusCounts,
+  countActiveBatchAdvancedFilters,
+  extractBatchSupplierOptions,
   filterEpcBatches,
-  hasActiveDateFilter,
 } from '../services/batchSelectors';
 import { useEpcBatch } from '../state/EpcBatchContext';
 
@@ -23,6 +30,7 @@ import { useEpcBatch } from '../state/EpcBatchContext';
  * P8 EPC Batch List Screen — Sources 1251:29 (Empty), 1251:66 (Populated),
  * 1251:114 (Opening Transition), 1251:1295 / 1251:1346 (Updated Progress),
  * 1251:1401 / 1251:1545 (Completion Success Toast).
+ * Standardized to Global Search & Filter Standard (Phase 08 Refinement #11 REQ-03).
  *
  * Mobile consumes Web-created batches only — strictly NO Create Batch FAB.
  */
@@ -47,10 +55,21 @@ export const EpcBatchListScreen: React.FC<ModuleRouteRendererProps> = ({
 
   const [openingBatchCode, setOpeningBatchCode] = useState<string | null>(null);
   const [openError, setOpenError] = useState<string | null>(null);
+  const [filterSheetOpen, setFilterSheetOpen] = useState(false);
 
   const warehouseBatches = useMemo(
     () => batches.filter((b) => b.warehouseId === activeWarehouse.id),
     [batches, activeWarehouse.id]
+  );
+
+  const supplierOptions = useMemo(
+    () => extractBatchSupplierOptions(batches, activeWarehouse.id),
+    [batches, activeWarehouse.id]
+  );
+
+  const statusCounts = useMemo(
+    () => computeBatchStatusCounts(batches, activeWarehouse.id, listFilters),
+    [batches, activeWarehouse.id, listFilters]
   );
 
   const filteredBatches = useMemo(() => {
@@ -58,10 +77,30 @@ export const EpcBatchListScreen: React.FC<ModuleRouteRendererProps> = ({
     return filterEpcBatches(batches, activeWarehouse.id, listFilters);
   }, [batches, activeWarehouse.id, listFilters, previewEmptyState]);
 
+  const activeAdvancedFilterCount = countActiveBatchAdvancedFilters(listFilters);
   const hasFiltersActive =
     listFilters.searchQuery.trim().length > 0 ||
     listFilters.statusFilter !== 'ALL' ||
-    hasActiveDateFilter(listFilters);
+    activeAdvancedFilterCount > 0;
+
+  const statusTags: GlobalListStatusTag[] = [
+    { id: 'ALL', label: 'Tất cả', count: statusCounts.ALL },
+    {
+      id: EpcBatchStatus.SENT_TO_SUPPLIER,
+      label: 'Đã gửi NCC',
+      count: statusCounts[EpcBatchStatus.SENT_TO_SUPPLIER],
+    },
+    {
+      id: EpcBatchStatus.RECONCILING,
+      label: 'Đang đối soát',
+      count: statusCounts[EpcBatchStatus.RECONCILING],
+    },
+    {
+      id: EpcBatchStatus.COMPLETED,
+      label: 'Hoàn thành',
+      count: statusCounts[EpcBatchStatus.COMPLETED],
+    },
+  ];
 
   const handleSelectBatch = (batch: EpcBatchDocument) => {
     setOpenError(null);
@@ -111,46 +150,27 @@ export const EpcBatchListScreen: React.FC<ModuleRouteRendererProps> = ({
         sourceReference={sourceNodeId}
       />
 
-      {/* Search & Filter Header Block */}
-      <div className="bg-white border-b border-[#E5E7EB] px-[16px] py-[12px] space-y-[10px]">
-        <div className="relative">
-          <Search
-            size={18}
-            className="pointer-events-none absolute left-[14px] top-1/2 -translate-y-1/2 text-[#99A1AF]"
-            aria-hidden="true"
-          />
-          <input
-            type="text"
-            value={listFilters.searchQuery}
-            onChange={(e) =>
-              setListFilters((prev) => ({
-                ...prev,
-                searchQuery: e.target.value,
-              }))
-            }
-            placeholder="Tìm kiếm lô EPC hoặc mã NCC"
-            aria-label="Tìm kiếm lô EPC hoặc mã NCC"
-            className="w-full h-[44px] pl-[40px] pr-[36px] rounded-[10px] border border-[#E5E7EB] bg-[#F9FAFB] focus:bg-white focus:border-[#155DFC] focus:outline-none text-[14px] text-[#101828] placeholder:text-[#99A1AF] transition-colors"
-          />
-          {listFilters.searchQuery.length > 0 && (
-            <button
-              type="button"
-              onClick={() =>
-                setListFilters((prev) => ({ ...prev, searchQuery: '' }))
-              }
-              aria-label="Xóa từ khóa tìm kiếm"
-              className="absolute right-[8px] top-1/2 -translate-y-1/2 w-[28px] h-[28px] rounded-full flex items-center justify-center text-[#6A7282] hover:bg-[#E5E7EB] cursor-pointer"
-            >
-              <X size={15} aria-hidden="true" />
-            </button>
-          )}
-        </div>
-
-        <EpcBatchFilterControls
-          filters={listFilters}
-          onChangeFilters={setListFilters}
-        />
-      </div>
+      {/* Global Search, Filter Button & Rounded Status Filter Tags (REQ-03) */}
+      <GlobalListFilterBar
+        searchQuery={listFilters.searchQuery}
+        onSearchChange={(val) =>
+          setListFilters((prev) => ({ ...prev, searchQuery: val }))
+        }
+        searchPlaceholder="Tìm mã lô, nhà cung cấp..."
+        searchAriaLabel="Tìm kiếm lô EPC hoặc nhà cung cấp"
+        onOpenFilter={() => setFilterSheetOpen(true)}
+        filterAriaLabel="Mở bộ lọc Lô EPC"
+        activeFilterCount={activeAdvancedFilterCount}
+        statusTags={statusTags}
+        activeStatusId={listFilters.statusFilter}
+        onStatusChange={(statusId) =>
+          setListFilters((prev) => ({
+            ...prev,
+            statusFilter: statusId as BatchStatusFilterValue,
+          }))
+        }
+        statusAriaLabel="Lọc theo trạng thái lô EPC"
+      />
 
       {/* Main Content */}
       <main className="flex-1 bg-[#F9FAFB] px-[16px] py-[14px] space-y-[12px]">
@@ -226,7 +246,7 @@ export const EpcBatchListScreen: React.FC<ModuleRouteRendererProps> = ({
               Không tìm thấy lô EPC phù hợp
             </h2>
             <p className="mt-[4px] text-[13px] text-[#6A7282]">
-              Thử thay đổi từ khóa tìm kiếm hoặc bộ lọc ngày nhận và trạng thái.
+              Thử thay đổi từ khóa tìm kiếm hoặc bộ lọc đang áp dụng.
             </p>
             {hasFiltersActive && (
               <button
@@ -234,7 +254,7 @@ export const EpcBatchListScreen: React.FC<ModuleRouteRendererProps> = ({
                 onClick={resetListFilters}
                 className="mt-[14px] h-[38px] px-[16px] rounded-[8px] bg-[#155DFC] text-white text-[13px] font-semibold cursor-pointer"
               >
-                Xóa bộ lọc
+                Đặt lại bộ lọc
               </button>
             )}
           </section>
@@ -264,6 +284,16 @@ export const EpcBatchListScreen: React.FC<ModuleRouteRendererProps> = ({
           </div>
         )}
       </main>
+
+      {/* Standardized P8/P9 Filter Bottom Sheet */}
+      <EpcBatchFilterSheet
+        open={filterSheetOpen}
+        filters={listFilters}
+        suppliers={supplierOptions}
+        onApply={(next) => setListFilters(next)}
+        onReset={resetListFilters}
+        onClose={() => setFilterSheetOpen(false)}
+      />
 
       {/* Transition Loading Overlay (Source 1251:114) */}
       <EpcBatchLoadingDialog

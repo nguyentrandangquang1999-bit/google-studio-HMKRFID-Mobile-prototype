@@ -547,5 +547,154 @@ export const PHASE_07_R2_6_PROTOTYPE_POLICIES: readonly R26PrototypePolicyEntry[
     },
   ];
 
+export interface ModuleR27ScannerCoverageRow {
+  moduleId: 'P1' | 'P2' | 'P3' | 'P5' | 'P7' | 'P8/P9 (RFID)' | 'P8/P9 (QR)' | 'P10';
+  scannerScreen: string;
+  unifiedRawList: true;
+  singleAndBulkRemoval: true;
+  activeScanAutoPause: true;
+  removedSuppressionAndRescan: true;
+  stageBResultTabsPreserved: string;
+  specialBusinessRules: string;
+}
+
+export const PHASE_07_R2_7_UX_OVERRIDES: readonly HumanBaUxOverrideEntry[] = [
+  {
+    overrideId: 'HUMAN_BA_GLOBAL_RAW_SCANNING_UI_V1.0',
+    classification: 'HUMAN_BA_UX_OVERRIDE',
+    introducedInVersion: '2.0.7',
+    title: 'Unified Raw Scanning List across All 8 Applicable Scanning Screens (Góp ý #9.1)',
+    summary:
+      'Removes Result Tabs (Chưa quét / Hợp lệ / Không hợp lệ / Cần xử lý (Mất)) from all 8 active Scanning Screens (P1, P2, P3, P5, P7, P8/P9 RFID, P8/P9 QR, P10) and standardizes them onto the P3 LocationRfidScannerScreen master layout with unified raw EPC rows, canonical status indicators (Sẵn sàng quét / Đang quét / Đã tạm dừng), Search + Read-Only QR Search + Sort & Filter, while strictly preserving Result Tabs on all Stage B Result/Detail/Summary screens.',
+  },
+  {
+    overrideId: 'HUMAN_BA_SCANNER_SINGLE_BULK_REMOVAL_V1.0',
+    classification: 'HUMAN_BA_UX_OVERRIDE',
+    introducedInVersion: '2.0.7',
+    title: 'Single & Bulk EPC Removal During Scanning with Active-Scan & Suppression Safeguards (Góp ý #9.2)',
+    summary:
+      'Provides per-row Trash single removal and Checkbox + GlobalFloatingActionMenu "Xóa đã chọn (N)" bulk removal with mandatory Vietnamese confirmation dialogs, exact frozen selection sets, active scanner auto-pause (staying PAUSED after Confirm/Cancel), session-level removed EPC suppression with explicit "Cho phép quét lại EPC đã loại bỏ (N)", and atomic current-cycle revocation safeguards in P8/P9.',
+  },
+];
+
+export const PHASE_07_R2_7_PROTOTYPE_POLICIES: readonly R26PrototypePolicyEntry[] =
+  [
+    {
+      policyId: 'PROTOTYPE_INTEGRITY_POLICY_R27_ACTIVE_SCAN_PAUSE_AND_FREEZE',
+      classification: 'PROTOTYPE_INTEGRITY_POLICY',
+      introducedInVersion: '2.0.7',
+      title: 'Active-Scan Auto-Pause & Frozen Removal Selection Set',
+      scope: 'All 8 Applicable Scanning Screens (RawScanningEpcListSection)',
+      summary:
+        'Automatically pauses an active SCANNING session whenever Single or Bulk Remove Confirmation opens, keeps the scanner PAUSED after Confirm or Cancel until explicit "Tiếp tục Quét", freezes the exact selected observation IDs on dialog open, and never auto-selects newly arriving EPC reads.',
+    },
+    {
+      policyId: 'PROTOTYPE_INTEGRITY_POLICY_R27_SUPPRESSION_AND_RECOVERY',
+      classification: 'PROTOTYPE_INTEGRITY_POLICY',
+      introducedInVersion: '2.0.7',
+      title: 'Session-Level Removed EPC Suppression & Draft Recovery Alignment',
+      scope: 'rawScanSessionUtils, BatchRealtimeScannerController, draftRecoveryService',
+      summary:
+        'Blocks passive antenna re-reads from silently resurrecting EPCs removed/revoked during the same scanning session until the user triggers "Cho phép quét lại EPC đã loại bỏ (N)", and persists removedObservationIds and suppressedEpcCodes inside UnrecordedScannerPayload so Draft Recovery restore never resurrects removed scanner EPCs.',
+    },
+  ];
+
+export const PHASE_07_R2_7_SCANNER_COVERAGE_MATRIX: readonly ModuleR27ScannerCoverageRow[] =
+  [
+    {
+      moduleId: 'P1',
+      scannerScreen: 'TransferScannerScreen.tsx',
+      unifiedRawList: true,
+      singleAndBulkRemoval: true,
+      activeScanAutoPause: true,
+      removedSuppressionAndRescan: true,
+      stageBResultTabsPreserved: 'TransferEditorScreen & TransferEpcDetailScreen (Hợp lệ / Không hợp lệ)',
+      specialBusinessRules: 'Retains Auto-Fix & Transfer-Out validation on Ghi nhận; removes TransferEpcResultTabs from active scanner.',
+    },
+    {
+      moduleId: 'P2',
+      scannerScreen: 'ReceivingScannerScreen.tsx',
+      unifiedRawList: true,
+      singleAndBulkRemoval: true,
+      activeScanAutoPause: true,
+      removedSuppressionAndRescan: true,
+      stageBResultTabsPreserved: 'RfidReceivingEditorView & ReceivingEpcDetailScreen (Chưa quét / Hợp lệ / Không hợp lệ)',
+      specialBusinessRules: 'Preserves P2/P10 strict route separation and prior recorded receiving session integrity.',
+    },
+    {
+      moduleId: 'P3',
+      scannerScreen: 'LocationRfidScannerScreen.tsx',
+      unifiedRawList: true,
+      singleAndBulkRemoval: true,
+      activeScanAutoPause: true,
+      removedSuppressionAndRescan: true,
+      stageBResultTabsPreserved: 'LocationTransferSetupScreen, LocationTransferResultScreen & LocationEpcDetailScreen',
+      specialBusinessRules: 'Master Visual Reference; preserves Global & Local SKU scan merge without losing prior scans.',
+    },
+    {
+      moduleId: 'P5',
+      scannerScreen: 'StocktakeRfidScannerScreen.tsx',
+      unifiedRawList: true,
+      singleAndBulkRemoval: true,
+      activeScanAutoPause: true,
+      removedSuppressionAndRescan: true,
+      stageBResultTabsPreserved: 'StocktakeCreateScreen, StocktakeDetailScreen, StocktakeResultScreen & StocktakeEpcDetailScreen',
+      specialBusinessRules: 'Never mutates Immutable Expected Snapshot or marks LOST during scanning; empty-scan confirmation preserved.',
+    },
+    {
+      moduleId: 'P7',
+      scannerScreen: 'DisposalScannerScreen.tsx',
+      unifiedRawList: true,
+      singleAndBulkRemoval: true,
+      activeScanAutoPause: true,
+      removedSuppressionAndRescan: true,
+      stageBResultTabsPreserved: 'DisposalCreateScreen, DisposalDocumentDetailScreen & DisposalEpcDetailScreen',
+      specialBusinessRules: 'Preserves durable disposal validation & atomic persistence; removes invalid/valid split tabs from scanner.',
+    },
+    {
+      moduleId: 'P8/P9 (RFID)',
+      scannerScreen: 'EpcBatchRfidScannerScreen.tsx',
+      unifiedRawList: true,
+      singleAndBulkRemoval: true,
+      activeScanAutoPause: true,
+      removedSuppressionAndRescan: true,
+      stageBResultTabsPreserved: 'EpcBatchDetailScreen & EpcBatchCompletedScreen (Chưa quét / Hợp lệ / Không hợp lệ)',
+      specialBusinessRules: 'Preserves R21-F02 real-time confirmation + atomic current-cycle revokeConfirmedTags with locked historical/mapped tag protection.',
+    },
+    {
+      moduleId: 'P8/P9 (QR)',
+      scannerScreen: 'EpcBatchQrScannerScreen.tsx',
+      unifiedRawList: true,
+      singleAndBulkRemoval: true,
+      activeScanAutoPause: true,
+      removedSuppressionAndRescan: true,
+      stageBResultTabsPreserved: 'EpcBatchDetailScreen & EpcBatchCompletedScreen (Chưa quét / Hợp lệ / Không hợp lệ)',
+      specialBusinessRules: 'Preserves strict isolation between Read-Only QR Search (EPC_LIST_SEARCH) and live QR reconciliation capture.',
+    },
+    {
+      moduleId: 'P10',
+      scannerScreen: 'ReceivingRfidScannerScreen.tsx',
+      unifiedRawList: true,
+      singleAndBulkRemoval: true,
+      activeScanAutoPause: true,
+      removedSuppressionAndRescan: true,
+      stageBResultTabsPreserved: 'SupplierReceivingEditorScreen & ReceivingEpcDetailScreen (Hợp lệ / Không hợp lệ)',
+      specialBusinessRules: 'Strictly preserves Notice 1626:14 (ZERO Tìm EPC / Radar link on scanner) and blocks Ghi nhận while invalid EPCs remain.',
+    },
+  ];
+
+export const PHASE_07_R2_7_1_UX_OVERRIDES: readonly HumanBaUxOverrideEntry[] = [
+  {
+    overrideId: 'HUMAN_BA_GLOBAL_SCANNING_UI_MICRO_PATCH_V1.0',
+    classification: 'HUMAN_BA_UX_OVERRIDE',
+    introducedInVersion: '2.0.8',
+    title: 'Full-Height Raw EPC List & Pure Raw EPC Row Presentation During Scanning',
+    summary:
+      'Remedies R2.7 Findings 01 & 02 across all 8 applicable Scanning Screens (P1, P2, P3, P5, P7, P8/P9 RFID, P8/P9 QR, P10): removes hardcoded max-h-[380px] nested scrolling and legacy sticky-footer bottom voids so the Raw EPC List stretches full-height to the bottom safe area with internal FAB clearance, and restricts active scanning EPC rows to pure neutral raw fields (Checkbox, neutral Sequence Number, raw EPC Code, SKU Code or "SKU chưa xác định", Copy icon, and Trash / on-tap Lock icon) while preserving 100% of underlying business validation, P8/P9 real-time progress & revocation, P10 contextual blocker resolution (Notice 1626:14 compliant), and all Stage B Result Screens.',
+  },
+];
+
+
+
 
 

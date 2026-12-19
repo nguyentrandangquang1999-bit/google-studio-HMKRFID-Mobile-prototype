@@ -2,21 +2,28 @@ import React from 'react';
 
 export interface ValidOnlyRecordingDialogProps {
   open: boolean;
-  validCount: number;
-  invalidCount: number;
+  totalCount?: number;
+  validCount?: number;
+  invalidCount?: number;
   onConfirm: () => void;
   onCancel: () => void;
 }
 
 /**
- * Valid-Only Recording Warning Dialog — Source 2885:376 (361 x 222px).
- * Centered title "Lưu ý!", supporting text "Hệ thống chỉ ghi nhận EPC hợp lệ",
- * stacked actions: top "Đồng ý" (#030213), bottom "Hủy" (white outlined).
+ * Raw Scanning Recording Confirmation Dialog — Global Raw Scanning Standard.
+ * Centered title "Ghi nhận EPC đã quét?", neutral total scanned count (zero valid/invalid
+ * breakdown leak), supporting notice explaining post-record classification, HMK Primary Blue CTA.
  */
 export const ValidOnlyRecordingDialog: React.FC<
   ValidOnlyRecordingDialogProps
-> = ({ open, validCount, invalidCount, onConfirm, onCancel }) => {
+> = ({ open, totalCount, validCount, invalidCount, onConfirm, onCancel }) => {
   if (!open) return null;
+
+  const resolvedTotal =
+    totalCount ??
+    (validCount !== undefined || invalidCount !== undefined
+      ? (validCount ?? 0) + (invalidCount ?? 0)
+      : null);
 
   return (
     <div
@@ -29,22 +36,26 @@ export const ValidOnlyRecordingDialog: React.FC<
       <div className="w-full max-w-[361px] bg-white rounded-[14px] p-[22px] shadow-xl border border-[#E5E7EB]">
         <h2
           id="p7-valid-only-title"
-          className="text-center text-[18px] font-bold leading-[24px] text-[#0A0A0A]"
+          className="text-center text-[18px] font-bold leading-[24px] text-[#101828]"
         >
-          Lưu ý!
+          Ghi nhận EPC đã quét?
         </h2>
-        <p className="mt-[8px] text-center text-[14px] leading-[20px] text-[#717182]">
-          Hệ thống chỉ ghi nhận EPC hợp lệ
-        </p>
-        <p className="mt-[4px] text-center text-[12px] leading-[17px] text-[#6A7282] tabular-nums">
-          Sẽ ghi nhận {validCount} EPC hợp lệ và bỏ qua {invalidCount} EPC lỗi.
+        {resolvedTotal !== null && (
+          <p className="mt-[8px] text-center text-[14px] leading-[20px] text-[#4A5565] tabular-nums">
+            Bạn đã quét{' '}
+            <span className="font-semibold text-[#101828]">{resolvedTotal}</span>{' '}
+            EPC.
+          </p>
+        )}
+        <p className="mt-[6px] text-center text-[13px] leading-[19px] text-[#6A7282]">
+          Hệ thống sẽ ghi nhận và phân loại EPC hợp lệ / không hợp lệ sau khi xác nhận.
         </p>
 
         <div className="mt-[20px] flex flex-col gap-[8px]">
           <button
             type="button"
             onClick={onConfirm}
-            className="w-full h-[44px] rounded-[10px] bg-[#030213] hover:bg-[#1E2939] text-white text-[14px] font-semibold transition-colors cursor-pointer"
+            className="w-full h-[44px] rounded-[10px] bg-[#155DFC] hover:bg-[#1447E6] text-white text-[14px] font-semibold transition-colors cursor-pointer"
           >
             Đồng ý
           </button>

@@ -213,6 +213,8 @@ export const MODULE_REGISTRY: Record<ModuleId, ModuleRegistryEntry> = {
     sourcePageName: 'M2-F1 Chuyển vị trí',
     routeIds: [
       'ROUTE_LOCATIONS_TRANSFER',
+      'ROUTE_P3_SETUP',
+      'ROUTE_P3_DETAIL',
       'ROUTE_P3_QR_SCANNER',
       'ROUTE_P3_EPC_SCANNER',
       'ROUTE_P3_RESULTS',
@@ -220,6 +222,8 @@ export const MODULE_REGISTRY: Record<ModuleId, ModuleRegistryEntry> = {
     ],
     routePaths: [
       '/locations/transfer',
+      '/locations/transfer/create',
+      '/locations/transfer/detail',
       '/locations/transfer/qr-scanner',
       '/locations/transfer/epc-scanner',
       '/locations/transfer/results',
@@ -228,7 +232,7 @@ export const MODULE_REGISTRY: Record<ModuleId, ModuleRegistryEntry> = {
     menuItemIds: ['MENU_LOCATION_TRANSFER'],
     implementationStatus: ModuleImplementationStatus.IMPLEMENTED,
     warehouseRequired: true,
-    entryComponentReference: 'LocationTransferSetupScreen',
+    entryComponentReference: 'LocationTransferListScreen',
     sourceNodeIds: [
       '2458:3020',
       '2458:3047',

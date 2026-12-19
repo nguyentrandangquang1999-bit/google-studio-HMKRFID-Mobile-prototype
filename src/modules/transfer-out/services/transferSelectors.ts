@@ -69,6 +69,51 @@ export interface TransferFilterValidationResult {
   errors: Partial<Record<keyof TransferListFilters | 'priceRange', string>>;
 }
 
+export interface TransferStatusMeta {
+  status: TransferStatus;
+  label: string;
+  badgeClass: string;
+}
+
+/**
+ * Canonical Transfer Document Status Resolver (Phase 08 Refinement #07 BUG-01):
+ * Single source of truth ensuring List, Detail, Metadata, Filters, and Services never diverge.
+ * - DRAFT -> "Tạm"
+ * - IN_TRANSIT (outbound completed at source warehouse) -> "Đang đi"
+ * - COMPLETED (receiving completed at destination warehouse in P2) -> "Hoàn thành"
+ * - CANCELLED -> "Đã hủy"
+ */
+export function resolveTransferStatusMeta(
+  status: TransferStatus
+): TransferStatusMeta {
+  switch (status) {
+    case TransferStatus.DRAFT:
+      return {
+        status,
+        label: 'Tạm',
+        badgeClass: 'bg-[#FEF9C2] text-[#A65F00]',
+      };
+    case TransferStatus.IN_TRANSIT:
+      return {
+        status,
+        label: 'Đang đi',
+        badgeClass: 'bg-[#DBEAFE] text-[#1447E6]',
+      };
+    case TransferStatus.COMPLETED:
+      return {
+        status,
+        label: 'Hoàn thành',
+        badgeClass: 'bg-[#DCFCE7] text-[#008236]',
+      };
+    case TransferStatus.CANCELLED:
+      return {
+        status,
+        label: 'Đã hủy',
+        badgeClass: 'bg-[#FEE2E2] text-[#B91C1C]',
+      };
+  }
+}
+
 export interface FilteredTransferListResult {
   items: TransferDocument[];
   allCount: number;

@@ -32,12 +32,12 @@ import {
 import { mockDomainRepository } from '../../../services/repositories/mockRepository';
 import { useActorPermission } from '../../../state/auth/ActorPermissionContext';
 import { useWarehouseContext } from '../../../state/warehouse/WarehouseContext';
-import { validateLeafDestinationLocation } from '../../location-transfer/services/locationHierarchyService';
 import { removeInvalidObservationsFromAnalysis } from '../services/stocktakeDiscrepancyAnalyzer';
 import {
   LiveStocktakeGuardState,
   StocktakeNavigationBlockReason,
 } from '../services/stocktakeNavigationGuard';
+import { resolveStocktakeLocationScope } from '../services/stocktakeSnapshotService';
 import {
   cancelStocktakeDocument,
   completeStocktakeDocument,
@@ -45,6 +45,7 @@ import {
   createStocktakeDocument,
   P5DraftCancellationResult,
   P5ValidEpcBulkRemovalResult,
+  persistStocktakeDraftWorkingAnalysis,
   recordAndAnalyzeStocktakeLocation,
   RecordStocktakeLocationResult,
   removeValidEpcsFromStocktakeLocation,
@@ -92,8 +93,13 @@ export interface StocktakeContextValue {
   setAppliedFilters: (filters: StocktakeFilterCriteria) => void;
   clearAppliedFilters: () => void;
 
-  // Create setup multi-location selection state
+  // Create setup flexible location scope state (1 Document = 1 Active Location Scope)
   selectedCreateLocationIds: string[];
+  setCreateLocationScope: (scopeId: string | null) => {
+    applied: boolean;
+    scopeId?: string | null;
+    errorMessage?: string;
+  };
   addCreateLocationId: (locationId: string) => {
     added: boolean;
     duplicate?: boolean;
@@ -482,40 +488,73 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
     setAppliedFilters(EMPTY_STOCKTAKE_FILTERS);
   }, []);
 
-  // Multi-location selection (manual dropdown + QR share one canonical deduplicated list)
+  // Flexible Location Scope selection (1 Stocktake Document = 1 Active Location Scope across Kho -> Phòng -> Kệ -> Ô)
+  const setCreateLocationScope = useCallback(
+    (scopeId: string | null) => {
+      if (!scopeId) {
+        setSelectedCreateLocationIds([]);
+        setCreatePreviewLocationId(null);
+        setCreatePreviewTab('UNSCANNED');
+        return { applied: true, scopeId: null };
+      }
+      if (!activeWarehouseId) {
+        return { applied: false, errorMessage: 'Chưa chọn kho làm việc.' };
+      }
+      const check = resolveStocktakeLocationScope(
+        dataset,
+        activeWarehouseId,
+        scopeId
+      );
+      if (!check.valid || !check.scopeId) {
+        return {
+          applied: false,
+          errorMessage:
+            check.errorMessage ?? 'Vị trí không hợp lệ cho kho hiện tại.',
+        };
+      }
+      setSelectedCreateLocationIds([check.scopeId]);
+      setCreatePreviewLocationId(check.scopeId);
+      setCreatePreviewTab('UNSCANNED');
+      return { applied: true, scopeId: check.scopeId };
+    },
+    [activeWarehouseId, dataset]
+  );
+
+  // Backward-compatible helper that replaces the active single scope cleanly for any valid level
   const addCreateLocationId = useCallback(
     (locationId: string) => {
       if (!activeWarehouseId) {
         return { added: false, errorMessage: 'Chưa chọn kho làm việc.' };
       }
-      const check = validateLeafDestinationLocation(
+      const check = resolveStocktakeLocationScope(
         dataset,
-        locationId,
-        activeWarehouseId
+        activeWarehouseId,
+        locationId
       );
-      if (!check.valid || !check.hierarchy) {
+      if (!check.valid || !check.scopeId) {
         return {
           added: false,
           errorMessage:
             check.errorMessage ?? 'Vị trí không hợp lệ cho kho hiện tại.',
         };
       }
+      const canonicalId = check.scopeId;
       let wasDuplicate = false;
       setSelectedCreateLocationIds((prev) => {
-        if (prev.includes(check.hierarchy!.binId)) {
+        if (prev.length === 1 && prev[0] === canonicalId) {
           wasDuplicate = true;
           return prev;
         }
-        return [...prev, check.hierarchy!.binId];
+        return [canonicalId];
       });
       if (wasDuplicate) {
         return {
           added: false,
           duplicate: true,
-          errorMessage: 'Vị trí này đã có trong danh sách cần kiểm.',
+          errorMessage: 'Vị trí này đang là phạm vi kiểm kê đã chọn.',
         };
       }
-      setCreatePreviewLocationId(check.hierarchy.binId);
+      setCreatePreviewLocationId(canonicalId);
       setCreatePreviewTab('UNSCANNED');
       return { added: true };
     },
@@ -593,14 +632,21 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
       );
       if (!found) return null;
       setActiveStocktakeId(found.id);
-      setActiveLocationId(null);
-      const firstLoc = found.selectedLocations[0] ?? null;
+      const persistedDraftLoc =
+        found.status === StocktakeStatus.DRAFT
+          ? found.selectedLocations.find((l) => Boolean(l.draftWorkingResult)) ??
+            null
+          : null;
+      const firstLoc = persistedDraftLoc ?? found.selectedLocations[0] ?? null;
+      setActiveLocationId(persistedDraftLoc?.locationId ?? null);
       setDetailViewedLocationId(firstLoc?.locationId ?? null);
-      if (firstLoc?.confirmedResult) {
-        if (firstLoc.confirmedResult.invalidEpcCodes.length > 0) {
+      const initialAnalysis =
+        firstLoc?.draftWorkingResult ?? firstLoc?.confirmedResult ?? null;
+      if (initialAnalysis) {
+        if (initialAnalysis.invalidEpcCodes.length > 0) {
           setDetailResultTab('INVALID');
         } else if (
-          firstLoc.confirmedResult.skuGroups.some((g) => g.primaryTab === 'VALID')
+          initialAnalysis.skuGroups.some((g) => g.primaryTab === 'VALID')
         ) {
           setDetailResultTab('VALID');
         } else {
@@ -609,7 +655,7 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
       } else {
         setDetailResultTab('UNSCANNED');
       }
-      setWorkingAnalysis(null);
+      setWorkingAnalysis(persistedDraftLoc?.draftWorkingResult ?? null);
       setEpcDetailTarget(null);
       setActiveSummaryTab('MATCHED');
       setRecoverySavedAt(null);
@@ -648,16 +694,21 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
       if (!activeDocument || activeDocument.status !== StocktakeStatus.DRAFT) {
         return false;
       }
-      const exists = activeDocument.selectedLocations.some(
+      const targetLoc = activeDocument.selectedLocations.find(
         (l) => l.locationId === locationId
       );
-      if (!exists) return false;
+      if (!targetLoc) return false;
       setActiveLocationId(locationId);
-      setWorkingAnalysis(null);
+      // Preserve any existing recorded analysis for this location so cancelling Scan #2 never loses Scan #1
+      setWorkingAnalysis(
+        workingAnalysis && workingAnalysis.locationId === locationId
+          ? workingAnalysis
+          : targetLoc.draftWorkingResult ?? targetLoc.confirmedResult ?? null
+      );
       setEpcDetailTarget(null);
       return true;
     },
-    [activeDocument, setWorkingAnalysis]
+    [activeDocument, workingAnalysis, setWorkingAnalysis]
   );
 
   const analyzeCapturedBatch = useCallback(
@@ -687,6 +738,7 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
         warehouseId: activeWarehouseId,
         locationId: activeLocationId,
         rawEpcCodes: params.rawEpcCodes,
+        accumulateWithExisting: true,
         isZeroCaptureConfirmed: params.isZeroCaptureConfirmed,
         duplicateResolution: params.duplicateResolution,
         actor: activeActor,
@@ -721,12 +773,15 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const removeWorkingInvalidEpcs = useCallback(
     (epcCodes: string[]) => {
-      if (!activeDocument || !activeLocationId || !workingAnalysis) return;
+      if (!activeDocument || !workingAnalysis) return;
+      const targetLocationId = workingAnalysis.locationId || activeLocationId;
+      if (!targetLocationId) return;
       const locationEntry = activeDocument.selectedLocations.find(
-        (l) => l.locationId === activeLocationId
+        (l) => l.locationId === targetLocationId
       );
       if (!locationEntry) return;
 
+      const hadInvalid = workingAnalysis.invalidEpcCodes.length > 0;
       const freshDataset = mockDomainRepository.getSnapshot();
       const updated = removeInvalidObservationsFromAnalysis(
         freshDataset,
@@ -735,9 +790,29 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
         workingAnalysis,
         epcCodes
       );
+      if (activeWarehouseId) {
+        persistStocktakeDraftWorkingAnalysis(mockDomainRepository, {
+          stocktakeId: activeDocument.id,
+          warehouseId: activeWarehouseId,
+          locationId: targetLocationId,
+          analysis: updated,
+          actor: activeActor,
+        });
+      }
       setWorkingAnalysis(updated);
+      if (hadInvalid && updated.invalidEpcCodes.length === 0) {
+        setActiveResultTab('VALID');
+        setDetailResultTab('VALID');
+      }
     },
-    [activeDocument, activeLocationId, workingAnalysis, setWorkingAnalysis]
+    [
+      activeActor,
+      activeDocument,
+      activeLocationId,
+      activeWarehouseId,
+      workingAnalysis,
+      setWorkingAnalysis,
+    ]
   );
 
   const removeWorkingValidEpcs = useCallback(
@@ -761,6 +836,15 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
         epcCodes
       );
       if (res.removedCount > 0) {
+        if (activeWarehouseId) {
+          persistStocktakeDraftWorkingAnalysis(mockDomainRepository, {
+            stocktakeId: activeDocument.id,
+            warehouseId: activeWarehouseId,
+            locationId: activeLocationId,
+            analysis: res.analysis,
+            actor: activeActor,
+          });
+        }
         setWorkingAnalysis(res.analysis);
       }
       return {
@@ -768,7 +852,14 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
         removedEpcCodes: res.removedEpcCodes,
       };
     },
-    [activeDocument, activeLocationId, workingAnalysis, setWorkingAnalysis]
+    [
+      activeActor,
+      activeDocument,
+      activeLocationId,
+      activeWarehouseId,
+      workingAnalysis,
+      setWorkingAnalysis,
+    ]
   );
 
   const removeConfirmedLocationValidEpcs = useCallback(
@@ -1039,6 +1130,7 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
       setAppliedFilters,
       clearAppliedFilters,
       selectedCreateLocationIds,
+      setCreateLocationScope,
       addCreateLocationId,
       removeCreateLocationId,
       clearCreateSetup,
@@ -1098,6 +1190,7 @@ export const StocktakeProvider: React.FC<{ children: React.ReactNode }> = ({
       appliedFilters,
       clearAppliedFilters,
       selectedCreateLocationIds,
+      setCreateLocationScope,
       addCreateLocationId,
       removeCreateLocationId,
       clearCreateSetup,

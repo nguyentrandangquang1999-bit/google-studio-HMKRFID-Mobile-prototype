@@ -467,3 +467,116 @@ export function buildP8ScanScenarios(
     },
   ];
 }
+
+/**
+ * Phase 08 Refinement #11 (REQ-05):
+ * Builds a realistic high-density multi-burst RFID scan plan (~18–24 unique EPCs)
+ * for the live batch scanner.
+ *
+ * Strict integrity guarantees:
+ * - Only emits ACTUAL remaining eligible tags from `batch.expectedEpcMemberships`
+ *   (CREATED, CANCELLED_BY_BATCH, LOST) — NEVER fabricates valid batch membership
+ *   and NEVER alters batch expectedCount.
+ * - Supplements with realistic non-eligible / stray RFID reads (operational cancelled,
+ *   previously confirmed, other-batch tags, and unknown warehouse stray tags) so bulk
+ *   scanning reflects realistic multi-tag RFID reader density without duplicates.
+ */
+export function buildP8HighDensityScanPlan(
+  dataset: SharedDomainDataset,
+  batch: EpcBatchDocument
+): P8ScenarioEventSpec[] {
+  const seen = new Set<string>();
+  const batchEligible: P8ScenarioEventSpec[] = [];
+  const strayOrInvalid: P8ScenarioEventSpec[] = [];
+
+  const pushUnique = (
+    target: P8ScenarioEventSpec[],
+    rawValue: string
+  ): void => {
+    const normalized = rawValue.trim().toUpperCase();
+    if (!normalized || seen.has(normalized)) return;
+    seen.add(normalized);
+    target.push({ rawValue });
+  };
+
+  // 1. Actual remaining eligible tags in this batch (valid membership only)
+  for (const m of batch.expectedEpcMemberships) {
+    if (
+      m.receiptState === BatchTagReceiptState.CREATED ||
+      m.receiptState === BatchTagReceiptState.CANCELLED_BY_BATCH ||
+      m.receiptState === BatchTagReceiptState.LOST
+    ) {
+      pushUnique(batchEligible, m.canonicalEpcCode);
+    }
+  }
+
+  // 2. Operational-cancelled tags in this batch (realistic invalid reads)
+  for (const m of batch.expectedEpcMemberships) {
+    if (m.receiptState === BatchTagReceiptState.CANCELLED_OPERATIONAL) {
+      pushUnique(strayOrInvalid, m.canonicalEpcCode);
+    }
+  }
+
+  // 3. Up to 2 already-confirmed tags in this batch (realistic duplicate-session re-reads)
+  let confirmedReReads = 0;
+  for (const m of batch.expectedEpcMemberships) {
+    if (
+      m.receiptState === BatchTagReceiptState.RECEIPT_CONFIRMED &&
+      confirmedReReads < 2
+    ) {
+      pushUnique(strayOrInvalid, m.canonicalEpcCode);
+      confirmedReReads += 1;
+    }
+  }
+
+  // 4. Tags from other batches in the system (realistic cross-batch stray reads)
+  const otherBatches = dataset.epcBatches
+    .filter(isEpcBatchDocument)
+    .filter((b) => b.id !== batch.id);
+  let otherBatchAdded = 0;
+  for (const other of otherBatches) {
+    for (const m of other.expectedEpcMemberships) {
+      if (otherBatchAdded >= 6) break;
+      const before = strayOrInvalid.length;
+      pushUnique(strayOrInvalid, m.canonicalEpcCode);
+      if (strayOrInvalid.length > before) {
+        otherBatchAdded += 1;
+      }
+    }
+    if (otherBatchAdded >= 6) break;
+  }
+
+  // 5. Realistic unknown stray tags so total high-density scan reaches ~18–22 unique reads
+  const TARGET_DENSITY = 20;
+  const MAX_DENSITY = 24;
+  let strayIndex = 1;
+  while (
+    batchEligible.length + strayOrInvalid.length < TARGET_DENSITY &&
+    strayIndex <= 20
+  ) {
+    const code = `EPC-STRAY-${String(9000 + strayIndex)}`;
+    pushUnique(strayOrInvalid, code);
+    strayIndex += 1;
+  }
+
+  // Interleave batch eligible reads with stray/other-batch reads (2 eligible : 1 stray)
+  // so progressive multi-burst scanning feels organic and realistic.
+  const plan: P8ScenarioEventSpec[] = [];
+  let eIdx = 0;
+  let sIdx = 0;
+  while (
+    plan.length < MAX_DENSITY &&
+    (eIdx < batchEligible.length || sIdx < strayOrInvalid.length)
+  ) {
+    for (let k = 0; k < 2 && eIdx < batchEligible.length && plan.length < MAX_DENSITY; k += 1) {
+      plan.push(batchEligible[eIdx]);
+      eIdx += 1;
+    }
+    if (sIdx < strayOrInvalid.length && plan.length < MAX_DENSITY) {
+      plan.push(strayOrInvalid[sIdx]);
+      sIdx += 1;
+    }
+  }
+
+  return plan;
+}

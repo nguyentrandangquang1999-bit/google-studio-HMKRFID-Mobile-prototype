@@ -235,6 +235,18 @@ export interface ReceivingInventoryMutationEvidence {
   resultingWeightedAverageCost?: number | null;
 }
 
+export interface ReceivingCompletedLineSnapshot {
+  packingListLineId: string;
+  skuId: string;
+  skuCode: string;
+  expectedQuantity: number;
+  priorReceivedBeforeReceipt: number;
+  receivedInThisReceipt: number;
+  resultingCumulativeReceived: number;
+  remainingBeforeReceipt: number;
+  excessDelta: number;
+}
+
 export interface SupplierReceivingCompletionRecord {
   completionId: string;
   completionOperationId: string;
@@ -257,6 +269,7 @@ export interface SupplierReceivingCompletionRecord {
     receivedInThisReceipt: number;
     excessDelta: number;
   }>;
+  lineSnapshots?: ReceivingCompletedLineSnapshot[];
 }
 
 export interface FrozenCancelledReceivingSkuLine {

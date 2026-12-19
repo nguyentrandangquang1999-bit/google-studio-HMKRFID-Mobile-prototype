@@ -262,3 +262,276 @@ export function buildP7ScanScenarios(
     },
   ];
 }
+
+export interface P7ContinuousScanProfile {
+  id: string;
+  label: string;
+  seedCodes: string[];
+  available: boolean;
+}
+
+function interleavePools(
+  primary: string[],
+  secondary: string[],
+  primaryPerCycle: number
+): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (code: string) => {
+    const norm = code.trim().toUpperCase();
+    if (!norm || seen.has(norm)) return;
+    seen.add(norm);
+    result.push(code.trim());
+  };
+
+  let pIdx = 0;
+  let sIdx = 0;
+  while (pIdx < primary.length || sIdx < secondary.length) {
+    for (let k = 0; k < primaryPerCycle && pIdx < primary.length; k += 1) {
+      pushUnique(primary[pIdx++]);
+    }
+    if (sIdx < secondary.length) {
+      pushUnique(secondary[sIdx++]);
+    }
+  }
+  return result;
+}
+
+/**
+ * Builds rich automatic scan profiles for P7 continuous RFID simulation.
+ * Each profile interleaves ALL live dataset EPCs (valid ACTIVE/LOST in activeWarehouseId
+ * plus realistic invalid EPCs such as foreign-warehouse, SOLD, IN_TRANSIT, RETURNED,
+ * DISPOSED, and unmapped supplier tags) so scanning always feels dense and realistic,
+ * then hands off to continuous synthetic raw EPC emission until the user taps "Dừng Quét".
+ */
+export function buildP7ContinuousScanProfiles(
+  dataset: SharedDomainDataset,
+  activeWarehouseId: string
+): P7ContinuousScanProfile[] {
+  const rfidSkuIds = new Set(
+    dataset.skus
+      .filter(
+        (s) =>
+          s.trackingMode === TrackingMode.RFID &&
+          isSkuOperationalForTransactions(s)
+      )
+      .map((s) => s.id)
+  );
+
+  const activeCurrentWh = dataset.epcs
+    .filter(
+      (e) =>
+        rfidSkuIds.has(e.skuId) &&
+        e.lifecycleState === 'ACTIVE' &&
+        !e.activeTransferId &&
+        e.warehouseId === activeWarehouseId
+    )
+    .map((e) => e.epcCode);
+
+  const lostCurrentWh = dataset.epcs
+    .filter(
+      (e) =>
+        rfidSkuIds.has(e.skuId) &&
+        e.lifecycleState === 'LOST' &&
+        !e.activeTransferId &&
+        (e.warehouseId ?? e.lastKnownSourceWarehouseId ?? activeWarehouseId) ===
+          activeWarehouseId
+    )
+    .map((e) => e.epcCode);
+
+  const validCodes = [...activeCurrentWh, ...lostCurrentWh];
+
+  const foreignActive = dataset.epcs
+    .filter(
+      (e) =>
+        e.lifecycleState === 'ACTIVE' &&
+        !e.activeTransferId &&
+        Boolean(e.warehouseId) &&
+        e.warehouseId !== activeWarehouseId
+    )
+    .map((e) => e.epcCode);
+
+  const foreignLost = dataset.epcs
+    .filter(
+      (e) =>
+        e.lifecycleState === 'LOST' &&
+        !e.activeTransferId &&
+        Boolean(e.warehouseId ?? e.lastKnownSourceWarehouseId) &&
+        (e.warehouseId ?? e.lastKnownSourceWarehouseId) !== activeWarehouseId
+    )
+    .map((e) => e.epcCode);
+
+  const soldCodes = dataset.epcs
+    .filter((e) => e.lifecycleState === 'SOLD')
+    .map((e) => e.epcCode);
+
+  const inTransitCodes = dataset.epcs
+    .filter(
+      (e) => e.lifecycleState === 'IN_TRANSIT' || Boolean(e.activeTransferId)
+    )
+    .map((e) => e.epcCode);
+
+  const returnedCodes = dataset.epcs
+    .filter((e) => e.lifecycleState === 'RETURNED')
+    .map((e) => e.epcCode);
+
+  const disposedCodes = dataset.epcs
+    .filter((e) => isProductEpcOperationallyCancelled(e.lifecycleState))
+    .map((e) => e.epcCode);
+
+  const otherInvalidDatasetCodes = dataset.epcs
+    .filter(
+      (e) =>
+        !validCodes.includes(e.epcCode) &&
+        !foreignActive.includes(e.epcCode) &&
+        !foreignLost.includes(e.epcCode) &&
+        !soldCodes.includes(e.epcCode) &&
+        !inTransitCodes.includes(e.epcCode) &&
+        !returnedCodes.includes(e.epcCode) &&
+        !disposedCodes.includes(e.epcCode)
+    )
+    .map((e) => e.epcCode);
+
+  // Pick diverse unmapped supplier batch tags across receipt states (CREATED / SENT_TO_SUPPLIER / CANCELLED_BY_BATCH / RECEIPT_CONFIRMED)
+  const unmappedBatchCodes: string[] = [];
+  const mappedCodeSet = new Set(
+    dataset.epcs.map((e) => e.epcCode.trim().toUpperCase())
+  );
+  const seenStates = new Set<string>();
+  for (const rawBatch of dataset.epcBatches ?? []) {
+    const memberships = (
+      rawBatch as {
+        status?: string;
+        expectedEpcMemberships?: Array<{
+          canonicalEpcCode: string;
+          receiptState?: string;
+        }>;
+      }
+    ).expectedEpcMemberships;
+    const batchStatus = (rawBatch as { status?: string }).status ?? '';
+    if (!Array.isArray(memberships)) continue;
+    for (const m of memberships) {
+      if (
+        !m.canonicalEpcCode ||
+        mappedCodeSet.has(m.canonicalEpcCode.trim().toUpperCase())
+      ) {
+        continue;
+      }
+      const stateKey = `${batchStatus}::${m.receiptState ?? 'UNKNOWN'}`;
+      if (!seenStates.has(stateKey) || unmappedBatchCodes.length < 6) {
+        seenStates.add(stateKey);
+        if (!unmappedBatchCodes.includes(m.canonicalEpcCode)) {
+          unmappedBatchCodes.push(m.canonicalEpcCode);
+        }
+      }
+      if (unmappedBatchCodes.length >= 10) break;
+    }
+    if (unmappedBatchCodes.length >= 10) break;
+  }
+
+  const invalidBalanced = [
+    ...soldCodes.slice(0, 2),
+    ...foreignActive.slice(0, 3),
+    ...foreignLost.slice(0, 2),
+    ...returnedCodes.slice(0, 2),
+    ...disposedCodes.slice(0, 2),
+    ...unmappedBatchCodes.slice(0, 4),
+    ...inTransitCodes.slice(0, 2),
+    ...soldCodes.slice(2),
+    ...foreignActive.slice(3),
+    ...foreignLost.slice(2),
+    ...inTransitCodes.slice(2),
+    ...returnedCodes.slice(2),
+    ...disposedCodes.slice(2),
+    ...unmappedBatchCodes.slice(4),
+    ...otherInvalidDatasetCodes,
+  ];
+
+  const rotatedValid =
+    validCodes.length > 2
+      ? [...validCodes.slice(2), ...validCodes.slice(0, 2)]
+      : [...validCodes];
+
+  const lostFirstValid = [...lostCurrentWh, ...activeCurrentWh];
+
+  return [
+    {
+      id: 'P7_CONTINUOUS_MIXED_STANDARD',
+      label: 'Luồng quét liên tục hỗn hợp chuẩn',
+      seedCodes: interleavePools(validCodes, invalidBalanced, 2),
+      available: true,
+    },
+    {
+      id: 'P7_CONTINUOUS_ACTIVE_HEAVY',
+      label: 'Luồng quét liên tục ưu tiên EPC Active',
+      seedCodes: interleavePools(rotatedValid, invalidBalanced, 3),
+      available: true,
+    },
+    {
+      id: 'P7_CONTINUOUS_DIVERSE_LIFECYCLE',
+      label: 'Luồng quét liên tục đa trạng thái',
+      seedCodes: interleavePools(
+        lostFirstValid,
+        [...foreignActive, ...soldCodes, ...inTransitCodes, ...returnedCodes, ...disposedCodes, ...unmappedBatchCodes],
+        2
+      ),
+      available: true,
+    },
+  ];
+}
+
+/**
+ * Continuous RFID EPC generator for P7 Disposal Scanner.
+ * - First yields live dataset EPCs from the chosen profile (skipping already-captured / suppressed codes).
+ * - Once finite dataset EPCs are exhausted, continues generating realistic unique raw RFID EPC codes
+ *   indefinitely on every tick until the operator explicitly presses "Dừng Quét".
+ * - Strictly ephemeral: NEVER mutates SharedDomainDataset or localStorage.
+ */
+export class P7ContinuousScanStream {
+  private readonly seedCodes: string[];
+  private readonly knownDatasetCodes: Set<string>;
+  private readonly sessionTag: string;
+  private seedCursor = 0;
+  private syntheticCounter = 1;
+
+  constructor(
+    seedCodes: readonly string[],
+    knownDatasetCodes: readonly string[],
+    sessionTag?: string
+  ) {
+    this.seedCodes = [...seedCodes];
+    this.knownDatasetCodes = new Set(
+      knownDatasetCodes.map((c) => c.trim().toUpperCase())
+    );
+    this.sessionTag =
+      sessionTag ??
+      String(Math.floor(100 + Math.random() * 900));
+  }
+
+  public nextCode(excludedNormalizedCodes: ReadonlySet<string>): string {
+    while (this.seedCursor < this.seedCodes.length) {
+      const candidate = this.seedCodes[this.seedCursor].trim();
+      this.seedCursor += 1;
+      const norm = candidate.toUpperCase();
+      if (norm && !excludedNormalizedCodes.has(norm)) {
+        return candidate;
+      }
+    }
+
+    // Dataset pool exhausted — continue generating unique ephemeral raw RFID codes indefinitely
+    // so scanning NEVER stops prematurely before the user clicks "Dừng Quét".
+    for (;;) {
+      const seq = String(this.syntheticCounter).padStart(4, '0');
+      this.syntheticCounter += 1;
+      const candidate = `EPC-RAW-${this.sessionTag}-${seq}`;
+      const norm = candidate.toUpperCase();
+      if (
+        !this.knownDatasetCodes.has(norm) &&
+        !excludedNormalizedCodes.has(norm)
+      ) {
+        return candidate;
+      }
+    }
+  }
+}
+

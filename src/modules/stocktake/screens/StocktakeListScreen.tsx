@@ -1,15 +1,13 @@
-import {
-  CheckCircle2,
-  Package,
-  Plus,
-  Search,
-  SlidersHorizontal,
-  X,
-} from 'lucide-react';
-import React, { useMemo, useState } from 'react';
+import { CheckCircle2, Package, Plus, X } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import {
+  GlobalListFilterBar,
+  GlobalListStatusTag,
+} from '../../../components/shared/GlobalListFilterBar';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import { useAdaptiveFloatingMenu } from '../../../components/shared/useAdaptiveFloatingMenu';
 import {
   isStocktakeFinalized,
   StocktakeDocument,
@@ -18,10 +16,7 @@ import {
 import { StocktakeDocumentCard } from '../components/StocktakeDocumentCard';
 import { StocktakeFilterSheet } from '../components/StocktakeFilterSheet';
 import { P5_ROUTE_PATHS } from '../p5Routes';
-import {
-  filterStocktakeDocuments,
-  formatTwoDigits,
-} from '../services/stocktakeSelectors';
+import { filterStocktakeDocuments } from '../services/stocktakeSelectors';
 import { useStocktake } from '../state/StocktakeContext';
 
 /**
@@ -51,7 +46,15 @@ export const StocktakeListScreen: React.FC<ModuleRouteRendererProps> = ({
   } = useStocktake();
 
   const [filterSheetOpen, setFilterSheetOpen] = useState(false);
-  const [fabOpen, setFabOpen] = useState(false);
+  const fabContainerRef = useRef<HTMLDivElement | null>(null);
+  const {
+    open: fabOpen,
+    toggleMenu: toggleFabMenu,
+    collapseMenu: collapseFabMenu,
+  } = useAdaptiveFloatingMenu({
+    hidden: filterSheetOpen,
+    menuContainerRef: fabContainerRef,
+  });
 
   const warehouseDocsCount = useMemo(
     () =>
@@ -78,7 +81,7 @@ export const StocktakeListScreen: React.FC<ModuleRouteRendererProps> = ({
   );
 
   const handleOpenCreate = () => {
-    setFabOpen(false);
+    collapseFabMenu();
     clearCreateSetup();
     onNavigate(P5_ROUTE_PATHS.CREATE);
   };
@@ -93,15 +96,16 @@ export const StocktakeListScreen: React.FC<ModuleRouteRendererProps> = ({
     }
   };
 
-  const statusTabs: Array<{
-    key: StocktakeListStatusTab;
-    label: string;
-    count: number;
-  }> = [
-    { key: 'ALL', label: 'Tất cả', count: filtered.allCount },
-    { key: 'DRAFT', label: 'Tạm', count: filtered.draftCount },
-    { key: 'CONFIRMED', label: 'Đã xác nhận', count: filtered.confirmedCount },
-    { key: 'CANCELLED', label: 'Đã hủy', count: filtered.cancelledCount },
+  const statusTags: GlobalListStatusTag[] = [
+    { id: 'ALL', label: 'Tất cả', count: filtered.allCount },
+    { id: 'DRAFT', label: 'Tạm', count: filtered.draftCount },
+    { id: 'CONFIRMED', label: 'Đã xác nhận', count: filtered.confirmedCount },
+    {
+      id: 'CANCELLED',
+      label: 'Đã hủy',
+      count: filtered.cancelledCount,
+      tone: 'danger',
+    },
   ];
 
   const sourceNodeId =
@@ -121,105 +125,40 @@ export const StocktakeListScreen: React.FC<ModuleRouteRendererProps> = ({
         sourceReference={sourceNodeId}
       />
 
-      {/* Sticky Search + Filter + Status Tabs */}
-      <div className="sticky top-[61px] z-10 bg-white border-b border-[#E5E7EB]">
-        <div className="px-[16px] pt-[12px] pb-[10px] flex items-center gap-[8px]">
-          <div className="relative flex-1 min-w-0">
-            <Search
-              size={18}
-              className="absolute left-[12px] top-1/2 -translate-y-1/2 text-[#6A7282] pointer-events-none"
-              aria-hidden="true"
-            />
-            <input
-              type="text"
-              value={listSearchQuery}
-              onChange={(e) => setListSearchQuery(e.target.value)}
-              placeholder="Tìm kiếm phiếu kiểm..."
-              aria-label="Tìm kiếm phiếu kiểm"
-              className="w-full h-[42px] pl-[38px] pr-[32px] rounded-[10px] bg-[#F3F4F6] text-[14px] text-[#101828] placeholder:text-[#6A7282] focus:outline-none focus:ring-2 focus:ring-[#155DFC]/30"
-            />
-            {listSearchQuery && (
-              <button
-                type="button"
-                onClick={() => setListSearchQuery('')}
-                aria-label="Xóa từ khóa tìm kiếm"
-                className="absolute right-[8px] top-1/2 -translate-y-1/2 w-[24px] h-[24px] rounded-full flex items-center justify-center text-[#6A7282] hover:bg-[#E5E7EB] cursor-pointer"
-              >
-                <X size={14} />
-              </button>
-            )}
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setFilterSheetOpen(true)}
-            aria-label="Mở bộ lọc phiếu kiểm kê"
-            className={`relative h-[42px] px-[12px] rounded-[10px] border flex items-center justify-center gap-[6px] text-[13px] font-medium shrink-0 transition-colors cursor-pointer ${
-              filtered.activeFilterCount > 0
-                ? 'border-[#155DFC] bg-[#EFF6FF] text-[#155DFC]'
-                : 'border-[#D1D5DC] bg-white text-[#364153] hover:bg-[#F9FAFB]'
-            }`}
-          >
-            <SlidersHorizontal size={16} aria-hidden="true" />
-            {filtered.activeFilterCount > 0 && (
-              <span className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-[5px] rounded-full bg-[#155DFC] text-white text-[11px] font-semibold tabular-nums">
-                {filtered.activeFilterCount}
-              </span>
-            )}
-          </button>
-        </div>
-
-        {/* Active Filter Notice */}
-        {filtered.activeFilterCount > 0 && (
-          <div className="px-[16px] pb-[8px] flex items-center justify-between text-[12px] text-[#155DFC]">
-            <span>
-              Đang áp dụng {filtered.activeFilterCount} bộ lọc tại{' '}
-              <strong>{activeWarehouse.name}</strong>
-            </span>
-            <button
-              type="button"
-              onClick={clearAppliedFilters}
-              className="font-semibold underline hover:text-[#1447E6] cursor-pointer"
-            >
-              Xóa bộ lọc
-            </button>
-          </div>
-        )}
-
-        {/* Status Tabs: Tất cả / Tạm / Đã xác nhận / Đã hủy */}
-        <div
-          role="tablist"
-          className="flex items-center overflow-x-auto px-[8px] gap-[4px]"
-        >
-          {statusTabs.map((tab) => {
-            const isActive = listStatusTab === tab.key;
-            return (
-              <button
-                key={tab.key}
-                type="button"
-                role="tab"
-                aria-selected={isActive}
-                onClick={() => setListStatusTab(tab.key)}
-                className={`relative shrink-0 flex-1 py-[10px] px-[8px] text-[13px] font-medium flex items-center justify-center gap-[4px] whitespace-nowrap transition-colors cursor-pointer ${
-                  isActive
-                    ? 'text-[#155DFC] font-semibold'
-                    : 'text-[#6A7282] hover:text-[#101828]'
-                }`}
-              >
-                <span>{tab.label}</span>
-                <span className="tabular-nums">
-                  ({formatTwoDigits(tab.count)})
+      {/* Sticky Global Search + Filter + Rounded Status Filter Tags (REQ-03) */}
+      <div className="sticky top-[61px] z-10">
+        <GlobalListFilterBar
+          searchQuery={listSearchQuery}
+          onSearchChange={setListSearchQuery}
+          searchPlaceholder="Tìm kiếm phiếu kiểm..."
+          searchAriaLabel="Tìm kiếm phiếu kiểm"
+          onOpenFilter={() => setFilterSheetOpen(true)}
+          filterAriaLabel="Mở bộ lọc phiếu kiểm kê"
+          activeFilterCount={filtered.activeFilterCount}
+          statusTags={statusTags}
+          activeStatusId={listStatusTab}
+          onStatusChange={(id) =>
+            setListStatusTab(id as StocktakeListStatusTab)
+          }
+          statusAriaLabel="Lọc theo trạng thái phiếu kiểm kê"
+          extraRow={
+            filtered.activeFilterCount > 0 ? (
+              <div className="flex items-center justify-between text-[12px] text-[#155DFC]">
+                <span>
+                  Đang áp dụng {filtered.activeFilterCount} bộ lọc tại{' '}
+                  <strong>{activeWarehouse.name}</strong>
                 </span>
-                {isActive && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute bottom-0 left-[6px] right-[6px] h-[2px] bg-[#155DFC] rounded-full"
-                  />
-                )}
-              </button>
-            );
-          })}
-        </div>
+                <button
+                  type="button"
+                  onClick={clearAppliedFilters}
+                  className="font-semibold underline hover:text-[#1447E6] cursor-pointer"
+                >
+                  Xóa bộ lọc
+                </button>
+              </div>
+            ) : undefined
+          }
+        />
       </div>
 
       {/* Transient Toast Banner */}
@@ -249,7 +188,7 @@ export const StocktakeListScreen: React.FC<ModuleRouteRendererProps> = ({
       )}
 
       {/* List Body */}
-      <main className="flex-1 bg-[#F9FAFB] px-[16px] pt-[14px] pb-[96px] space-y-[12px]">
+      <main className="flex-1 bg-[#F9FAFB] px-[16px] pt-[14px] pb-[132px] space-y-[12px]">
         {warehouseDocsCount === 0 ? (
           <div
             data-source-node-id="2459:34"
@@ -300,46 +239,44 @@ export const StocktakeListScreen: React.FC<ModuleRouteRendererProps> = ({
         )}
       </main>
 
-      {/* Speed-Dial Backdrop */}
-      {fabOpen && (
+      {/* Adaptive Speed-Dial FAB (default expanded, scroll-aware, zero darkened backdrop) */}
+      {!filterSheetOpen && (
         <div
-          onClick={() => setFabOpen(false)}
-          aria-hidden="true"
-          className="fixed inset-0 z-30 bg-black/35"
-        />
-      )}
+          ref={fabContainerRef}
+          data-adaptive-fab="true"
+          data-fab-state={fabOpen ? 'expanded' : 'collapsed'}
+          className="fixed bottom-[max(20px,env(safe-area-inset-bottom))] left-1/2 -translate-x-1/2 w-full max-w-[440px] px-[16px] pointer-events-none z-40 flex flex-col items-end gap-[10px]"
+        >
+          {fabOpen && (
+            <button
+              type="button"
+              onClick={handleOpenCreate}
+              className="pointer-events-auto h-[42px] px-[16px] rounded-full bg-white text-[#101828] border border-[#D1D5DC] shadow-[0_8px_20px_rgba(16,24,40,0.16)] text-[14px] font-semibold flex items-center gap-[8px] hover:bg-[#F9FAFB] active:bg-[#F3F4F6] transition-all cursor-pointer"
+            >
+              <span className="w-[24px] h-[24px] rounded-full bg-[#155DFC] text-white flex items-center justify-center">
+                <Plus size={15} />
+              </span>
+              <span>Tạo phiếu kiểm hàng</span>
+            </button>
+          )}
 
-      {/* Speed-Dial FAB */}
-      <div className="fixed bottom-[20px] left-1/2 -translate-x-1/2 w-full max-w-[440px] px-[16px] pointer-events-none z-40 flex flex-col items-end gap-[12px]">
-        {fabOpen && (
           <button
             type="button"
-            onClick={handleOpenCreate}
-            className="pointer-events-auto h-[44px] px-[16px] rounded-full bg-white text-[#101828] border border-[#E5E7EB] shadow-lg text-[14px] font-semibold flex items-center gap-[8px] hover:bg-[#F9FAFB] active:bg-[#F3F4F6] cursor-pointer"
+            onClick={toggleFabMenu}
+            aria-label={
+              fabOpen ? 'Đóng menu tạo phiếu kiểm' : 'Mở menu tạo phiếu kiểm hàng'
+            }
+            aria-expanded={fabOpen}
+            className={`pointer-events-auto w-[56px] h-[56px] rounded-full shadow-lg flex items-center justify-center transition-all duration-200 active:scale-95 cursor-pointer ${
+              fabOpen
+                ? 'bg-[#101828] text-white hover:bg-[#1E2939]'
+                : 'bg-[#155DFC] text-white hover:bg-[#1447E6]'
+            }`}
           >
-            <span className="w-[24px] h-[24px] rounded-full bg-[#155DFC] text-white flex items-center justify-center">
-              <Plus size={15} />
-            </span>
-            <span>Tạo phiếu kiểm hàng</span>
+            {fabOpen ? <X size={24} /> : <Plus size={26} />}
           </button>
-        )}
-
-        <button
-          type="button"
-          onClick={() => setFabOpen((prev) => !prev)}
-          aria-label={
-            fabOpen ? 'Đóng menu tạo phiếu kiểm' : 'Mở menu tạo phiếu kiểm hàng'
-          }
-          aria-expanded={fabOpen}
-          className={`pointer-events-auto w-[56px] h-[56px] rounded-full shadow-lg flex items-center justify-center transition-colors cursor-pointer ${
-            fabOpen
-              ? 'bg-[#101828] text-white hover:bg-[#1E2939]'
-              : 'bg-[#155DFC] text-white hover:bg-[#1447E6]'
-          }`}
-        >
-          {fabOpen ? <X size={24} /> : <Plus size={26} />}
-        </button>
-      </div>
+        </div>
+      )}
 
       {/* 4-field Stocktake Filter Sheet */}
       <StocktakeFilterSheet

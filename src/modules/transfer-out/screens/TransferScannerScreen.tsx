@@ -1,26 +1,13 @@
 import {
+  ArrowRight,
   CheckCircle2,
-  Pause,
-  Play,
-  Plus,
-  Radio,
-  RotateCcw,
   Trash2,
   X as CloseIcon,
 } from 'lucide-react';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
 import {
-  EpcBulkDeleteConfirmationDialog,
-  EpcBulkSelectionBar,
-  EpcCopyButton,
-  EpcInlineFeedbackToast,
-  EpcListSearchBar,
-  EpcSearchEmptyState,
-  EpcSelectionCheckbox,
-  EpcSequenceBadge,
-  EpcValidBulkRemoveConfirmationDialog,
   useEpcFeedbackToast,
   useEpcSearchState,
 } from '../../../components/shared/EpcListStandardControls';
@@ -30,45 +17,61 @@ import {
 } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
 import {
-  computeSelectAllState,
-  countSelectedVisibleIds,
-  filterEpcRowsWithSequence,
-  findSiblingTabEpcMatch,
-  toggleSelectAllVisibleIds,
-  toggleSingleEpcSelection,
-} from '../../../services/utils/epcListUtils';
+  RawScannerStatusCard,
+  RawScanningEpcListSection,
+} from '../../../components/shared/RawScanningEpcListSection';
 import {
-  P1EpcValidationOutcome,
-  RecordedEpc,
-} from '../../../domain/models/transfer';
+  createReturnToListFabAction,
+  ReturnToListGuardDialog,
+} from '../../../components/shared/ReturnToListControls';
+import { RecordedEpc } from '../../../domain/models/transfer';
+import {
+  evaluateReturnToListGuard,
+  resolveModuleReturnDestination,
+  ReturnToListGuardDecisionKind,
+} from '../../../services/navigation/returnToListPolicy';
+import { selectAutomaticScanScenario } from '../../../services/scanner/autoScanSimulationService';
+import {
+  collectAllKnownDatasetEpcCodes,
+  ContinuousRfidScanStream,
+} from '../../../services/scanner/continuousRfidStream';
+import {
+  allowRescanSuppressedEpcs,
+  appendRawScanObservation,
+  createEmptyRawScanSessionBuffer,
+  normalizeRawScanEpc,
+  RawScanObservation,
+  RawScanSessionBufferState,
+  removeRawScanObservations,
+} from '../../../services/scanner/rawScanSessionUtils';
 import {
   ScannerMode,
   ScanSessionState,
 } from '../../../services/scanner/scannerContracts';
 import { scanSimulationService } from '../../../services/scanner/scanSimulationService';
 import { TransferConfirmationDialog } from '../components/TransferConfirmationDialog';
-import {
-  EpcResultTabKey,
-  TransferEpcResultTabs,
-} from '../components/TransferEpcResultTabs';
 import { P1_ROUTE_PATHS } from '../p1Routes';
 import { ScannerQueueController } from '../services/scannerQueueController';
 import {
-  P1_SCAN_SCENARIOS,
-  P1ScanScenarioId,
+  buildP1RealisticScanScenarios,
+  P1RealisticScanScenarioDefinition,
 } from '../services/transferFixtureProvider';
-import {
-  classifyEpcForP1,
-  isValidP1Outcome,
-} from '../services/transferScanValidator';
+import { classifyEpcForP1 } from '../services/transferScanValidator';
 import { useTransferWorkflow } from '../state/TransferWorkflowContext';
 
+const P1_SIMULATION_MICRO_BATCH_SIZE = 3;
+const P1_SIMULATION_TICK_MS = 220;
+
 /**
- * Raw RFID Scanner Screen (371:4, 371:58, 371:150, 371:216, 192:93, 192:115) — P1-F08.
- * Explicitly UNAFFECTED by Source Authority Override V1.1: preserves raw EPC item cards.
- * Uses Foundation ScanSimulationService (PAUSED <-> SCANNING for Dừng Quét / Tiếp tục Quét;
- * terminal STOPPED / CANCELLED only on confirmed Ghi nhận / Hủy) paired with deterministic
- * ScannerQueueController so pause/resume never drops or duplicates queued events.
+ * P1 Raw RFID Scanner Screen (Phase 07 R2.7 + Phase 08 Refinements #03 & #06)
+ * - Pure Raw Scanning presentation: single neutral Raw EPC List (NO validation/SKU classification,
+ *   NO "Không xác định" text, NO Result Tabs during scanning).
+ * - High-density multi-batch automatic simulation (~15-30 unique EPCs/session depending on dataset),
+ *   NO manual scenario selector, immediate stop on Dừng Quét / unmount.
+ * - Direct Recording flow: tapping "Ghi nhận" deterministically validates retained observations
+ *   (all-valid, mixed, or 100% all-invalid), locks against double-submission, and navigates
+ *   directly to the Business Result Screen without any legacy Hợp lệ/Lỗi popup or spurious
+ *   "Hủy quét?" confirmation.
  */
 export const TransferScannerScreen: React.FC<ModuleRouteRendererProps> = ({
   onNavigate,
@@ -77,25 +80,30 @@ export const TransferScannerScreen: React.FC<ModuleRouteRendererProps> = ({
     dataset,
     workingDraft,
     mergeRecordedEpcs,
+    saveDraft,
+    discardWorkingDraft,
     setHasPendingScanAttempt,
+    isMutating,
   } = useTransferWorkflow();
 
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [sessionState, setSessionState] = useState<ScanSessionState>(
     ScanSessionState.IDLE
   );
-  const [scenarioId, setScenarioId] = useState<P1ScanScenarioId>(
-    P1ScanScenarioId.P1_MIXED_SCAN_DEMO
+  const [scanBuffer, setScanBuffer] = useState<RawScanSessionBufferState>(() =>
+    createEmptyRawScanSessionBuffer()
   );
-  const [capturedEpcs, setCapturedEpcs] = useState<RecordedEpc[]>([]);
-  const [activeTab, setActiveTab] = useState<EpcResultTabKey>('VALID');
-  const [lastFeedback, setLastFeedback] = useState<{
-    text: string;
-    tone: 'valid' | 'warning' | 'error';
-  } | null>(null);
-  const [manualEpcInput, setManualEpcInput] = useState('');
-  const [recordDialogOpen, setRecordDialogOpen] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [bulkConfirmOpen, setBulkConfirmOpen] = useState(false);
+  const [listModalOpen, setListModalOpen] = useState(false);
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
+  const [returnGuardKind, setReturnGuardKind] = useState<Exclude<
+    ReturnToListGuardDecisionKind,
+    'DIRECT_NAVIGATE'
+  > | null>(null);
+  const [returnSaveError, setReturnSaveError] = useState<string | null>(null);
+  const [isRecording, setIsRecording] = useState(false);
+
   const {
     searchQuery,
     searchMode,
@@ -106,40 +114,40 @@ export const TransferScannerScreen: React.FC<ModuleRouteRendererProps> = ({
     requestOpenQrScanner,
   } = useEpcSearchState('');
   const [qrModalOpen, setQrModalOpen] = useState(false);
-  const [selectedInvalidCodes, setSelectedInvalidCodes] = useState<Set<string>>(
-    () => new Set()
-  );
-  const [bulkConfirmOpen, setBulkConfirmOpen] = useState(false);
   const { feedback: uxFeedback, showFeedback } = useEpcFeedbackToast();
-
-  useEffect(() => {
-    setSelectedInvalidCodes(new Set());
-  }, [searchQuery, activeTab]);
 
   const nextTickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sessionIdRef = useRef<string | null>(null);
-  const queueRef = useRef<ScannerQueueController>(
-    new ScannerQueueController(
-      P1_SCAN_SCENARIOS[P1ScanScenarioId.P1_MIXED_SCAN_DEMO].initialBurst,
-      P1_SCAN_SCENARIOS[P1ScanScenarioId.P1_MIXED_SCAN_DEMO].resumeBurst
-    )
+  const sessionScenarioRef = useRef<P1RealisticScanScenarioDefinition | null>(
+    null
   );
+  const queueRef = useRef<ScannerQueueController>(
+    new ScannerQueueController([], [])
+  );
+  const continuousStreamRef = useRef<ContinuousRfidScanStream | null>(null);
+  const scanBufferRef = useRef<RawScanSessionBufferState>(scanBuffer);
+  scanBufferRef.current = scanBuffer;
+  const isRecordingRef = useRef<boolean>(false);
+  /** True once Ghi nhận succeeded or Cancel was confirmed so effects never re-arm pending scan guard */
+  const exitCommittedRef = useRef<boolean>(false);
 
-  const clearScheduledTick = () => {
+  const clearScheduledTick = useCallback(() => {
     if (nextTickTimerRef.current !== null) {
       clearTimeout(nextTickTimerRef.current);
       nextTickTimerRef.current = null;
     }
-  };
+  }, []);
 
   // Sync pending unrecorded scan state with TransferWorkflowContext for P1-F09 navigation guards
   useEffect(() => {
-    setHasPendingScanAttempt(capturedEpcs.length > 0);
-  }, [capturedEpcs.length, setHasPendingScanAttempt]);
+    if (exitCommittedRef.current) return;
+    setHasPendingScanAttempt(scanBuffer.observations.length > 0);
+  }, [scanBuffer.observations.length, setHasPendingScanAttempt]);
 
   // Initialize Foundation ScanSimulationService session on mount and clean up safely on unmount
   useEffect(() => {
     if (!workingDraft) return;
+    exitCommittedRef.current = false;
 
     const session = scanSimulationService.createSession({
       moduleId: 'P1',
@@ -174,17 +182,23 @@ export const TransferScannerScreen: React.FC<ModuleRouteRendererProps> = ({
   }, [
     workingDraft?.sourceWarehouseId,
     workingDraft?.documentId,
+    clearScheduledTick,
     setHasPendingScanAttempt,
   ]);
 
-  const validEpcs = useMemo(
-    () => capturedEpcs.filter((e) => isValidP1Outcome(e.validationOutcome)),
-    [capturedEpcs]
-  );
-  const invalidEpcs = useMemo(
-    () => capturedEpcs.filter((e) => !isValidP1Outcome(e.validationOutcome)),
-    [capturedEpcs]
-  );
+  // Pure raw observations (ZERO validation status, ZERO SKU/unknown classification during capture)
+  const rawObservations = useMemo<RawScanObservation[]>(() => {
+    return scanBuffer.observations.map((obs) => ({
+      observationId: obs.observationId,
+      epcCode: obs.epcCode,
+      capturedAt: obs.capturedAt,
+      sequenceOrder: obs.sequenceOrder,
+      rawEventId: obs.rawEventId,
+      skuCode: null,
+      skuName: null,
+      removable: true,
+    }));
+  }, [scanBuffer.observations]);
 
   if (!workingDraft) {
     return (
@@ -210,54 +224,68 @@ export const TransferScannerScreen: React.FC<ModuleRouteRendererProps> = ({
     );
   }
 
-  const processInjectedEpc = (rawCode: string, activeSessionId: string) => {
+  const sourceWarehouseName =
+    dataset.warehouses.find((w) => w.id === workingDraft.sourceWarehouseId)
+      ?.name ?? workingDraft.sourceWarehouseId;
+  const destinationWarehouseName =
+    dataset.warehouses.find(
+      (w) => w.id === workingDraft.destinationWarehouseId
+    )?.name ??
+    workingDraft.destinationWarehouseId ??
+    'Chưa chọn kho đến';
+
+  const processInjectedBatch = (
+    rawCodes: string[],
+    activeSessionId: string
+  ) => {
     const currentSession = scanSimulationService.getSession(activeSessionId);
     if (!currentSession || currentSession.state !== ScanSessionState.SCANNING) {
       return;
     }
 
-    const event = scanSimulationService.injectScanEvent({
-      sessionId: activeSessionId,
-      rawValue: rawCode,
-    });
+    const injectedEvents: Array<{
+      epcCode: string;
+      capturedAt: string;
+      rawEventId: string;
+    }> = [];
 
-    const classified = classifyEpcForP1(
-      dataset,
-      event.rawValue,
-      workingDraft.sourceWarehouseId,
-      event.capturedAt,
-      workingDraft.documentId
-    );
-
-    const normalized = classified.epcCode.toUpperCase();
-    setCapturedEpcs((prev) => {
-      if (prev.some((item) => item.epcCode.toUpperCase() === normalized)) {
-        return prev;
-      }
-      return [...prev, classified];
-    });
-
-    if (classified.validationOutcome === P1EpcValidationOutcome.VALID_STANDARD) {
-      setLastFeedback({
-        text: `✓ EPC hợp lệ: ${classified.epcCode}`,
-        tone: 'valid',
+    for (const rawCode of rawCodes) {
+      const event = scanSimulationService.injectScanEvent({
+        sessionId: activeSessionId,
+        rawValue: rawCode,
       });
-    } else if (isValidP1Outcome(classified.validationOutcome)) {
-      setLastFeedback({
-        text: `✓ ${classified.displayBadge}: ${classified.epcCode}`,
-        tone: 'warning',
-      });
-    } else {
-      setLastFeedback({
-        text: `✕ EPC lỗi (${classified.validationReason}): ${classified.epcCode}`,
-        tone: 'error',
+      injectedEvents.push({
+        epcCode: event.rawValue.trim(),
+        capturedAt: event.capturedAt,
+        rawEventId: event.scanEventId,
       });
     }
+
+    if (injectedEvents.length === 0) return;
+
+    setScanBuffer((prev) => {
+      let nextState = prev;
+      for (const ev of injectedEvents) {
+        nextState = appendRawScanObservation(
+          nextState,
+          {
+            epcCode: ev.epcCode,
+            skuCode: null,
+            skuName: null,
+            capturedAt: ev.capturedAt,
+            rawEventId: ev.rawEventId,
+          },
+          { deduplicateByEpc: true, newestFirst: true }
+        ).state;
+      }
+      return nextState;
+    });
   };
 
   const scheduleNextQueuedEmission = (activeSessionId: string) => {
     clearScheduledTick();
-    if (!queueRef.current.hasNextInActiveWave()) {
+    const current = scanSimulationService.getSession(activeSessionId);
+    if (!current || current.state !== ScanSessionState.SCANNING) {
       return;
     }
 
@@ -268,19 +296,103 @@ export const TransferScannerScreen: React.FC<ModuleRouteRendererProps> = ({
         return;
       }
 
-      const nextCode = queueRef.current.takeNext();
-      if (nextCode !== null) {
-        processInjectedEpc(nextCode, activeSessionId);
+      const batch: string[] = [];
+      for (let i = 0; i < P1_SIMULATION_MICRO_BATCH_SIZE; i += 1) {
+        if (
+          !queueRef.current.hasNextInActiveWave() &&
+          queueRef.current.getRemainingTotal() > 0
+        ) {
+          queueRef.current.resume();
+        }
+        const nextCode = queueRef.current.takeNext();
+        if (nextCode === null) break;
+        batch.push(nextCode);
       }
 
-      if (queueRef.current.hasNextInActiveWave()) {
+      // Once prioritized scenario burst finishes, keep generating raw EPCs continuously until user taps "Dừng Quét"
+      if (batch.length === 0 && continuousStreamRef.current) {
+        const excluded = new Set<string>();
+        for (const obs of scanBufferRef.current.observations) {
+          excluded.add(normalizeRawScanEpc(obs.epcCode));
+        }
+        for (const sup of scanBufferRef.current.suppressedEpcCodes) {
+          excluded.add(normalizeRawScanEpc(sup));
+        }
+        for (const rec of workingDraft.recordedEpcs) {
+          excluded.add(normalizeRawScanEpc(rec.epcCode));
+        }
+        const nextContinuousCode =
+          continuousStreamRef.current.nextCode(excluded);
+        batch.push(nextContinuousCode);
+      }
+
+      if (batch.length > 0) {
+        processInjectedBatch(batch, activeSessionId);
+      }
+
+      const postSession = scanSimulationService.getSession(activeSessionId);
+      if (postSession && postSession.state === ScanSessionState.SCANNING) {
         scheduleNextQueuedEmission(activeSessionId);
       }
-    }, 180);
+    }, P1_SIMULATION_TICK_MS);
   };
 
   const handleStartScan = () => {
-    if (!sessionId) return;
+    if (!sessionId || isRecordingRef.current) return;
+
+    const existingDraftEpcCodes = workingDraft.recordedEpcs.map(
+      (e) => e.epcCode
+    );
+    const alreadyRecordedSet = new Set(
+      existingDraftEpcCodes.map((c) => normalizeRawScanEpc(c))
+    );
+    const realisticScenarios = buildP1RealisticScanScenarios(
+      dataset,
+      workingDraft.sourceWarehouseId,
+      existingDraftEpcCodes
+    );
+
+    const chosen =
+      selectAutomaticScanScenario(realisticScenarios, {
+        moduleKey: 'P1_TRANSFER_OUT_RFID_DENSE',
+        hasObservations: (sc) =>
+          sc.initialBurst.length > 0 || sc.resumeBurst.length > 0,
+      }) ?? realisticScenarios[0];
+
+    const freshInitialBurst = (chosen ? chosen.initialBurst : []).filter(
+      (code) => !alreadyRecordedSet.has(normalizeRawScanEpc(code))
+    );
+    const freshResumeBurst = (chosen ? chosen.resumeBurst : []).filter(
+      (code) => !alreadyRecordedSet.has(normalizeRawScanEpc(code))
+    );
+
+    const allKnownCodes = collectAllKnownDatasetEpcCodes(dataset);
+    const unrecordedSourceCodes = dataset.epcs
+      .filter(
+        (e) =>
+          e.warehouseId === workingDraft.sourceWarehouseId &&
+          !alreadyRecordedSet.has(normalizeRawScanEpc(e.epcCode))
+      )
+      .map((e) => e.epcCode);
+
+    sessionScenarioRef.current = chosen ?? null;
+    continuousStreamRef.current = new ContinuousRfidScanStream({
+      seedCodes: [
+        ...freshInitialBurst,
+        ...freshResumeBurst,
+        ...unrecordedSourceCodes,
+        ...realisticScenarios.flatMap((sc) => [
+          ...sc.initialBurst,
+          ...sc.resumeBurst,
+        ]),
+      ],
+      fallbackDatasetCodes: allKnownCodes,
+      knownCodes: allKnownCodes,
+      modulePrefix: 'P1',
+    });
+
+    queueRef.current.reset(freshInitialBurst, freshResumeBurst);
+
     const updated = scanSimulationService.start(sessionId);
     setSessionState(updated.state);
     queueRef.current.start();
@@ -291,75 +403,146 @@ export const TransferScannerScreen: React.FC<ModuleRouteRendererProps> = ({
     if (!sessionId) return;
     clearScheduledTick();
     queueRef.current.pause();
-    // P1-DECISION-007: Dừng Quét maps to PAUSED so Tiếp tục Quét resumes cleanly without losing queue
-    const updated = scanSimulationService.pause(sessionId);
-    setSessionState(updated.state);
+    const current = scanSimulationService.getSession(sessionId);
+    if (current && current.state === ScanSessionState.SCANNING) {
+      const updated = scanSimulationService.pause(sessionId);
+      setSessionState(updated.state);
+    }
   };
 
   const handleResumeScan = () => {
-    if (!sessionId) return;
+    if (!sessionId || isRecordingRef.current) return;
     const updated = scanSimulationService.resume(sessionId);
     setSessionState(updated.state);
-    queueRef.current.resume();
+    if (!continuousStreamRef.current) {
+      const allKnownCodes = collectAllKnownDatasetEpcCodes(dataset);
+      continuousStreamRef.current = new ContinuousRfidScanStream({
+        seedCodes: sessionScenarioRef.current
+          ? [
+              ...sessionScenarioRef.current.initialBurst,
+              ...sessionScenarioRef.current.resumeBurst,
+            ]
+          : [],
+        fallbackDatasetCodes: allKnownCodes,
+        knownCodes: allKnownCodes,
+        modulePrefix: 'P1',
+      });
+    }
+    if (queueRef.current.getRemainingTotal() > 0) {
+      queueRef.current.resume();
+    }
     scheduleNextQueuedEmission(sessionId);
   };
 
-  const handleManualInject = (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmed = manualEpcInput.trim();
-    if (!trimmed || !sessionId) return;
-
-    let activeState = sessionState;
-    if (activeState === ScanSessionState.IDLE) {
-      activeState = scanSimulationService.start(sessionId).state;
-      setSessionState(activeState);
-    } else if (activeState === ScanSessionState.PAUSED) {
-      activeState = scanSimulationService.resume(sessionId).state;
-      setSessionState(activeState);
-    }
-
-    if (activeState === ScanSessionState.SCANNING) {
-      processInjectedEpc(trimmed, sessionId);
-      setManualEpcInput('');
+  const handlePrimaryScanToggle = () => {
+    if (sessionState === ScanSessionState.SCANNING) {
+      handlePauseScan();
+    } else if (sessionState === ScanSessionState.PAUSED) {
+      handleResumeScan();
+    } else {
+      handleStartScan();
     }
   };
 
-  const handleRequestRecord = () => {
-    if (sessionState !== ScanSessionState.PAUSED || capturedEpcs.length === 0) {
-      return;
-    }
-    clearScheduledTick();
-    setRecordDialogOpen(true);
+  const handleConfirmRemoveSingle = (obs: RawScanObservation) => {
+    setScanBuffer((prev) =>
+      removeRawScanObservations(prev, [obs.observationId]).state
+    );
+    return { ok: true, message: 'Đã xóa EPC khỏi phiên quét.' };
   };
 
-  const handleConfirmRecord = () => {
-    clearScheduledTick();
-    setRecordDialogOpen(false);
-    const recordRes = mergeRecordedEpcs(capturedEpcs);
-    if (!recordRes.success) {
+  const handleConfirmRemoveBulk = (items: RawScanObservation[]) => {
+    const ids = items.map((i) => i.observationId);
+    setScanBuffer((prev) => removeRawScanObservations(prev, ids).state);
+    return {
+      ok: true,
+      message: `Đã loại bỏ ${items.length} EPC khỏi phiên quét.`,
+    };
+  };
+
+  const handleAllowRescanSuppressed = () => {
+    setScanBuffer((prev) => allowRescanSuppressedEpcs(prev).state);
+  };
+
+  /**
+   * Direct Recording Flow (Phase 08 Refinement #06 REQ-03):
+   * - No legacy pre-record "Ghi nhận EPC đã quét? Hợp lệ/Lỗi" popup.
+   * - Synchronous lock prevents double-submission.
+   * - Deterministically classifies ALL retained raw observations (all-valid, mixed, or 100% all-invalid).
+   * - On failure: keeps ALL scanned EPCs intact, shows error feedback, allows retry without triggering cancel.
+   * - On success: clears pending scan guard synchronously BEFORE navigating to Editor so NO spurious "Hủy quét?" popup appears.
+   */
+  const handleDirectRecord = () => {
+    if (
+      isRecordingRef.current ||
+      sessionState !== ScanSessionState.PAUSED ||
+      scanBuffer.observations.length === 0
+    ) {
       return;
     }
-    queueRef.current.cancel();
-    if (sessionId) {
-      const current = scanSimulationService.getSession(sessionId);
-      if (
-        current &&
-        (current.state === ScanSessionState.SCANNING ||
-          current.state === ScanSessionState.PAUSED)
-      ) {
-        const stopped = scanSimulationService.stop(sessionId);
-        setSessionState(stopped.state);
+
+    isRecordingRef.current = true;
+    setIsRecording(true);
+    clearScheduledTick();
+
+    try {
+      const orderedObservations = [...scanBuffer.observations].sort(
+        (a, b) => a.sequenceOrder - b.sequenceOrder
+      );
+
+      // Deterministic classification happens strictly at Recording time (NOT during raw capture)
+      const classifiedRetainedEpcs: RecordedEpc[] = orderedObservations.map(
+        (obs) =>
+          classifyEpcForP1(
+            dataset,
+            obs.epcCode,
+            workingDraft.sourceWarehouseId,
+            obs.capturedAt,
+            workingDraft.documentId,
+            workingDraft.transferOrigin ?? 'USER_CREATED'
+          )
+      );
+
+      const recordRes = mergeRecordedEpcs(classifiedRetainedEpcs);
+      if (!recordRes.success) {
+        // Keep all scanned EPCs intact for retry; do NOT trigger cancel flow
+        showFeedback(
+          'error',
+          recordRes.errorMessage ??
+            'Không thể ghi nhận EPC đã quét. Vui lòng thử lại.'
+        );
+        return;
+      }
+
+      // Mark committed exit synchronously before navigation so neither effects nor App navigationGuard trigger "Hủy quét?"
+      exitCommittedRef.current = true;
+      queueRef.current.cancel();
+      if (sessionId) {
+        const current = scanSimulationService.getSession(sessionId);
+        if (
+          current &&
+          (current.state === ScanSessionState.SCANNING ||
+            current.state === ScanSessionState.PAUSED)
+        ) {
+          const stopped = scanSimulationService.stop(sessionId);
+          setSessionState(stopped.state);
+        }
+      }
+      setHasPendingScanAttempt(false);
+      onNavigate(P1_ROUTE_PATHS.EDITOR);
+    } finally {
+      if (!exitCommittedRef.current) {
+        isRecordingRef.current = false;
+        setIsRecording(false);
       }
     }
-    setHasPendingScanAttempt(false);
-    onNavigate(P1_ROUTE_PATHS.EDITOR);
   };
 
   const handleRequestCancel = () => {
-    if (sessionState === ScanSessionState.SCANNING) {
+    if (sessionState === ScanSessionState.SCANNING || isRecordingRef.current) {
       return;
     }
-    if (capturedEpcs.length === 0) {
+    if (scanBuffer.observations.length === 0) {
       handleConfirmCancel();
       return;
     }
@@ -368,13 +551,14 @@ export const TransferScannerScreen: React.FC<ModuleRouteRendererProps> = ({
   };
 
   const handleHeaderBack = () => {
+    if (isRecordingRef.current) return;
     clearScheduledTick();
     if (sessionId && sessionState === ScanSessionState.SCANNING) {
       queueRef.current.pause();
       const paused = scanSimulationService.pause(sessionId);
       setSessionState(paused.state);
     }
-    if (capturedEpcs.length === 0) {
+    if (scanBuffer.observations.length === 0) {
       handleConfirmCancel();
       return;
     }
@@ -382,6 +566,7 @@ export const TransferScannerScreen: React.FC<ModuleRouteRendererProps> = ({
   };
 
   const handleConfirmCancel = () => {
+    exitCommittedRef.current = true;
     clearScheduledTick();
     queueRef.current.cancel();
     if (sessionId) {
@@ -400,153 +585,125 @@ export const TransferScannerScreen: React.FC<ModuleRouteRendererProps> = ({
     onNavigate(P1_ROUTE_PATHS.EDITOR);
   };
 
-  const renderBadge = (epc: RecordedEpc) => {
-    switch (epc.validationOutcome) {
-      case P1EpcValidationOutcome.VALID_STANDARD:
-        return (
-          <span className="inline-flex items-center px-[8px] py-[2px] rounded-full bg-[#DCFCE7] text-[#008236] text-[11px] font-semibold shrink-0">
-            Hợp lệ
-          </span>
-        );
-      case P1EpcValidationOutcome.VALID_WITH_WAREHOUSE_CORRECTION:
-        return (
-          <span className="inline-flex items-center px-[8px] py-[2px] rounded-full bg-[#FFEDD4] text-[#9F2D00] text-[11px] font-semibold shrink-0">
-            Auto-fix sai kho
-          </span>
-        );
-      case P1EpcValidationOutcome.VALID_WITH_LOST_RECOVERY:
-        return (
-          <span className="inline-flex items-center px-[8px] py-[2px] rounded-full bg-[#DBEAFE] text-[#193CB8] text-[11px] font-semibold shrink-0">
-            Đã tìm thấy
-          </span>
-        );
-      default:
-        return (
-          <span className="inline-flex items-center px-[8px] py-[2px] rounded-full bg-[#FEE2E2] text-[#C10007] text-[11px] font-semibold shrink-0">
-            Lỗi
-          </span>
-        );
-    }
-  };
+  const isScanning = sessionState === ScanSessionState.SCANNING;
+  const totalCount = scanBuffer.observations.length;
+  const selectedCount = selectedIds.size;
+  const canRecord =
+    !isRecording &&
+    sessionState === ScanSessionState.PAUSED &&
+    totalCount > 0;
+  const canCancel = !isRecording && sessionState !== ScanSessionState.SCANNING;
 
-  const displayedList = activeTab === 'VALID' ? validEpcs : invalidEpcs;
-  const indexedRows = useMemo(
-    () =>
-      filterEpcRowsWithSequence(
-        displayedList,
-        (e) => e.epcCode,
-        searchQuery,
-        searchMode
-      ),
-    [displayedList, searchQuery, searchMode]
-  );
-  const qrCandidates = useMemo(
-    () => [
-      ...displayedList.slice(0, 4).map((e) => ({
-        epcCode: e.epcCode,
-        tabLabel: activeTab === 'VALID' ? 'Hợp lệ' : 'Không hợp lệ',
-      })),
-      ...(activeTab === 'VALID' ? invalidEpcs : validEpcs)
-        .slice(0, 2)
-        .map((e) => ({
-          epcCode: e.epcCode,
-          tabLabel: activeTab === 'VALID' ? 'Không hợp lệ' : 'Hợp lệ',
-        })),
-    ],
-    [displayedList, validEpcs, invalidEpcs, activeTab]
-  );
-  const siblingTabMatch = useMemo(() => {
-    if (!searchQuery.trim() || indexedRows.length > 0) return null;
-    return findSiblingTabEpcMatch(
-      searchQuery,
-      activeTab,
-      [
-        { key: 'VALID', label: 'Hợp lệ', epcCodes: validEpcs.map((e) => e.epcCode) },
-        { key: 'INVALID', label: 'Không hợp lệ', epcCodes: invalidEpcs.map((e) => e.epcCode) },
-      ],
-      searchMode
-    );
-  }, [searchQuery, indexedRows.length, activeTab, validEpcs, invalidEpcs, searchMode]);
-  const visibleIds = useMemo(
-    () => indexedRows.map((row) => row.item.epcCode),
-    [indexedRows]
-  );
-  const selectAllState = computeSelectAllState(
-    visibleIds,
-    selectedInvalidCodes
-  );
-  const selectedVisibleCount = countSelectedVisibleIds(
-    visibleIds,
-    selectedInvalidCodes
-  );
-
-  const handleRemoveSingleInvalid = (epcCode: string) => {
-    const upper = epcCode.toUpperCase();
-    setCapturedEpcs((prev) =>
-      prev.filter(
-        (e) =>
-          isValidP1Outcome(e.validationOutcome) ||
-          e.epcCode.toUpperCase() !== upper
-      )
-    );
-    setSelectedInvalidCodes((prev) => {
-      const next = new Set(prev);
-      next.delete(epcCode);
-      return next;
-    });
-    showFeedback('success', 'Đã xóa 1 EPC lỗi.');
-  };
-
-  const handleConfirmBulkDelete = () => {
-    const toRemove = new Set(
-      visibleIds
-        .filter((id) => selectedInvalidCodes.has(id))
-        .map((id) => id.toUpperCase())
-    );
-    if (toRemove.size === 0) {
-      setBulkConfirmOpen(false);
-      return;
-    }
-    if (activeTab === 'VALID') {
-      setCapturedEpcs((prev) =>
-        prev.filter(
-          (e) =>
-            !isValidP1Outcome(e.validationOutcome) ||
-            !toRemove.has(e.epcCode.toUpperCase())
-        )
-      );
-      setSelectedInvalidCodes(new Set());
-      setBulkConfirmOpen(false);
-      showFeedback('success', `Đã xóa ${toRemove.size} EPC hợp lệ khỏi phiên quét.`);
-      return;
-    }
-    setCapturedEpcs((prev) =>
-      prev.filter(
-        (e) =>
-          isValidP1Outcome(e.validationOutcome) ||
-          !toRemove.has(e.epcCode.toUpperCase())
-      )
-    );
-    setSelectedInvalidCodes(new Set());
-    setBulkConfirmOpen(false);
-    showFeedback('success', `Đã xóa ${toRemove.size} EPC lỗi.`);
-  };
   const sourceNodeId =
     sessionState === ScanSessionState.IDLE
       ? '371:4'
       : sessionState === ScanSessionState.PAUSED
         ? '371:216'
-        : activeTab === 'INVALID'
-          ? '371:150'
-          : '371:58';
+        : '371:58';
 
-  // P1-F08 A & B state matrix:
-  // - IDLE: Ghi nhận disabled, Hủy enabled
-  // - SCANNING: Ghi nhận disabled, Hủy disabled
-  // - PAUSED: Ghi nhận enabled iff capturedEpcs.length > 0, Hủy enabled
-  const canRecord =
-    sessionState === ScanSessionState.PAUSED && capturedEpcs.length > 0;
-  const canCancel = sessionState !== ScanSessionState.SCANNING;
+  const p1ListPath = resolveModuleReturnDestination('P1');
+
+  const stopScannerForExit = () => {
+    clearScheduledTick();
+    if (sessionId) {
+      const current = scanSimulationService.getSession(sessionId);
+      if (
+        current &&
+        current.state !== ScanSessionState.STOPPED &&
+        current.state !== ScanSessionState.CANCELLED
+      ) {
+        const cancelled = scanSimulationService.cancel(sessionId);
+        setSessionState(cancelled.state);
+      }
+    }
+    setHasPendingScanAttempt(false);
+  };
+
+  const handleRequestReturnToList = () => {
+    if (isRecording) return;
+    setReturnSaveError(null);
+    if (isScanning) {
+      handlePauseScan();
+    }
+    const decision = evaluateReturnToListGuard({
+      hasUnrecordedScanData: totalCount > 0,
+      lifecycle: 'DRAFT',
+      isPersistedDraft: Boolean(workingDraft?.documentId),
+      isDirty: Boolean(workingDraft?.isDirty),
+      canSaveDraft: Boolean(workingDraft && (workingDraft.recordedEpcs.length > 0 || workingDraft.nonRfidLines.length > 0)),
+    });
+    if (decision.kind === 'DIRECT_NAVIGATE') {
+      stopScannerForExit();
+      discardWorkingDraft();
+      onNavigate(p1ListPath);
+      return;
+    }
+    setReturnGuardKind(decision.kind);
+  };
+
+  const handleReturnSaveAndExit = () => {
+    setReturnSaveError(null);
+    stopScannerForExit();
+    const res = saveDraft();
+    if (!res.success) {
+      setReturnSaveError(
+        res.errorMessage ?? 'Không thể lưu tạm phiếu chuyển. Vui lòng thử lại.'
+      );
+      return;
+    }
+    setReturnGuardKind(null);
+    onNavigate(p1ListPath);
+  };
+
+  const handleReturnDiscardAndExit = () => {
+    setReturnSaveError(null);
+    setReturnGuardKind(null);
+    stopScannerForExit();
+    discardWorkingDraft();
+    onNavigate(p1ListPath);
+  };
+
+  const fabActions: FloatingActionItem[] = [
+    ...(selectedCount > 0
+      ? [
+          {
+            id: 'p1-scan-bulk-delete',
+            label: `Xóa đã chọn (${selectedCount})`,
+            icon: <Trash2 className="w-[17px] h-[17px]" />,
+            onClick: () => setBulkConfirmOpen(true),
+            variant: 'destructive' as const,
+            disabled: isRecording,
+          },
+        ]
+      : []),
+    {
+      id: 'p1-scan-record',
+      label: isRecording ? 'Đang ghi nhận...' : `Ghi nhận (${totalCount} EPC)`,
+      icon: <CheckCircle2 className="w-[17px] h-[17px]" />,
+      onClick: handleDirectRecord,
+      variant: 'primary' as const,
+      disabled: !canRecord,
+      disabledReason: !canRecord
+        ? isRecording
+          ? 'Đang xử lý ghi nhận EPC...'
+          : sessionState === ScanSessionState.SCANNING
+            ? 'Vui lòng dừng quét trước khi ghi nhận'
+            : 'Chưa có EPC nào để ghi nhận'
+        : undefined,
+    },
+    {
+      id: 'p1-scan-cancel',
+      label: 'Hủy',
+      icon: <CloseIcon className="w-[17px] h-[17px]" />,
+      onClick: handleRequestCancel,
+      variant: 'secondary' as const,
+      disabled: !canCancel,
+    },
+    createReturnToListFabAction(handleRequestReturnToList, {
+      id: 'p1-scan-return-to-list',
+      disabled: isRecording,
+    }),
+  ];
 
   return (
     <MobileAppShell
@@ -561,379 +718,81 @@ export const TransferScannerScreen: React.FC<ModuleRouteRendererProps> = ({
         sourceReference={sourceNodeId}
       />
 
-      <main className="flex-1 px-[16px] py-[14px] space-y-[14px]">
-        {/* Scanner Status & Live Counter Card */}
-        <div className="bg-white border border-[#E5E7EB] rounded-[14px] p-[16px] text-center space-y-[10px]">
-          <div className="flex items-center justify-center">
-            {sessionState === ScanSessionState.SCANNING ? (
-              <span className="inline-flex items-center gap-[6px] px-[12px] py-[4px] rounded-full bg-[#DCFCE7] text-[#008236] text-[12px] font-semibold">
-                <span className="w-[8px] h-[8px] rounded-full bg-[#00A63E] animate-pulse" />
-                Đang quét...
-              </span>
-            ) : sessionState === ScanSessionState.PAUSED ? (
-              <span className="inline-flex items-center gap-[6px] px-[12px] py-[4px] rounded-full bg-[#FEF9C2] text-[#894B00] text-[12px] font-semibold">
-                Đã dừng quét
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-[6px] px-[12px] py-[4px] rounded-full bg-[#F3F4F6] text-[#4A5565] text-[12px] font-semibold">
-                <Radio size={14} />
-                Sẵn sàng quét
+      <main className="flex-1 flex flex-col min-h-0 bg-[#F9FAFB] px-[16px] pt-[12px] pb-[calc(12px+env(safe-area-inset-bottom,0px))] gap-[12px]">
+        {/* P1-specific Business Context Card (Kho đi -> Kho đến) */}
+        <section className="shrink-0 rounded-[12px] border border-[#BEDBFF] bg-[#EFF6FF] px-[14px] py-[11px] space-y-[4px]">
+          <div className="flex items-center justify-between gap-[8px]">
+            <span className="text-[11px] font-semibold uppercase tracking-wide text-[#1447E6]">
+              Luồng chuyển hàng RFID
+            </span>
+            {workingDraft.documentCode && (
+              <span className="text-[12px] font-mono font-bold text-[#1C398E]">
+                {workingDraft.documentCode}
               </span>
             )}
           </div>
-
-          <div>
-            <p className="text-[40px] font-bold leading-[44px] tracking-[-1px] text-[#155DFC] tabular-nums">
-              {capturedEpcs.length}
-            </p>
-            <p className="mt-[2px] text-[13px] text-[#6A7282]">
-              EPC duy nhất đã quét trong phiên này
-            </p>
-          </div>
-
-          {/* Primary Scanner Lifecycle CTA */}
-          {sessionState === ScanSessionState.IDLE && (
-            <button
-              type="button"
-              onClick={handleStartScan}
-              className="w-full h-[46px] rounded-[12px] bg-[#00A63E] hover:bg-[#008236] text-white text-[15px] font-semibold flex items-center justify-center gap-[8px] transition-colors cursor-pointer"
-            >
-              <Play size={18} />
-              <span>Bắt đầu Quét</span>
-            </button>
-          )}
-
-          {sessionState === ScanSessionState.SCANNING && (
-            <button
-              type="button"
-              onClick={handlePauseScan}
-              className="w-full h-[46px] rounded-[12px] bg-[#894B00] hover:bg-[#713D00] text-white text-[15px] font-semibold flex items-center justify-center gap-[8px] transition-colors cursor-pointer"
-            >
-              <Pause size={18} />
-              <span>Dừng Quét</span>
-            </button>
-          )}
-
-          {sessionState === ScanSessionState.PAUSED && (
-            <button
-              type="button"
-              onClick={handleResumeScan}
-              className="w-full h-[46px] rounded-[12px] bg-[#155DFC] hover:bg-[#1447E6] text-white text-[15px] font-semibold flex items-center justify-center gap-[8px] transition-colors cursor-pointer"
-            >
-              <RotateCcw size={18} />
-              <span>Tiếp tục Quét</span>
-            </button>
-          )}
-        </div>
-
-        {/* Transient Scan Feedback */}
-        {lastFeedback && (
-          <div
-            className={`rounded-[10px] px-[12px] py-[8px] text-[13px] font-medium flex items-center gap-[8px] ${
-              lastFeedback.tone === 'valid'
-                ? 'bg-[#DCFCE7] text-[#008236] border border-[#B9F8CF]'
-                : lastFeedback.tone === 'warning'
-                  ? 'bg-[#FFEDD4] text-[#9F2D00] border border-[#FED7AA]'
-                  : 'bg-[#FEF2F2] text-[#C10007] border border-[#FFC9C9]'
-            }`}
-          >
-            <CheckCircle2 size={16} className="shrink-0" />
-            <span className="truncate">{lastFeedback.text}</span>
-          </div>
-        )}
-
-        {/* Deterministic Scenario Selector + Manual EPC Injection for BA/QA Demo */}
-        <div className="bg-white border border-[#E5E7EB] rounded-[12px] p-[12px] space-y-[10px]">
-          <div>
-            <label
-              htmlFor="p1-scan-scenario"
-              className="block text-[12px] font-semibold text-[#4A5565] mb-[4px]"
-            >
-              Kịch bản mô phỏng RFID
-            </label>
-            <select
-              id="p1-scan-scenario"
-              value={scenarioId}
-              disabled={sessionState === ScanSessionState.SCANNING}
-              onChange={(e) => {
-                const nextId = e.target.value as P1ScanScenarioId;
-                setScenarioId(nextId);
-                const nextSc = P1_SCAN_SCENARIOS[nextId];
-                queueRef.current.reset(nextSc.initialBurst, nextSc.resumeBurst);
-              }}
-              className="w-full h-[38px] px-[10px] rounded-[8px] border border-[#D1D5DC] bg-white text-[13px] text-[#101828] disabled:bg-[#F3F4F6] focus:outline-none focus:border-[#155DFC]"
-            >
-              {Object.values(P1_SCAN_SCENARIOS).map((sc) => (
-                <option key={sc.id} value={sc.id}>
-                  {sc.label}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <form onSubmit={handleManualInject} className="flex gap-[8px]">
-            <input
-              type="text"
-              value={manualEpcInput}
-              onChange={(e) => setManualEpcInput(e.target.value)}
-              placeholder="Nhập mã EPC thủ công (VD: EPC-005)"
-              aria-label="Nhập mã EPC thủ công"
-              className="flex-1 h-[36px] px-[10px] rounded-[8px] border border-[#D1D5DC] text-[13px] text-[#101828] placeholder:text-[#99A1AF] focus:outline-none focus:border-[#155DFC]"
-            />
-            <button
-              type="submit"
-              disabled={!manualEpcInput.trim()}
-              className="h-[36px] px-[12px] rounded-[8px] bg-[#101828] text-white text-[12px] font-semibold flex items-center gap-[4px] disabled:bg-[#D1D5DC] disabled:text-[#6A7282] cursor-pointer shrink-0"
-            >
-              <Plus size={14} />
-              <span>Quét</span>
-            </button>
-          </form>
-        </div>
-
-        {/* Raw EPC Result Tabs & Individual Raw EPC Cards (Unaffected by Override V1.1) */}
-        <section className="bg-white border border-[#E5E7EB] rounded-[14px] overflow-hidden">
-          <TransferEpcResultTabs
-            activeTab={activeTab}
-            onTabChange={setActiveTab}
-            validCount={validEpcs.length}
-            invalidCount={invalidEpcs.length}
-            validLabel="Hợp lệ"
-            invalidLabel="Không hợp lệ"
-          />
-
-          <div className="p-[12px] space-y-[8px] bg-[#F9FAFB]/60 min-h-[140px]">
-            <EpcInlineFeedbackToast feedback={uxFeedback} />
-
-            {displayedList.length > 0 && (
-              <EpcListSearchBar
-                value={searchQuery}
-                onChange={setManualSearchQuery}
-                searchMode={searchMode}
-                onQrScanResult={applyQrSearchResult}
-                qrCandidates={qrCandidates}
-                qrContextLabel={activeTab === 'VALID' ? 'Hợp lệ' : 'Không hợp lệ'}
-                onQrScannerOpenChange={setQrModalOpen}
-                openQrTrigger={qrOpenToken}
-                totalCount={displayedList.length}
-                filteredCount={indexedRows.length}
-              />
-            )}
-
-            {indexedRows.length > 0 && (
-              <EpcBulkSelectionBar
-                visibleCount={indexedRows.length}
-                selectedCount={selectedVisibleCount}
-                selectAllState={selectAllState}
-                onToggleSelectAll={() =>
-                  setSelectedInvalidCodes((prev) =>
-                    toggleSelectAllVisibleIds(visibleIds, prev)
-                  )
-                }
-                onRequestBulkDelete={() => setBulkConfirmOpen(true)}
-                variant={activeTab === 'VALID' ? 'valid' : 'invalid'}
-                hideInlineDeleteButton
-              />
-            )}
-
-            {displayedList.length === 0 ? (
-              <div className="py-[28px] text-center text-[13px] text-[#6A7282]">
-                {activeTab === 'VALID'
-                  ? 'Chưa có EPC hợp lệ nào được quét.'
-                  : 'Chưa có EPC lỗi nào được quét.'}
-              </div>
-            ) : indexedRows.length === 0 ? (
-              <EpcSearchEmptyState
-                onClearSearch={clearSearch}
-                onRescanQr={requestOpenQrScanner}
-                activeTabLabel={activeTab === 'VALID' ? 'Hợp lệ' : 'Không hợp lệ'}
-                siblingTabHint={
-                  siblingTabMatch
-                    ? {
-                        tabLabel: siblingTabMatch.tabLabel,
-                        onSwitchTab: () => setActiveTab(siblingTabMatch.tabKey),
-                      }
-                    : null
-                }
-              />
-            ) : (
-              indexedRows.map(({ item: epc, sequenceLabel }) => {
-                const isValid = isValidP1Outcome(epc.validationOutcome);
-                return (
-                  <div
-                    key={epc.epcCode}
-                    className={`rounded-[12px] border p-[12px] flex items-start gap-[8px] ${
-                      isValid
-                        ? 'bg-white border-[#E5E7EB]'
-                        : 'bg-[#FEF2F2] border-[#FFC9C9]'
-                    }`}
-                  >
-                    <EpcSelectionCheckbox
-                      checked={selectedInvalidCodes.has(epc.epcCode)}
-                      onChange={() =>
-                        setSelectedInvalidCodes((prev) =>
-                          toggleSingleEpcSelection(epc.epcCode, prev)
-                        )
-                      }
-                      ariaLabel={`Chọn ${epc.epcCode}`}
-                    />
-                    <div className="min-w-0 flex-1 space-y-[4px]">
-                      <div className="flex items-start justify-between gap-[6px]">
-                        <div className="flex items-center gap-[6px] flex-wrap min-w-0">
-                          <EpcSequenceBadge label={sequenceLabel} />
-                          <span className="text-[14px] font-semibold text-[#101828] font-mono break-all">
-                            {epc.epcCode}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-[6px] shrink-0">
-                          <EpcCopyButton
-                            epcCode={epc.epcCode}
-                            onCopyFeedback={showFeedback}
-                          />
-                          {!isValid && (
-                            <button
-                              type="button"
-                              onClick={() => handleRemoveSingleInvalid(epc.epcCode)}
-                              aria-label={`Xóa EPC ${epc.epcCode}`}
-                              className="w-[36px] h-[36px] rounded-[8px] border border-[#FECACA] bg-white flex items-center justify-center text-[#E7000B] active:bg-[#FEE2E2] cursor-pointer shrink-0"
-                            >
-                              <Trash2 size={15} />
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                      <div className="flex items-center justify-between gap-[8px] flex-wrap">
-                        <p className="text-[12px] font-medium text-[#364153] break-words">
-                          {epc.skuCode} · {epc.skuName}
-                        </p>
-                        {renderBadge(epc)}
-                      </div>
-                      {epc.validationReason && (
-                        <p
-                          className={`text-[12px] break-words ${
-                            isValid ? 'text-[#9F2D00]' : 'text-[#C10007]'
-                          }`}
-                        >
-                          {epc.validationReason}
-                        </p>
-                      )}
-                    </div>
-                  </div>
-                );
-              })
-            )}
+          <div className="flex items-center gap-[6px] text-[12px] font-medium text-[#1E3A8A] flex-wrap">
+            <span className="font-semibold">{sourceWarehouseName}</span>
+            <ArrowRight className="w-[13px] h-[13px] shrink-0 text-[#155DFC]" />
+            <span className="font-semibold">{destinationWarehouseName}</span>
           </div>
         </section>
-        <div className="h-[72px]" aria-hidden="true" />
+
+        {/* Standardized Scanner Status + Counter + Direct Scan CTA */}
+        <div className="shrink-0">
+          <RawScannerStatusCard
+            scanState={sessionState}
+            scannedCount={totalCount}
+            onPrimaryScanToggle={handlePrimaryScanToggle}
+            primaryButtonDisabled={isRecording}
+          />
+        </div>
+
+        {/* Pure Raw EPC List (NO validation classification, NO "Không xác định", NO Result Tabs) */}
+        <RawScanningEpcListSection
+          observations={rawObservations}
+          isScanning={isScanning}
+          onPauseScannerForRemoval={handlePauseScan}
+          suppressedEpcCodes={scanBuffer.suppressedEpcCodes}
+          onAllowRescanSuppressed={handleAllowRescanSuppressed}
+          searchQuery={searchQuery}
+          searchMode={searchMode}
+          onManualSearchChange={setManualSearchQuery}
+          onQrScanResult={applyQrSearchResult}
+          onClearSearch={clearSearch}
+          qrOpenToken={qrOpenToken}
+          onRequestOpenQrScanner={requestOpenQrScanner}
+          qrContextLabel="Danh sách EPC đang quét (Chuyển hàng)"
+          onQrScannerOpenChange={setQrModalOpen}
+          selectedIds={selectedIds}
+          onSelectionChange={setSelectedIds}
+          bulkDeleteOpen={bulkConfirmOpen}
+          onBulkDeleteOpenChange={setBulkConfirmOpen}
+          onConfirmRemoveSingle={handleConfirmRemoveSingle}
+          onConfirmRemoveBulk={handleConfirmRemoveBulk}
+          feedback={uxFeedback}
+          showFeedback={showFeedback}
+          onModalVisibilityChange={setListModalOpen}
+          disabled={isRecording}
+          hideSkuMetadataLine
+          emptyStateText='Chưa có EPC nào được quét. Nhấn "Bắt đầu Quét" để thu nhận EPC.'
+        />
       </main>
 
-      {activeTab === 'VALID' ? (
-        <EpcValidBulkRemoveConfirmationDialog
-          open={bulkConfirmOpen}
-          selectedCount={selectedVisibleCount}
-          subNote="Các EPC hợp lệ đã chọn sẽ bị loại khỏi phiên quét hiện tại. Dữ liệu EPC gốc trong hệ thống không bị xóa."
-          onCancel={() => setBulkConfirmOpen(false)}
-          onConfirm={handleConfirmBulkDelete}
-        />
-      ) : (
-        <EpcBulkDeleteConfirmationDialog
-          open={bulkConfirmOpen}
-          selectedCount={selectedVisibleCount}
-          onCancel={() => setBulkConfirmOpen(false)}
-          onConfirm={handleConfirmBulkDelete}
-        />
-      )}
-
-      {/* R2.4 & R2.5 Global Floating Action Menu */}
+      {/* Global Floating Action Menu */}
       <GlobalFloatingActionMenu
-        actions={
-          [
-            {
-              id: 'p1-scan-record',
-              label: `Ghi nhận (${capturedEpcs.length} EPC)`,
-              icon: <CheckCircle2 className="w-[17px] h-[17px]" />,
-              onClick: handleRequestRecord,
-              variant: 'primary' as const,
-              disabled: !canRecord,
-              disabledReason: !canRecord
-                ? sessionState === ScanSessionState.SCANNING
-                  ? 'Vui lòng dừng quét trước khi ghi nhận'
-                  : 'Chưa có EPC nào để ghi nhận'
-                : undefined,
-            },
-            ...(displayedList.length > 0
-              ? [
-                  {
-                    id:
-                      activeTab === 'VALID'
-                        ? 'p1-scan-bulk-remove-valid'
-                        : 'p1-scan-bulk-delete',
-                    label: `Xóa đã chọn (${selectedVisibleCount})`,
-                    icon: <Trash2 className="w-[17px] h-[17px]" />,
-                    onClick: () => setBulkConfirmOpen(true),
-                    variant: 'destructive' as const,
-                    disabled: selectedVisibleCount === 0,
-                    disabledReason:
-                      selectedVisibleCount === 0
-                        ? activeTab === 'VALID'
-                          ? 'Chọn ít nhất 1 EPC hợp lệ để xóa'
-                          : 'Chọn ít nhất 1 EPC không hợp lệ để xóa'
-                        : undefined,
-                  },
-                ]
-              : []),
-            {
-              id: 'p1-scan-cancel',
-              label: 'Hủy',
-              icon: <CloseIcon className="w-[17px] h-[17px]" />,
-              onClick: handleRequestCancel,
-              variant: 'secondary' as const,
-              disabled: !canCancel,
-            },
-          ] as FloatingActionItem[]
+        actions={fabActions}
+        selectionBadgeCount={selectedCount}
+        hidden={
+          bulkConfirmOpen ||
+          cancelDialogOpen ||
+          Boolean(returnGuardKind) ||
+          qrModalOpen ||
+          listModalOpen
         }
-        selectionBadgeCount={selectedVisibleCount}
-        hidden={bulkConfirmOpen || recordDialogOpen || cancelDialogOpen || qrModalOpen}
       />
 
-      {/* Record Confirmation Dialog (P1-F08 D: 192:93) */}
-      <TransferConfirmationDialog
-        open={recordDialogOpen}
-        title="Ghi nhận EPC đã quét?"
-        sourceNodeId="192:93"
-        description={
-          <div className="space-y-[6px] text-[14px] leading-[21px] text-[#4A5565]">
-            <p>
-              Bạn đã quét{' '}
-              <strong className="text-[#101828] tabular-nums">
-                {capturedEpcs.length} EPC
-              </strong>
-            </p>
-            <ul className="space-y-[2px] pl-[4px]">
-              <li>
-                • Hợp lệ:{' '}
-                <strong className="text-[#008236] tabular-nums">
-                  {validEpcs.length}
-                </strong>
-              </li>
-              <li>
-                • Lỗi:{' '}
-                <strong className="text-[#C10007] tabular-nums">
-                  {invalidEpcs.length}
-                </strong>
-              </li>
-            </ul>
-          </div>
-        }
-        confirmLabel="Ghi nhận"
-        cancelLabel="Hủy"
-        confirmTone="dark"
-        buttonLayout="stacked"
-        onCancel={() => setRecordDialogOpen(false)}
-        onConfirm={handleConfirmRecord}
-      />
-
-      {/* Cancel Scan Confirmation Dialog (P1-F08 E: 192:115) */}
+      {/* Cancel Scan Confirmation Dialog (Genuine Cancel / Back with unrecorded observations only) */}
       <TransferConfirmationDialog
         open={cancelDialogOpen}
         title="Hủy quét?"
@@ -945,6 +804,26 @@ export const TransferScannerScreen: React.FC<ModuleRouteRendererProps> = ({
         buttonLayout="stacked"
         onCancel={() => setCancelDialogOpen(false)}
         onConfirm={handleConfirmCancel}
+      />
+
+      <ReturnToListGuardDialog
+        open={Boolean(returnGuardKind)}
+        kind={returnGuardKind}
+        canSaveDraft={Boolean(
+          workingDraft &&
+            (workingDraft.recordedEpcs.length > 0 ||
+              workingDraft.nonRfidLines.length > 0)
+        )}
+        documentCode={workingDraft?.documentCode}
+        saveError={returnSaveError}
+        isSaving={isMutating}
+        onStay={() => {
+          setReturnSaveError(null);
+          setReturnGuardKind(null);
+        }}
+        onSaveAndReturn={handleReturnSaveAndExit}
+        onDiscardAndReturn={handleReturnDiscardAndExit}
+        onConfirmCleanDraftReturn={handleReturnDiscardAndExit}
       />
     </MobileAppShell>
   );

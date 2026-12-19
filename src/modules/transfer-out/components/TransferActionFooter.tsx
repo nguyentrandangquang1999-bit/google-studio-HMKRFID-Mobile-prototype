@@ -4,6 +4,7 @@ import {
   FloatingActionItem,
   GlobalFloatingActionMenu,
 } from '../../../components/shared/GlobalFloatingActionMenu';
+import { createReturnToListFabAction } from '../../../components/shared/ReturnToListControls';
 
 export interface TransferActionFooterProps {
   isEmpty: boolean;
@@ -14,6 +15,8 @@ export interface TransferActionFooterProps {
   /** Phase 07 R2.5: Persisted DRAFT documents only may show "Hủy phiếu" inside FAB */
   canCancelDraft?: boolean;
   onCancelDraft?: () => void;
+  /** Phase 08 Refinement #09: Global Return-to-List navigation action */
+  onReturnToList?: () => void;
   /** Updated 29/04 geometry flag preserved for compatibility */
   updatedGeometry?: boolean;
   isBusy?: boolean;
@@ -22,7 +25,7 @@ export interface TransferActionFooterProps {
 }
 
 /**
- * Phase 07 R2.4 & R2.5 — P1 Transfer Action Menu (GlobalFloatingActionMenu).
+ * Phase 07 R2.4 & R2.5 + Phase 08 Refinement #09 — P1 Transfer Action Menu (GlobalFloatingActionMenu).
  * Authorities:
  * - HUMAN_BA_GLOBAL_FLOATING_ACTION_MENU_V1.0
  * - HUMAN_BA_DRAFT_DOCUMENT_CANCELLATION_V1.0
@@ -35,6 +38,7 @@ export const TransferActionFooter: React.FC<TransferActionFooterProps> = ({
   onComplete,
   canCancelDraft = false,
   onCancelDraft,
+  onReturnToList,
   isBusy = false,
   hidden = false,
 }) => {
@@ -78,6 +82,15 @@ export const TransferActionFooter: React.FC<TransferActionFooterProps> = ({
       variant: 'destructive',
       disabled: isBusy,
     });
+  }
+
+  if (onReturnToList) {
+    actions.push(
+      createReturnToListFabAction(onReturnToList, {
+        id: 'p1-return-to-list',
+        disabled: isBusy,
+      })
+    );
   }
 
   return (

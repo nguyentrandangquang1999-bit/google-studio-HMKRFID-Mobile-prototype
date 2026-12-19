@@ -5,19 +5,18 @@
  * - SL Phiếu Nhập counts committed COMPLETED P10 receipts only (excludes DRAFT).
  */
 
-import {
-  ChevronRight,
-  Filter,
-  PackageOpen,
-  Search,
-  X,
-} from 'lucide-react';
+import { PackageOpen } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import {
+  GlobalListFilterBar,
+  GlobalListStatusTag,
+} from '../../../components/shared/GlobalListFilterBar';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
 import { PackingListStatus } from '../../../domain/models/packingReceiving';
-import { PackingListStatusBadge } from '../components/PackingReceivingBadges';
+import { P10CreateReceiptSpeedDialFab } from '../components/P10CreateReceiptSpeedDialFab';
+import { PackingListCard } from '../components/PackingListCard';
 import { PackingListFilterSheet } from '../components/PackingReceivingDialogs';
 import { P10_ROUTE_PATHS } from '../p10Routes';
 import {
@@ -25,7 +24,6 @@ import {
   computePackingListSummary,
   DEFAULT_PACKING_LIST_FILTERS,
   filterPackingLists,
-  formatIsoDateShort,
   getOperationalPackingListsForWarehouse,
   PackingListFilters,
 } from '../services/packingListReadModel';
@@ -36,8 +34,12 @@ export const PackingListScreen: React.FC<ModuleRouteRendererProps> = ({
   onNavigate,
   onBack,
 }) => {
-  const { packingLists, receivingDocuments, selectPackingList } =
-    usePackingReceiving();
+  const {
+    packingLists,
+    receivingDocuments,
+    selectPackingList,
+    setSelectPlBackOrigin,
+  } = usePackingReceiving();
 
   const [filters, setFilters] = useState<PackingListFilters>(
     DEFAULT_PACKING_LIST_FILTERS
@@ -69,13 +71,31 @@ export const PackingListScreen: React.FC<ModuleRouteRendererProps> = ({
     [packingLists, activeWarehouse.id, filters]
   );
 
-  const hasActiveFilterSheet = Boolean(
-    filters.supplierId || filters.receivedDateFrom || filters.receivedDateTo
-  );
+  const activeFilterCount =
+    (filters.supplierId ? 1 : 0) +
+    (filters.receivedDateFrom || filters.receivedDateTo ? 1 : 0);
+  const hasActiveFilterSheet = activeFilterCount > 0;
+
+  const statusTags: GlobalListStatusTag[] = [
+    { id: 'ALL', label: `Tất cả (${counts.all})` },
+    {
+      id: PackingListStatus.WAITING_RECEIPT,
+      label: `Chờ Nhập (${counts.waiting})`,
+    },
+    {
+      id: PackingListStatus.RECEIVING,
+      label: `Đang nhập (${counts.receiving})`,
+    },
+  ];
 
   const handleOpenDetail = (plId: string) => {
     selectPackingList(plId);
     onNavigate(P10_ROUTE_PATHS.PACKING_LIST_DETAIL);
+  };
+
+  const handleCreateReceivingNote = () => {
+    setSelectPlBackOrigin('PACKING_LISTS');
+    onNavigate(P10_ROUTE_PATHS.SELECT_PACKING_LIST);
   };
 
   return (
@@ -87,88 +107,28 @@ export const PackingListScreen: React.FC<ModuleRouteRendererProps> = ({
         sourceReference="1710:400"
       />
 
-      <main className="flex-1 bg-[#F9FAFB] flex flex-col">
-        {/* Search & Filter Row */}
-        <div className="bg-white px-[16px] pt-[12px] pb-[10px] border-b border-[#E5E7EB] space-y-[10px]">
-          <div className="flex items-center gap-[8px]">
-            <div className="relative flex-1 min-w-0">
-              <Search
-                size={16}
-                className="absolute left-[10px] top-1/2 -translate-y-1/2 text-[#6A7282] pointer-events-none"
-              />
-              <input
-                type="text"
-                value={filters.searchQuery}
-                onChange={(e) =>
-                  setFilters((p) => ({ ...p, searchQuery: e.target.value }))
-                }
-                placeholder="Tìm mã PL, nhà cung cấp..."
-                className="w-full min-h-[40px] pl-[34px] pr-[30px] rounded-[8px] border border-[#D1D5DC] bg-white text-[13px] text-[#101828] placeholder:text-[#99A1AF] focus:outline-none focus:border-[#155DFC]"
-              />
-              {filters.searchQuery && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    setFilters((p) => ({ ...p, searchQuery: '' }))
-                  }
-                  aria-label="Xóa từ khóa tìm kiếm"
-                  className="absolute right-[8px] top-1/2 -translate-y-1/2 text-[#6A7282] p-[2px] cursor-pointer"
-                >
-                  <X size={14} />
-                </button>
-              )}
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setFilterOpen(true)}
-              aria-label="Mở bộ lọc Phiếu đóng gói"
-              className={`min-h-[40px] px-[12px] rounded-[8px] border flex items-center gap-[6px] text-[13px] font-medium shrink-0 cursor-pointer ${
-                hasActiveFilterSheet
-                  ? 'border-[#155DFC] bg-[#EFF6FF] text-[#155DFC]'
-                  : 'border-[#D1D5DC] bg-white text-[#364153]'
-              }`}
-            >
-              <Filter size={15} />
-              <span>Lọc</span>
-            </button>
-          </div>
-
-          {/* Status Tabs */}
-          <div className="grid grid-cols-3 gap-[6px]">
-            {(
-              [
-                { id: 'ALL', label: `Tất cả (${counts.all})` },
-                {
-                  id: PackingListStatus.WAITING_RECEIPT,
-                  label: `Chờ Nhập (${counts.waiting})`,
-                },
-                {
-                  id: PackingListStatus.RECEIVING,
-                  label: `Đang nhập (${counts.receiving})`,
-                },
-              ] as const
-            ).map((tab) => {
-              const active = filters.statusTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() =>
-                    setFilters((p) => ({ ...p, statusTab: tab.id }))
-                  }
-                  className={`min-h-[34px] px-[6px] rounded-[8px] text-[12px] font-medium transition-colors cursor-pointer truncate ${
-                    active
-                      ? 'bg-[#155DFC] text-white'
-                      : 'bg-[#F3F4F6] text-[#4A5565] hover:bg-[#E5E7EB]'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              );
-            })}
-          </div>
-        </div>
+      <main className="flex-1 bg-[#F9FAFB] flex flex-col relative pb-[92px]">
+        {/* Global Search, Filter Button & Status Filter Tags (REQ-03) */}
+        <GlobalListFilterBar
+          searchQuery={filters.searchQuery}
+          onSearchChange={(val) =>
+            setFilters((p) => ({ ...p, searchQuery: val }))
+          }
+          searchPlaceholder="Tìm mã PL, nhà cung cấp..."
+          searchAriaLabel="Tìm mã PL, nhà cung cấp"
+          onOpenFilter={() => setFilterOpen(true)}
+          filterAriaLabel="Mở bộ lọc Phiếu đóng gói"
+          activeFilterCount={activeFilterCount}
+          statusTags={statusTags}
+          activeStatusId={filters.statusTab}
+          onStatusChange={(id) =>
+            setFilters((p) => ({
+              ...p,
+              statusTab: id as PackingListFilters['statusTab'],
+            }))
+          }
+          statusAriaLabel="Lọc theo trạng thái phiếu đóng gói"
+        />
 
         {/* Packing List Cards */}
         <div className="flex-1 p-[16px] space-y-[12px]">
@@ -203,61 +163,23 @@ export const PackingListScreen: React.FC<ModuleRouteRendererProps> = ({
             visiblePackingLists.map((pl) => {
               const summary = computePackingListSummary(pl, receivingDocuments);
               return (
-                <button
+                <PackingListCard
                   key={pl.id}
-                  type="button"
+                  packingList={pl}
+                  summary={summary}
                   onClick={() => handleOpenDetail(pl.id)}
-                  className="w-full text-left rounded-[12px] border border-[#E5E7EB] bg-white p-[14px] hover:border-[#155DFC] transition-colors cursor-pointer space-y-[10px]"
-                >
-                  <div className="flex items-start justify-between gap-[8px]">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-[8px] flex-wrap">
-                        <span className="text-[15px] font-semibold text-[#101828]">
-                          {pl.documentCode}
-                        </span>
-                        <PackingListStatusBadge status={pl.status} />
-                      </div>
-                      <p className="mt-[2px] text-[13px] text-[#4A5565] truncate">
-                        {pl.supplierName}
-                      </p>
-                    </div>
-                    <ChevronRight
-                      size={18}
-                      className="text-[#99A1AF] shrink-0 mt-[2px]"
-                    />
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-[8px] pt-[8px] border-t border-[#F3F4F6] text-[12px]">
-                    <div>
-                      <span className="text-[#6A7282] block">Ngày tạo</span>
-                      <span className="font-medium text-[#101828]">
-                        {formatIsoDateShort(pl.createdAt)}
-                      </span>
-                    </div>
-                    <div className="text-right">
-                      <span className="text-[#6A7282] block">SL Phiếu Nhập</span>
-                      <span className="font-semibold text-[#101828]">
-                        {summary.completedReceiptCount} phiếu
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="flex items-center justify-between rounded-[8px] bg-[#F9FAFB] px-[10px] py-[7px] text-[12px]">
-                    <span className="text-[#4A5565]">Tổng SL SP</span>
-                    <span className="font-semibold text-[#101828]">
-                      {summary.receivedTotal} / {summary.expectedTotal}
-                      {summary.excessTotal > 0 && (
-                        <span className="ml-[4px] text-[#CA3500]">
-                          (Dư: +{summary.excessTotal})
-                        </span>
-                      )}
-                    </span>
-                  </div>
-                </button>
+                />
               );
             })
           )}
         </div>
+
+        {/* Speed-Dial Floating Action Button — Tạo phiếu nhập hàng */}
+        <P10CreateReceiptSpeedDialFab
+          onCreateReceivingNote={handleCreateReceivingNote}
+          hidden={filterOpen}
+          sourceNodeId="1710:400"
+        />
       </main>
 
       <PackingListFilterSheet

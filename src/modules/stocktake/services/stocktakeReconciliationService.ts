@@ -29,6 +29,122 @@ export interface GuardEvaluationResult {
   postObservationReviewWarnings?: string[];
 }
 
+export interface ExactEpcSetClassification {
+  expectedIds: string[];
+  actualIds: string[];
+  missingIds: string[];
+  excessIds: string[];
+  isEmpty: boolean;
+  isMatched: boolean;
+  isShortage: boolean;
+  isExcess: boolean;
+}
+
+/**
+ * Authoritative Exact EPC Set Comparison per canonical SKU (Phase 08 Refinement #12 REQ-07).
+ * - Never classifies a SKU as `Đủ` (`isMatched`) by quantity equality alone.
+ * - Never classifies an empty-both-sets phantom SKU (`∅` vs `∅`) as `Đủ`.
+ * - A SKU with BOTH missing and excess EPCs (`{A,B}` vs `{A,C}`) is classified as BOTH
+ *   `isShortage = true` AND `isExcess = true` (`isMatched = false`).
+ */
+export function classifySkuByExactEpcSets(
+  expectedEpcIds: Iterable<string>,
+  actualEpcIds: Iterable<string>
+): ExactEpcSetClassification {
+  const expectedSet = new Set<string>();
+  for (const id of expectedEpcIds) {
+    if (id) expectedSet.add(id);
+  }
+  const actualSet = new Set<string>();
+  for (const id of actualEpcIds) {
+    if (id) actualSet.add(id);
+  }
+
+  const missingIds: string[] = [];
+  for (const id of expectedSet) {
+    if (!actualSet.has(id)) {
+      missingIds.push(id);
+    }
+  }
+
+  const excessIds: string[] = [];
+  for (const id of actualSet) {
+    if (!expectedSet.has(id)) {
+      excessIds.push(id);
+    }
+  }
+
+  const isEmpty = expectedSet.size === 0 && actualSet.size === 0;
+  const isShortage = missingIds.length > 0;
+  const isExcess = excessIds.length > 0;
+  const isMatched = !isEmpty && !isShortage && !isExcess;
+
+  return {
+    expectedIds: Array.from(expectedSet),
+    actualIds: Array.from(actualSet),
+    missingIds,
+    excessIds,
+    isEmpty,
+    isMatched,
+    isShortage,
+    isExcess,
+  };
+}
+
+export function classifyStocktakeSkuGroup(
+  group: StocktakeSkuAnalysisGroup
+): ExactEpcSetClassification {
+  const expectedIds = group.expectedEpcs.map((e) => e.epcId);
+  const actualIds = group.validObservedEpcs
+    .map((o) => o.epcId)
+    .filter((id): id is string => Boolean(id));
+  return classifySkuByExactEpcSets(expectedIds, actualIds);
+}
+
+/**
+ * Derives canonical Đủ / Thiếu / Dư SKU lists for a location summary breakdown,
+ * transparently supporting both Refinement #12 summaries and legacy persisted summaries.
+ */
+export function deriveBreakdownTabGroups(
+  breakdown: StocktakeLocationSummaryBreakdown
+): {
+  matchedGroups: StocktakeSkuAnalysisGroup[];
+  shortageGroups: StocktakeSkuAnalysisGroup[];
+  excessGroups: StocktakeSkuAnalysisGroup[];
+} {
+  if (
+    Array.isArray(breakdown.shortageGroups) &&
+    Array.isArray(breakdown.excessGroups)
+  ) {
+    return {
+      matchedGroups: breakdown.matchedGroups,
+      shortageGroups: breakdown.shortageGroups,
+      excessGroups: breakdown.excessGroups,
+    };
+  }
+
+  const allGroups = [...breakdown.matchedGroups, ...breakdown.discrepancyGroups];
+  const matchedGroups: StocktakeSkuAnalysisGroup[] = [];
+  const shortageGroups: StocktakeSkuAnalysisGroup[] = [];
+  const excessGroups: StocktakeSkuAnalysisGroup[] = [];
+
+  for (const group of allGroups) {
+    const cls = classifyStocktakeSkuGroup(group);
+    if (cls.isEmpty) continue;
+    if (cls.isMatched && group.invalidObservedEpcs.length === 0) {
+      matchedGroups.push(group);
+    }
+    if (cls.isShortage) {
+      shortageGroups.push(group);
+    }
+    if (cls.isExcess) {
+      excessGroups.push(group);
+    }
+  }
+
+  return { matchedGroups, shortageGroups, excessGroups };
+}
+
 /**
  * Reconciles all confirmed locations (plus an optional working candidate override) across a
  * multi-location stocktake document (Sections XXXVII, XXXIX, XLII):
@@ -256,23 +372,44 @@ export function reconcileDocumentAcrossLocations(
     }
   }
 
-  // 4. Build per-location summary breakdowns & document-level SKU metrics (Section XLII)
+  // 4. Build per-location summary breakdowns & canonical exact-EPC-set SKU metrics (Refinement #12 REQ-07)
   const locationBreakdowns: StocktakeLocationSummaryBreakdown[] = [];
-  const allConfirmedSkuKeys = new Set<string>();
+  const matchedSkuKeys = new Set<string>();
   const shortageSkuKeys = new Set<string>();
   const excessSkuKeys = new Set<string>();
   const discrepantSkuKeys = new Set<string>();
 
+  const totalExpectedEpcIdSet = new Set<string>();
+  for (const loc of doc.selectedLocations) {
+    for (const exp of loc.expectedEpcs) {
+      totalExpectedEpcIdSet.add(exp.epcId);
+    }
+  }
+
+  const totalRecordedValidEpcIdSet = new Set<string>();
+  for (const { analysis } of confirmedPairs) {
+    for (const id of analysis.acceptedEpcIds) {
+      totalRecordedValidEpcIdSet.add(id);
+    }
+  }
+
   for (const { entry, analysis } of confirmedPairs) {
     const matchedGroups: StocktakeSkuAnalysisGroup[] = [];
+    const shortageGroups: StocktakeSkuAnalysisGroup[] = [];
+    const excessGroups: StocktakeSkuAnalysisGroup[] = [];
     const discrepancyGroups: StocktakeSkuAnalysisGroup[] = [];
 
     for (const group of analysis.skuGroups) {
+      const exactCls = classifyStocktakeSkuGroup(group);
+      if (exactCls.isEmpty && group.invalidObservedEpcs.length === 0) {
+        continue;
+      }
+
       // Recalculate pendingMarkLostCount suppressing EPCs observed at another checked location
       let adjustedPendingLost = group.pendingMarkLostCount;
       if (adjustedPendingLost > 0) {
         let suppressed = 0;
-        for (const mId of group.missingEpcIds) {
+        for (const mId of exactCls.missingIds) {
           if (misplacedObservedElsewhereEpcIds.has(mId)) {
             suppressed += 1;
           }
@@ -280,32 +417,40 @@ export function reconcileDocumentAcrossLocations(
         adjustedPendingLost = Math.max(0, adjustedPendingLost - suppressed);
       }
 
-      // Normalize UNSCANNED SKU after location confirmation as SHORTAGE in summary (Section XLV)
-      const normalizedKind =
-        group.discrepancyKind === 'UNSCANNED' ? 'SHORTAGE' : group.discrepancyKind;
+      // Normalize summary discrepancyKind cleanly from exact EPC sets
+      const normalizedKind: StocktakeSkuAnalysisGroup['discrepancyKind'] =
+        group.invalidObservedEpcs.length > 0
+          ? 'INVALID'
+          : exactCls.isShortage && exactCls.isExcess
+            ? 'MIXED_DISCREPANCY'
+            : exactCls.isShortage
+              ? 'SHORTAGE'
+              : exactCls.isExcess
+                ? 'EXCESS'
+                : 'MATCHED';
 
       const summaryGroup: StocktakeSkuAnalysisGroup = {
         ...group,
         discrepancyKind: normalizedKind,
+        missingEpcIds: exactCls.missingIds,
+        excessEpcIds: exactCls.excessIds,
         pendingMarkLostCount: adjustedPendingLost,
       };
 
       const skuIdentity = group.skuId ?? group.skuKey;
-      allConfirmedSkuKeys.add(skuIdentity);
 
-      if (
-        summaryGroup.missingEpcIds.length === 0 &&
-        summaryGroup.excessEpcIds.length === 0 &&
-        summaryGroup.invalidObservedEpcs.length === 0
-      ) {
+      if (exactCls.isMatched && summaryGroup.invalidObservedEpcs.length === 0) {
         matchedGroups.push(summaryGroup);
+        matchedSkuKeys.add(skuIdentity);
       } else {
         discrepancyGroups.push(summaryGroup);
         discrepantSkuKeys.add(skuIdentity);
-        if (summaryGroup.missingEpcIds.length > 0) {
+        if (exactCls.isShortage) {
+          shortageGroups.push(summaryGroup);
           shortageSkuKeys.add(skuIdentity);
         }
-        if (summaryGroup.excessEpcIds.length > 0) {
+        if (exactCls.isExcess) {
+          excessGroups.push(summaryGroup);
           excessSkuKeys.add(skuIdentity);
         }
       }
@@ -316,13 +461,16 @@ export function reconcileDocumentAcrossLocations(
       binName: entry.binName,
       parentLocationPath: entry.parentLocationPath,
       locationPathSnapshot: entry.locationPathSnapshot,
+      scopeLevel: entry.scopeLevel,
       matchedGroups,
       discrepancyGroups,
+      shortageGroups,
+      excessGroups,
     });
   }
 
   let matchedSkuCount = 0;
-  for (const skuKey of allConfirmedSkuKeys) {
+  for (const skuKey of matchedSkuKeys) {
     if (!discrepantSkuKeys.has(skuKey)) {
       matchedSkuCount += 1;
     }
@@ -336,6 +484,9 @@ export function reconcileDocumentAcrossLocations(
     matchedSkuCount,
     shortageSkuCount: shortageSkuKeys.size,
     excessSkuCount: excessSkuKeys.size,
+    uniqueDiscrepantSkuCount: discrepantSkuKeys.size,
+    totalExpectedEpcCount: totalExpectedEpcIdSet.size,
+    totalRecordedValidEpcCount: totalRecordedValidEpcIdSet.size,
     totalLocations: doc.selectedLocations.length,
     confirmedLocations: confirmedPairs.length,
     crossLocationConflicts,

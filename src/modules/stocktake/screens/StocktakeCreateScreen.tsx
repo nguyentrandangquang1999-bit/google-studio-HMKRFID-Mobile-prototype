@@ -1,5 +1,6 @@
 import {
   Box,
+  Building2,
   CheckCircle2,
   ChevronDown,
   DoorOpen,
@@ -9,28 +10,38 @@ import {
   ScanLine,
   Trash2,
 } from 'lucide-react';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
 import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
-import { StocktakeSkuAnalysisGroup } from '../../../domain/models/stocktake';
+import { createReturnToListFabAction } from '../../../components/shared/ReturnToListControls';
+import {
+  buildWarehouseScopeLocationId,
+  StocktakeSkuAnalysisGroup,
+} from '../../../domain/models/stocktake';
 import {
   getBinsForShelf,
   getRoomsForWarehouse,
   getShelvesForRoom,
-  resolveLeafLocationHierarchy,
 } from '../../location-transfer/services/locationHierarchyService';
 import { StocktakeResultTabsPanel } from '../components/StocktakeResultTabsPanel';
 import { P5_ROUTE_PATHS } from '../p5Routes';
 import { buildLiveLocationInventoryPreview } from '../services/stocktakeSkuReadModel';
+import {
+  getStocktakeScopeLevelLabel,
+  resolveStocktakeLocationScope,
+} from '../services/stocktakeSnapshotService';
 import { useStocktake } from '../state/StocktakeContext';
 
 /**
- * Create Stocktake Setup Screen (Sections XIV & XV — Sources 2459:160, 2459:250).
- * - Multi-location selection via Room -> Shelf -> Bin dropdowns OR QR scanner.
- * - Deduplicated canonical selectedCreateLocationIds list with removal before Tạo Phiếu.
- * - Captures immutable expected inventory snapshot when Tạo Phiếu is pressed.
+ * Create Stocktake Setup Screen (Phase 08 Refinement #12 — REQ-01 & REQ-02).
+ * - Flexible 4-level cascading Location Hierarchy: Kho -> Phòng -> Kệ -> Ô.
+ * - Initial state: Kho enabled; Phòng, Kệ, Ô disabled until parent is selected.
+ * - User may create a Stocktake Document at ANY level (Kho / Phòng / Kệ / Ô).
+ * - 1 Stocktake Document = 1 Active Location Scope (deepest selected level).
+ * - Live Pre-Create Snapshot SKU Preview updates immediately with active scope;
+ *   official Frozen Snapshot is captured only when "Tạo Phiếu" is pressed.
  */
 export const StocktakeCreateScreen: React.FC<ModuleRouteRendererProps> = ({
   activeWarehouse,
@@ -40,7 +51,7 @@ export const StocktakeCreateScreen: React.FC<ModuleRouteRendererProps> = ({
   const {
     dataset,
     selectedCreateLocationIds,
-    addCreateLocationId,
+    setCreateLocationScope,
     removeCreateLocationId,
     submitCreateStocktake,
     createPreviewLocationId,
@@ -52,37 +63,96 @@ export const StocktakeCreateScreen: React.FC<ModuleRouteRendererProps> = ({
     showToast,
   } = useStocktake();
 
+  const [selectedWarehouseId, setSelectedWarehouseId] = useState<string>('');
   const [selectedRoomId, setSelectedRoomId] = useState<string>('');
   const [selectedShelfId, setSelectedShelfId] = useState<string>('');
   const [selectedBinId, setSelectedBinId] = useState<string>('');
   const [inlineNotice, setInlineNotice] = useState<string | null>(null);
 
+  // Sync cascading dropdowns whenever selectedCreateLocationIds changes externally (e.g. QR scan or warehouse switch)
+  const activeScopeId = selectedCreateLocationIds[0] ?? null;
+
+  useEffect(() => {
+    if (!activeScopeId) {
+      setSelectedWarehouseId('');
+      setSelectedRoomId('');
+      setSelectedShelfId('');
+      setSelectedBinId('');
+      return;
+    }
+    const resolved = resolveStocktakeLocationScope(
+      dataset,
+      activeWarehouse.id,
+      activeScopeId
+    );
+    if (!resolved.valid) {
+      setSelectedWarehouseId('');
+      setSelectedRoomId('');
+      setSelectedShelfId('');
+      setSelectedBinId('');
+      return;
+    }
+    setSelectedWarehouseId(resolved.warehouseId ?? activeWarehouse.id);
+    setSelectedRoomId(resolved.roomId ?? '');
+    setSelectedShelfId(resolved.shelfId ?? '');
+    setSelectedBinId(resolved.binId ?? '');
+  }, [activeScopeId, activeWarehouse.id, dataset]);
+
+  const authorizedWarehouses = useMemo(() => {
+    // Strictly constrained to authorized active warehouse context
+    return [activeWarehouse];
+  }, [activeWarehouse]);
+
   const rooms = useMemo(
-    () => getRoomsForWarehouse(dataset, activeWarehouse.id),
-    [dataset, activeWarehouse.id]
+    () =>
+      selectedWarehouseId
+        ? getRoomsForWarehouse(dataset, selectedWarehouseId)
+        : [],
+    [dataset, selectedWarehouseId]
   );
 
   const shelves = useMemo(
-    () => getShelvesForRoom(dataset, activeWarehouse.id, selectedRoomId || null),
-    [dataset, activeWarehouse.id, selectedRoomId]
+    () =>
+      selectedWarehouseId && selectedRoomId
+        ? getShelvesForRoom(dataset, selectedWarehouseId, selectedRoomId)
+        : [],
+    [dataset, selectedWarehouseId, selectedRoomId]
   );
 
   const bins = useMemo(
-    () => getBinsForShelf(dataset, activeWarehouse.id, selectedShelfId || null),
-    [dataset, activeWarehouse.id, selectedShelfId]
+    () =>
+      selectedWarehouseId && selectedShelfId
+        ? getBinsForShelf(dataset, selectedWarehouseId, selectedShelfId)
+        : [],
+    [dataset, selectedWarehouseId, selectedShelfId]
   );
 
   const resolvedSelectedLocations = useMemo(() => {
     return selectedCreateLocationIds
       .map((id) => ({
         id,
-        hierarchy: resolveLeafLocationHierarchy(dataset, id),
+        scope: resolveStocktakeLocationScope(dataset, activeWarehouse.id, id),
       }))
       .filter(
-        (item): item is { id: string; hierarchy: NonNullable<typeof item.hierarchy> } =>
-          Boolean(item.hierarchy)
+        (
+          item
+        ): item is {
+          id: string;
+          scope: ReturnType<typeof resolveStocktakeLocationScope> & {
+            valid: true;
+            scopeId: string;
+            displayName: string;
+            fullPath: string;
+          };
+        } =>
+          Boolean(
+            item.scope.valid &&
+              item.scope.scopeId &&
+              item.scope.displayName &&
+              item.scope.fullPath
+          )
       );
-  }, [selectedCreateLocationIds, dataset]);
+  }, [selectedCreateLocationIds, dataset, activeWarehouse.id]);
 
   const effectivePreviewLocationId = useMemo(() => {
     if (resolvedSelectedLocations.length === 0) return null;
@@ -117,33 +187,78 @@ export const StocktakeCreateScreen: React.FC<ModuleRouteRendererProps> = ({
     onNavigate(P5_ROUTE_PATHS.EPC_DETAIL);
   };
 
+  const applyScopeSelection = (nextScopeId: string | null) => {
+    setInlineNotice(null);
+    const res = setCreateLocationScope(nextScopeId);
+    if (!res.applied) {
+      setInlineNotice(res.errorMessage ?? 'Không thể chọn phạm vi kiểm kê này.');
+    }
+  };
+
+  const handleWarehouseChange = (warehouseId: string) => {
+    setSelectedWarehouseId(warehouseId);
+    setSelectedRoomId('');
+    setSelectedShelfId('');
+    setSelectedBinId('');
+    if (!warehouseId) {
+      applyScopeSelection(null);
+      return;
+    }
+    applyScopeSelection(buildWarehouseScopeLocationId(warehouseId));
+  };
+
   const handleRoomChange = (roomId: string) => {
     setSelectedRoomId(roomId);
     setSelectedShelfId('');
     setSelectedBinId('');
-    setInlineNotice(null);
+    if (!roomId) {
+      applyScopeSelection(
+        selectedWarehouseId
+          ? buildWarehouseScopeLocationId(selectedWarehouseId)
+          : null
+      );
+      return;
+    }
+    applyScopeSelection(roomId);
   };
 
   const handleShelfChange = (shelfId: string) => {
     setSelectedShelfId(shelfId);
     setSelectedBinId('');
-    setInlineNotice(null);
+    if (!shelfId) {
+      applyScopeSelection(
+        selectedRoomId ||
+          (selectedWarehouseId
+            ? buildWarehouseScopeLocationId(selectedWarehouseId)
+            : null)
+      );
+      return;
+    }
+    applyScopeSelection(shelfId);
   };
 
   const handleBinChange = (binId: string) => {
     setSelectedBinId(binId);
-    setInlineNotice(null);
-    if (!binId) return;
-
-    const res = addCreateLocationId(binId);
-    if (!res.added) {
-      setInlineNotice(res.errorMessage ?? 'Không thể thêm vị trí này.');
-    } else {
-      // Reset dropdowns cleanly so user can immediately pick additional bins
-      setSelectedRoomId('');
-      setSelectedShelfId('');
-      setSelectedBinId('');
+    if (!binId) {
+      applyScopeSelection(
+        selectedShelfId ||
+          selectedRoomId ||
+          (selectedWarehouseId
+            ? buildWarehouseScopeLocationId(selectedWarehouseId)
+            : null)
+      );
+      return;
     }
+    applyScopeSelection(binId);
+  };
+
+  const handleRemoveSelectedScope = (scopeId: string) => {
+    removeCreateLocationId(scopeId);
+    setSelectedWarehouseId('');
+    setSelectedRoomId('');
+    setSelectedShelfId('');
+    setSelectedBinId('');
+    setInlineNotice(null);
   };
 
   const handleCreateStocktake = () => {
@@ -170,7 +285,7 @@ export const StocktakeCreateScreen: React.FC<ModuleRouteRendererProps> = ({
       />
 
       <main className="flex-1 bg-[#F9FAFB] px-[16px] py-[16px] pb-[104px] space-y-[16px]">
-        {/* SECTION 01: Thao tác với vị trí đích */}
+        {/* SECTION 01: Thao tác với vị trí đích (Kho -> Phòng -> Kệ -> Ô) */}
         <section aria-labelledby="p5-loc-heading" className="space-y-[10px]">
           <h2
             id="p5-loc-heading"
@@ -184,23 +299,23 @@ export const StocktakeCreateScreen: React.FC<ModuleRouteRendererProps> = ({
           </p>
 
           <div className="space-y-[10px]">
-            {/* Chọn Phòng */}
+            {/* Chọn Kho (Enabled initially, strictly authorized active warehouse) */}
             <div className="relative">
-              <DoorOpen
+              <Building2
                 size={18}
                 className="pointer-events-none absolute left-[14px] top-1/2 -translate-y-1/2 text-[#6A7282]"
                 aria-hidden="true"
               />
               <select
-                aria-label="Chọn Phòng"
-                value={selectedRoomId}
-                onChange={(e) => handleRoomChange(e.target.value)}
+                aria-label="Chọn Kho"
+                value={selectedWarehouseId}
+                onChange={(e) => handleWarehouseChange(e.target.value)}
                 className="w-full h-[46px] pl-[42px] pr-[38px] rounded-[14px] border border-[#E5E7EB] bg-white text-[15px] text-[#101828] shadow-[0_1px_2px_rgba(16,24,40,0.04)] appearance-none focus:outline-none focus:border-[#155DFC] cursor-pointer"
               >
-                <option value="">Chọn Phòng</option>
-                {rooms.map((room) => (
-                  <option key={room.id} value={room.id}>
-                    {room.name}
+                <option value="">Chọn Kho</option>
+                {authorizedWarehouses.map((wh) => (
+                  <option key={wh.id} value={wh.id}>
+                    {wh.name}
                   </option>
                 ))}
               </select>
@@ -211,7 +326,43 @@ export const StocktakeCreateScreen: React.FC<ModuleRouteRendererProps> = ({
               />
             </div>
 
-            {/* Chọn Kệ */}
+            {/* Chọn Phòng (Disabled until Kho is selected) */}
+            <div className="relative">
+              <DoorOpen
+                size={18}
+                className={`pointer-events-none absolute left-[14px] top-1/2 -translate-y-1/2 ${
+                  selectedWarehouseId ? 'text-[#6A7282]' : 'text-[#99A1AF]'
+                }`}
+                aria-hidden="true"
+              />
+              <select
+                aria-label="Chọn Phòng"
+                value={selectedRoomId}
+                disabled={!selectedWarehouseId}
+                onChange={(e) => handleRoomChange(e.target.value)}
+                className={`w-full h-[46px] pl-[42px] pr-[38px] rounded-[14px] border text-[15px] appearance-none focus:outline-none ${
+                  selectedWarehouseId
+                    ? 'border-[#E5E7EB] bg-white text-[#101828] shadow-[0_1px_2px_rgba(16,24,40,0.04)] focus:border-[#155DFC] cursor-pointer'
+                    : 'border-[#E5E7EB] bg-[#F3F4F6] text-[#99A1AF] cursor-not-allowed'
+                }`}
+              >
+                <option value="">Chọn Phòng</option>
+                {rooms.map((room) => (
+                  <option key={room.id} value={room.id}>
+                    {room.name}
+                  </option>
+                ))}
+              </select>
+              <ChevronDown
+                size={18}
+                className={`pointer-events-none absolute right-[14px] top-1/2 -translate-y-1/2 ${
+                  selectedWarehouseId ? 'text-[#6A7282]' : 'text-[#99A1AF]'
+                }`}
+                aria-hidden="true"
+              />
+            </div>
+
+            {/* Chọn Kệ (Disabled until Phòng is selected) */}
             <div className="relative">
               <Layers
                 size={18}
@@ -240,12 +391,14 @@ export const StocktakeCreateScreen: React.FC<ModuleRouteRendererProps> = ({
               </select>
               <ChevronDown
                 size={18}
-                className="pointer-events-none absolute right-[14px] top-1/2 -translate-y-1/2 text-[#99A1AF]"
+                className={`pointer-events-none absolute right-[14px] top-1/2 -translate-y-1/2 ${
+                  selectedRoomId ? 'text-[#6A7282]' : 'text-[#99A1AF]'
+                }`}
                 aria-hidden="true"
               />
             </div>
 
-            {/* Chọn Ô */}
+            {/* Chọn Ô (Disabled until Kệ is selected) */}
             <div className="relative">
               <Box
                 size={18}
@@ -269,15 +422,14 @@ export const StocktakeCreateScreen: React.FC<ModuleRouteRendererProps> = ({
                 {bins.map((bin) => (
                   <option key={bin.id} value={bin.id}>
                     {bin.name}
-                    {selectedCreateLocationIds.includes(bin.id)
-                      ? ' (Đã chọn)'
-                      : ''}
                   </option>
                 ))}
               </select>
               <ChevronDown
                 size={18}
-                className="pointer-events-none absolute right-[14px] top-1/2 -translate-y-1/2 text-[#99A1AF]"
+                className={`pointer-events-none absolute right-[14px] top-1/2 -translate-y-1/2 ${
+                  selectedShelfId ? 'text-[#6A7282]' : 'text-[#99A1AF]'
+                }`}
                 aria-hidden="true"
               />
             </div>
@@ -288,10 +440,6 @@ export const StocktakeCreateScreen: React.FC<ModuleRouteRendererProps> = ({
               {inlineNotice}
             </p>
           )}
-
-          <p className="text-[12px] leading-[16px] text-[#6A7282]">
-            Chọn từ cấu trúc phân cấp: Chi nhánh &gt; Phòng &gt; Kệ &gt; Ô
-          </p>
         </section>
 
         {/* SECTION 02: Quét Vị trí đích */}
@@ -311,10 +459,10 @@ export const StocktakeCreateScreen: React.FC<ModuleRouteRendererProps> = ({
 
         <hr className="border-t border-[#E5E7EB]" />
 
-        {/* SECTION 03: Vị trí cần kiểm (N) */}
+        {/* SECTION 03: Vị trí cần kiểm (Single Active Location Scope — no fixed "(1)" count) */}
         <section className="space-y-[10px]">
-          <h2 className="text-[15px] font-semibold leading-[22px] text-[#101828] tabular-nums">
-            Vị trí cần kiểm ({resolvedSelectedLocations.length})
+          <h2 className="text-[15px] font-semibold leading-[22px] text-[#101828]">
+            Vị trí cần kiểm
           </h2>
 
           {resolvedSelectedLocations.length === 0 ? (
@@ -334,55 +482,43 @@ export const StocktakeCreateScreen: React.FC<ModuleRouteRendererProps> = ({
             </div>
           ) : (
             <div className="space-y-[8px]">
-              {resolvedSelectedLocations.map(({ id, hierarchy }) => {
-                const isViewed = id === effectivePreviewLocationId;
-                return (
-                  <div
-                    key={id}
-                    className={`rounded-[10px] border bg-white px-[14px] py-[12px] flex items-center justify-between gap-[10px] transition-colors ${
-                      isViewed
-                        ? 'border-[#155DFC] ring-1 ring-[#155DFC]/15'
-                        : 'border-[#BEDBFF]'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => setCreatePreviewLocationId(id)}
-                      className="flex-1 min-w-0 text-left cursor-pointer"
-                    >
-                      <span className="block text-[14px] font-medium text-[#101828] break-words">
-                        {hierarchy.fullPath}
-                      </span>
-                      {resolvedSelectedLocations.length > 1 && isViewed && (
-                        <span className="mt-[2px] inline-block text-[11px] font-semibold text-[#155DFC]">
-                          Đang xem trước tồn kho dự kiến
-                        </span>
-                      )}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => removeCreateLocationId(id)}
-                      aria-label={`Xóa vị trí ${hierarchy.fullPath}`}
-                      className="w-[36px] h-[36px] rounded-[8px] flex items-center justify-center text-[#E7000B] hover:bg-[#FEF2F2] shrink-0 transition-colors cursor-pointer"
-                    >
-                      <Trash2 size={18} aria-hidden="true" />
-                    </button>
+              {resolvedSelectedLocations.map(({ id, scope }) => (
+                <div
+                  key={id}
+                  className="rounded-[12px] border border-[#155DFC] ring-1 ring-[#155DFC]/15 bg-white px-[14px] py-[12px] flex items-center justify-between gap-[10px]"
+                >
+                  <div className="flex-1 min-w-0">
+                    <span className="inline-block text-[11px] font-semibold text-[#1447E6] uppercase tracking-wide">
+                      Cấp {getStocktakeScopeLevelLabel(scope.scopeLevel)}
+                    </span>
+                    <span className="mt-[2px] block text-[14px] font-medium text-[#101828] break-words leading-[20px]">
+                      {scope.fullPath}
+                    </span>
                   </div>
-                );
-              })}
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveSelectedScope(id)}
+                    aria-label={`Xóa vị trí ${scope.fullPath}`}
+                    className="w-[36px] h-[36px] rounded-[8px] flex items-center justify-center text-[#E7000B] hover:bg-[#FEF2F2] shrink-0 transition-colors cursor-pointer"
+                  >
+                    <Trash2 size={18} aria-hidden="true" />
+                  </button>
+                </div>
+              ))}
             </div>
           )}
         </section>
 
-        {/* SECTION 03B (Góp ý #1.1 — HUMAN_BA_P5_STOCKTAKE_UX_OVERRIDE_V1.0): Live Pre-Create 3-Tab Preview */}
+        {/* SECTION 03B: Live Pre-Create 3-Tab Snapshot Preview (REQ-02: hide redundant 'Vị trí đang xem') */}
         {resolvedSelectedLocations.length > 0 && liveLocationPreview && (
           <StocktakeResultTabsPanel
             mode="CREATE_PREVIEW"
             sectionTitle="Danh sách SKU dự kiến"
-            locations={resolvedSelectedLocations.map(({ id, hierarchy }) => ({
+            hideLocationContext={true}
+            locations={resolvedSelectedLocations.map(({ id, scope }) => ({
               locationId: id,
-              binName: hierarchy.binName,
-              locationPathSnapshot: hierarchy.fullPath,
+              binName: scope.displayName,
+              locationPathSnapshot: scope.fullPath,
             }))}
             viewedLocationId={liveLocationPreview.locationId}
             onChangeViewedLocation={(locId) => {
@@ -411,13 +547,13 @@ export const StocktakeCreateScreen: React.FC<ModuleRouteRendererProps> = ({
             aria-hidden="true"
           />
           <p className="text-[13px] leading-[19px]">
-            Hệ thống sẽ tạo phiếu và lấy Snapshot tồn kho dự kiến trong các vị
-            trí đã chọn
+            Hệ thống sẽ tạo phiếu và chốt Snapshot tồn kho dự kiến trong phạm vi
+            vị trí đã chọn
           </p>
         </div>
       </main>
 
-      {/* R2.4 Global Floating Action Menu — Tạo Phiếu */}
+      {/* R2.4 + Refinement #09 Global Floating Action Menu — Tạo Phiếu + Về danh sách */}
       <GlobalFloatingActionMenu
         actions={[
           {
@@ -428,9 +564,13 @@ export const StocktakeCreateScreen: React.FC<ModuleRouteRendererProps> = ({
             variant: 'primary',
             disabled: !canCreate,
             disabledReason: !canCreate
-              ? 'Vui lòng chọn ít nhất 1 vị trí để tạo phiếu kiểm kê'
+              ? 'Vui lòng chọn phạm vi vị trí để tạo phiếu kiểm kê'
               : undefined,
           },
+          createReturnToListFabAction(
+            () => onNavigate(P5_ROUTE_PATHS.LIST),
+            { id: 'p5-create-return-to-list' }
+          ),
         ]}
         ariaLabel="Thao tác tạo phiếu kiểm kê"
       />

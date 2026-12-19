@@ -1,17 +1,18 @@
-import { Package, Search, SlidersHorizontal, X } from 'lucide-react';
+import { Package } from 'lucide-react';
 import React, { useEffect, useMemo, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import {
+  GlobalListFilterBar,
+  GlobalListStatusTag,
+} from '../../../components/shared/GlobalListFilterBar';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
 import {
   CancelledReceivingAttemptRecord,
   TransferDocument,
   TransferStatus,
 } from '../../../domain/models/transfer';
-import {
-  formatCountTwoDigits,
-  formatDateTimeVi,
-} from '../../transfer-out/services/transferSelectors';
+import { formatDateTimeVi } from '../../transfer-out/services/transferSelectors';
 import { InboundTransferDocumentCard } from '../components/InboundTransferDocumentCard';
 import { InboundTransferFilterSheet } from '../components/InboundTransferFilterSheet';
 import { P2_ROUTE_PATHS } from '../p2Routes';
@@ -104,15 +105,16 @@ export const TransferInboundListScreen: React.FC<ModuleRouteRendererProps> = ({
     onNavigate(P2_ROUTE_PATHS.DETAIL);
   };
 
-  const statusTabs: Array<{
-    key: ReceivingListStatusTab;
-    label: string;
-    count: number;
-  }> = [
-    { key: 'ALL', label: 'Tất cả', count: filtered.allCount },
-    { key: 'IN_TRANSIT', label: 'Đang đi', count: filtered.inTransitCount },
-    { key: 'COMPLETED', label: 'Hoàn thành', count: filtered.completedCount },
-    { key: 'CANCELLED', label: 'Đã hủy', count: filtered.cancelledCount },
+  const statusTags: GlobalListStatusTag[] = [
+    { id: 'ALL', label: 'Tất cả', count: filtered.allCount },
+    { id: 'IN_TRANSIT', label: 'Đang đi', count: filtered.inTransitCount },
+    { id: 'COMPLETED', label: 'Hoàn thành', count: filtered.completedCount },
+    {
+      id: 'CANCELLED',
+      label: 'Đã hủy',
+      count: filtered.cancelledCount,
+      tone: 'danger',
+    },
   ];
 
   const hasAnyWarehouseReceipts = inboundTransfers.length > 0;
@@ -140,79 +142,23 @@ export const TransferInboundListScreen: React.FC<ModuleRouteRendererProps> = ({
         sourceReference={listSourceNodeId}
       />
 
-      {/* Sticky Search + Filter + Status Tabs */}
-      <div className="sticky top-[61px] z-10 bg-white border-b border-[#E5E7EB]">
-        <div className="px-[16px] pt-[12px] pb-[10px] flex items-center gap-[8px]">
-          <div className="relative flex-1 min-w-0">
-            <Search
-              size={18}
-              className="absolute left-[12px] top-1/2 -translate-y-1/2 text-[#6A7282] pointer-events-none"
-            />
-            <input
-              type="text"
-              value={listSearchQuery}
-              onChange={(e) => setListSearchQuery(e.target.value)}
-              placeholder="Tìm kiếm phiếu nhận..."
-              aria-label="Tìm kiếm phiếu nhận"
-              className="w-full h-[42px] pl-[38px] pr-[34px] rounded-[10px] border border-[#D1D5DC] bg-white text-[14px] text-[#101828] placeholder:text-[#99A1AF] focus:outline-none focus:border-[#155DFC]"
-            />
-            {listSearchQuery && (
-              <button
-                type="button"
-                onClick={() => setListSearchQuery('')}
-                aria-label="Xóa từ khóa tìm kiếm"
-                className="absolute right-[8px] top-1/2 -translate-y-1/2 w-[26px] h-[26px] rounded-full flex items-center justify-center text-[#6A7282] hover:bg-[#F3F4F6] cursor-pointer"
-              >
-                <X size={15} />
-              </button>
-            )}
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setFilterSheetOpen(true)}
-            aria-label="Mở bộ lọc phiếu nhận"
-            className={`relative h-[42px] w-[42px] shrink-0 rounded-[10px] border flex items-center justify-center transition-colors cursor-pointer ${
-              filtered.activeFilterCount > 0
-                ? 'border-[#155DFC] bg-[#EFF6FF] text-[#155DFC]'
-                : 'border-[#D1D5DC] bg-white text-[#364153] hover:bg-[#F9FAFB]'
-            }`}
-          >
-            <SlidersHorizontal size={18} />
-            {filtered.activeFilterCount > 0 && (
-              <span className="absolute -top-[5px] -right-[5px] min-w-[18px] h-[18px] px-[4px] rounded-full bg-[#155DFC] text-white text-[10px] font-bold flex items-center justify-center tabular-nums">
-                {filtered.activeFilterCount}
-              </span>
-            )}
-          </button>
-        </div>
-
-        {/* Status Tabs: Tất cả | Đang đi | Hoàn thành | Đã hủy */}
-        <div
-          className="grid grid-cols-4 border-t border-[#F3F4F6]"
-          role="tablist"
-          aria-label="Trạng thái phiếu nhận"
-        >
-          {statusTabs.map((tab) => {
-            const isActive = listStatusTab === tab.key;
-            return (
-              <button
-                key={tab.key}
-                type="button"
-                role="tab"
-                aria-selected={isActive}
-                onClick={() => setListStatusTab(tab.key)}
-                className={`min-h-[44px] px-[2px] py-[10px] text-[12px] font-semibold whitespace-nowrap transition-colors cursor-pointer ${
-                  isActive
-                    ? 'text-[#155DFC] border-b-2 border-[#155DFC]'
-                    : 'text-[#6A7282] border-b-2 border-transparent hover:text-[#364153]'
-                }`}
-              >
-                {tab.label} ({formatCountTwoDigits(tab.count)})
-              </button>
-            );
-          })}
-        </div>
+      {/* Sticky Global Search + Filter + Rounded Status Filter Tags (REQ-03) */}
+      <div className="sticky top-[61px] z-10">
+        <GlobalListFilterBar
+          searchQuery={listSearchQuery}
+          onSearchChange={setListSearchQuery}
+          searchPlaceholder="Tìm kiếm phiếu nhận..."
+          searchAriaLabel="Tìm kiếm phiếu nhận"
+          onOpenFilter={() => setFilterSheetOpen(true)}
+          filterAriaLabel="Mở bộ lọc phiếu nhận"
+          activeFilterCount={filtered.activeFilterCount}
+          statusTags={statusTags}
+          activeStatusId={listStatusTab}
+          onStatusChange={(id) =>
+            setListStatusTab(id as ReceivingListStatusTab)
+          }
+          statusAriaLabel="Trạng thái phiếu nhận"
+        />
       </div>
 
       {/* Main Scrollable List / Empty State */}

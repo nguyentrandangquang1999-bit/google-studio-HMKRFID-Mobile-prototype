@@ -5,7 +5,9 @@ import {
 } from '../../app/RouteRegistry';
 
 export const P3_ROUTE_IDS = {
-  SETUP: 'ROUTE_LOCATIONS_TRANSFER',
+  LIST: 'ROUTE_LOCATIONS_TRANSFER',
+  SETUP: 'ROUTE_P3_SETUP',
+  DETAIL: 'ROUTE_P3_DETAIL',
   QR_SCANNER: 'ROUTE_P3_QR_SCANNER',
   EPC_SCANNER: 'ROUTE_P3_EPC_SCANNER',
   RESULTS: 'ROUTE_P3_RESULTS',
@@ -13,7 +15,9 @@ export const P3_ROUTE_IDS = {
 } as const;
 
 export const P3_ROUTE_PATHS = {
-  SETUP: '/locations/transfer',
+  LIST: '/locations/transfer',
+  SETUP: '/locations/transfer/create',
+  DETAIL: '/locations/transfer/detail',
   QR_SCANNER: '/locations/transfer/qr-scanner',
   EPC_SCANNER: '/locations/transfer/epc-scanner',
   RESULTS: '/locations/transfer/results',
@@ -22,6 +26,26 @@ export const P3_ROUTE_PATHS = {
 
 export const P3_EXTENDED_ROUTE_DEFINITIONS: readonly ExtendedModuleRouteDefinition[] =
   [
+    {
+      routeId: P3_ROUTE_IDS.SETUP,
+      path: P3_ROUTE_PATHS.SETUP,
+      title: 'Tạo Phiếu Chuyển Vị Trí',
+      moduleId: 'P3',
+      parentPath: P3_ROUTE_PATHS.LIST,
+      warehouseRequired: true,
+      screenKind: 'MODULE_CUSTOM',
+      sourceNodeId: '2458:3020',
+    },
+    {
+      routeId: P3_ROUTE_IDS.DETAIL,
+      path: P3_ROUTE_PATHS.DETAIL,
+      title: 'Chi Tiết Chuyển Vị Trí',
+      moduleId: 'P3',
+      parentPath: P3_ROUTE_PATHS.LIST,
+      warehouseRequired: true,
+      screenKind: 'MODULE_CUSTOM',
+      sourceNodeId: 'REFINEMENT_13_P3_DETAIL',
+    },
     {
       routeId: P3_ROUTE_IDS.QR_SCANNER,
       path: P3_ROUTE_PATHS.QR_SCANNER,

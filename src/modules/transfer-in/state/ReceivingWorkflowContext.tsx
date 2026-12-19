@@ -42,6 +42,7 @@ import {
   ReceivingListStatusTab,
   ReceivingResultTabKey,
 } from '../services/receivingSelectors';
+import { ReceivingPostSaveNavigationTarget } from '../services/receivingPostSaveOrchestrator';
 import {
   CancelReceivingDraftResult,
   cancelTransferReceivingDraft,
@@ -57,7 +58,7 @@ import {
 export interface ReceivingEpcDetailSelection {
   transferId: string;
   skuKey: string;
-  mode: 'VALID' | 'INVALID';
+  mode: 'EXPECTED' | 'VALID' | 'INVALID';
   readOnly: boolean;
 }
 
@@ -121,6 +122,14 @@ export interface ReceivingWorkflowContextValue {
 
   toastMessage: string | null;
   showToast: (msg: string) => void;
+  clearToast: () => void;
+
+  /** Last persisted P2 receiving document target preserved across post-persistence navigation failure recovery (REQ-02). */
+  lastPersistedNavigationTarget: ReceivingPostSaveNavigationTarget | null;
+  setLastPersistedNavigationTarget: (
+    target: ReceivingPostSaveNavigationTarget | null
+  ) => void;
+  clearLastPersistedNavigationTarget: () => void;
 
   openReceipt: (transferId: string) => boolean;
   openCancelledAttempt: (attempt: CancelledReceivingAttemptRecord) => void;
@@ -246,7 +255,21 @@ export const ReceivingWorkflowProvider: React.FC<{
   );
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [lastPersistedNavigationTarget, setLastPersistedNavigationTarget] =
+    useState<ReceivingPostSaveNavigationTarget | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearToast = useCallback(() => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToastMessage(null);
+  }, []);
+
+  const clearLastPersistedNavigationTarget = useCallback(() => {
+    setLastPersistedNavigationTarget(null);
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -255,7 +278,7 @@ export const ReceivingWorkflowProvider: React.FC<{
     }
     toastTimerRef.current = setTimeout(() => {
       setToastMessage(null);
-    }, 3200);
+    }, 3600);
   }, []);
 
   useEffect(() => {
@@ -331,6 +354,7 @@ export const ReceivingWorkflowProvider: React.FC<{
     setRecoverySavedAt(null);
     setRecoverySaveError(null);
     setPendingRecovery(null);
+    setLastPersistedNavigationTarget(null);
   }, [activeWarehouseId]);
 
   const persistWorkingReceiptRecovery = useCallback(
@@ -457,6 +481,7 @@ export const ReceivingWorkflowProvider: React.FC<{
       setEpcDetailSelection(null);
       setHasPendingScanAttemptState(false);
       setPendingCompletionSuccess(null);
+      setLastPersistedNavigationTarget(null);
 
       if (doc.status === TransferStatus.COMPLETED) {
         setWorkingReceipt(null);
@@ -511,13 +536,12 @@ export const ReceivingWorkflowProvider: React.FC<{
         isDirty: false,
       });
 
-      // Default tab on open: INVALID if unresolved errors exist, VALID if all expected received, else UNSCANNED
+      // Default tab on open: INVALID if unresolved errors exist, VALID if any valid EPC has been scanned, else UNSCANNED
       if (restoredInvalid.length > 0) {
         setActiveResultTab('INVALID');
       } else if (
         doc.goodsType === TransferGoodsType.RFID &&
-        restoredValid.length >= doc.handoff.dispatchedEpcs.length &&
-        doc.handoff.dispatchedEpcs.length > 0
+        (restoredValid.length > 0 || restoredUnexpected.length > 0)
       ) {
         setActiveResultTab('VALID');
       } else {
@@ -596,6 +620,7 @@ export const ReceivingWorkflowProvider: React.FC<{
     setEpcDetailSelection(null);
     setHasPendingScanAttemptState(false);
     setPendingCompletionSuccess(null);
+    setLastPersistedNavigationTarget(null);
   }, [workingReceipt, activeWarehouseId, activeActor.actorId]);
 
   const dismissCompletionSuccess = useCallback(() => {
@@ -648,20 +673,59 @@ export const ReceivingWorkflowProvider: React.FC<{
         };
       }
 
-      hasDirtyReceiptRef.current = true;
-      hasPendingScanAttemptRef.current = false;
-      setWorkingReceipt((prev) =>
-        prev
-          ? {
-              ...prev,
-              recordedValidEpcs: commitRes.recordedValidEpcs,
-              recordedUnexpectedEligibleEpcs:
-                commitRes.recordedUnexpectedEligibleEpcs,
-              recordedInvalidEpcs: commitRes.recordedInvalidEpcs,
-              isDirty: true,
-            }
-          : null
-      );
+      const autoSaveRes = saveRfidReceiptProgress(mockDomainRepository, {
+        transferId: workingReceipt.transferId,
+        activeWarehouseId,
+        recordedValidEpcs: commitRes.recordedValidEpcs,
+        recordedUnexpectedEligibleEpcs:
+          commitRes.recordedUnexpectedEligibleEpcs,
+        recordedInvalidEpcs: commitRes.recordedInvalidEpcs,
+        actor: activeActor,
+      });
+
+      if (autoSaveRes.success && autoSaveRes.document) {
+        clearRecoveryCheckpoint({
+          actorId: activeActor.actorId,
+          warehouseId: activeWarehouseId,
+          moduleId: 'P2',
+          documentId: workingReceipt.transferId,
+          workingSessionId: workingReceipt.operationId,
+        });
+        setRecoverySavedAt(null);
+        setRecoverySaveError(null);
+        setPendingRecovery(null);
+        hasDirtyReceiptRef.current = false;
+        hasPendingScanAttemptRef.current = false;
+        setSelectedTransferId(autoSaveRes.document.id);
+        setWorkingReceipt((prev) =>
+          prev
+            ? {
+                ...prev,
+                recordedValidEpcs: commitRes.recordedValidEpcs,
+                recordedUnexpectedEligibleEpcs:
+                  commitRes.recordedUnexpectedEligibleEpcs,
+                recordedInvalidEpcs: commitRes.recordedInvalidEpcs,
+                baseUpdatedAt: autoSaveRes.document!.updatedAt,
+                isDirty: false,
+              }
+            : null
+        );
+      } else {
+        hasDirtyReceiptRef.current = true;
+        hasPendingScanAttemptRef.current = false;
+        setWorkingReceipt((prev) =>
+          prev
+            ? {
+                ...prev,
+                recordedValidEpcs: commitRes.recordedValidEpcs,
+                recordedUnexpectedEligibleEpcs:
+                  commitRes.recordedUnexpectedEligibleEpcs,
+                recordedInvalidEpcs: commitRes.recordedInvalidEpcs,
+                isDirty: true,
+              }
+            : null
+        );
+      }
       setHasPendingScanAttemptState(false);
 
       if (commitRes.autoFixedUnexpectedCount > 0) {
@@ -673,7 +737,10 @@ export const ReceivingWorkflowProvider: React.FC<{
       // Select the most informative result tab after recording
       if (commitRes.recordedInvalidEpcs.length > 0) {
         setActiveResultTab('INVALID');
-      } else if (commitRes.recordedValidEpcs.length > 0) {
+      } else if (
+        commitRes.recordedValidEpcs.length > 0 ||
+        commitRes.recordedUnexpectedEligibleEpcs.length > 0
+      ) {
         setActiveResultTab('VALID');
       } else {
         setActiveResultTab('UNSCANNED');
@@ -692,21 +759,61 @@ export const ReceivingWorkflowProvider: React.FC<{
     [workingReceipt, activeWarehouseId, activeActor, showToast]
   );
 
-  const removeInvalidEpcs = useCallback((epcCodes: string[]) => {
-    const removalSet = new Set(epcCodes.map((c) => c.trim().toUpperCase()));
-    hasDirtyReceiptRef.current = true;
-    setWorkingReceipt((prev) => {
-      if (!prev) return null;
-      const nextInvalid = prev.recordedInvalidEpcs.filter(
+  const removeInvalidEpcs = useCallback(
+    (epcCodes: string[]) => {
+      if (!workingReceipt || epcCodes.length === 0) return;
+      const hadInvalid = workingReceipt.recordedInvalidEpcs.length > 0;
+      const removalSet = new Set(epcCodes.map((c) => c.trim().toUpperCase()));
+      const nextInvalid = workingReceipt.recordedInvalidEpcs.filter(
         (e) => !removalSet.has(e.epcCode.trim().toUpperCase())
       );
-      return {
-        ...prev,
-        recordedInvalidEpcs: nextInvalid,
-        isDirty: true,
-      };
-    });
-  }, []);
+      const clearedAllInvalid = hadInvalid && nextInvalid.length === 0;
+
+      if (activeWarehouseId) {
+        const syncRes = saveRfidReceiptProgress(mockDomainRepository, {
+          transferId: workingReceipt.transferId,
+          activeWarehouseId,
+          recordedValidEpcs: workingReceipt.recordedValidEpcs,
+          recordedUnexpectedEligibleEpcs:
+            workingReceipt.recordedUnexpectedEligibleEpcs,
+          recordedInvalidEpcs: nextInvalid,
+          actor: activeActor,
+        });
+        if (syncRes.success && syncRes.document) {
+          hasDirtyReceiptRef.current = false;
+          setWorkingReceipt((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  recordedInvalidEpcs: nextInvalid,
+                  baseUpdatedAt: syncRes.document!.updatedAt,
+                  isDirty: false,
+                }
+              : null
+          );
+          if (clearedAllInvalid) {
+            setActiveResultTab('VALID');
+          }
+          return;
+        }
+      }
+
+      hasDirtyReceiptRef.current = true;
+      setWorkingReceipt((prev) =>
+        prev
+          ? {
+              ...prev,
+              recordedInvalidEpcs: nextInvalid,
+              isDirty: true,
+            }
+          : null
+      );
+      if (clearedAllInvalid) {
+        setActiveResultTab('VALID');
+      }
+    },
+    [workingReceipt, activeWarehouseId, activeActor]
+  );
 
   const removeValidEpcs = useCallback(
     (epcCodes: string[]): number => {
@@ -717,6 +824,32 @@ export const ReceivingWorkflowProvider: React.FC<{
           epcCodes
         );
       if (removedCount > 0) {
+        if (activeWarehouseId) {
+          const syncRes = saveRfidReceiptProgress(mockDomainRepository, {
+            transferId: workingReceipt.transferId,
+            activeWarehouseId,
+            recordedValidEpcs: nextValidEpcs,
+            recordedUnexpectedEligibleEpcs:
+              workingReceipt.recordedUnexpectedEligibleEpcs,
+            recordedInvalidEpcs: workingReceipt.recordedInvalidEpcs,
+            actor: activeActor,
+          });
+          if (syncRes.success && syncRes.document) {
+            hasDirtyReceiptRef.current = false;
+            setWorkingReceipt((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    recordedValidEpcs: nextValidEpcs,
+                    baseUpdatedAt: syncRes.document!.updatedAt,
+                    isDirty: false,
+                  }
+                : null
+            );
+            return removedCount;
+          }
+        }
+
         hasDirtyReceiptRef.current = true;
         setWorkingReceipt((prev) =>
           prev
@@ -730,7 +863,7 @@ export const ReceivingWorkflowProvider: React.FC<{
       }
       return removedCount;
     },
-    [workingReceipt]
+    [workingReceipt, activeWarehouseId, activeActor]
   );
 
   const setNonRfidQuantityInput = useCallback(
@@ -787,7 +920,7 @@ export const ReceivingWorkflowProvider: React.FC<{
         actor: activeActor,
       });
 
-      if (result.success) {
+      if (result.success && result.document) {
         clearRecoveryCheckpoint({
           actorId: activeActor.actorId,
           warehouseId: activeWarehouseId,
@@ -798,11 +931,19 @@ export const ReceivingWorkflowProvider: React.FC<{
         setRecoverySavedAt(null);
         setRecoverySaveError(null);
         setPendingRecovery(null);
-        // Synchronously clear live guard refs BEFORE caller invokes onNavigate(LIST) (P2-F02)
+        // Synchronously clear live guard refs and keep bound to persisted Draft Detail (REQ-02)
         hasDirtyReceiptRef.current = false;
         hasPendingScanAttemptRef.current = false;
-        setWorkingReceipt(null);
-        setSelectedTransferId(null);
+        setSelectedTransferId(result.document.id);
+        setWorkingReceipt((prev) =>
+          prev
+            ? {
+                ...prev,
+                baseUpdatedAt: result.document!.updatedAt,
+                isDirty: false,
+              }
+            : null
+        );
         setEpcDetailSelection(null);
         setHasPendingScanAttemptState(false);
         setPendingNavigationGuard(null);
@@ -852,6 +993,7 @@ export const ReceivingWorkflowProvider: React.FC<{
         setPendingRecovery(null);
         hasDirtyReceiptRef.current = false;
         hasPendingScanAttemptRef.current = false;
+        setSelectedTransferId(result.document.id);
         setWorkingReceipt((prev) =>
           prev
             ? {
@@ -993,28 +1135,16 @@ export const ReceivingWorkflowProvider: React.FC<{
           setPendingRecovery(null);
           hasDirtyReceiptRef.current = false;
           hasPendingScanAttemptRef.current = false;
-          const snap = mockDomainRepository.getSnapshot();
-          const srcName =
-            snap.warehouses.find(
-              (w) => w.id === result.document!.sourceWarehouseId
-            )?.name ?? result.document.sourceWarehouseId;
-          const dstName =
-            snap.warehouses.find(
-              (w) => w.id === result.document!.destinationWarehouseId
-            )?.name ?? result.document.destinationWarehouseId;
-
+          // Phase 08 Refinement #10 (REQ-02): Keep selectedTransferId bound to the persisted
+          // COMPLETED receiving document so ReceivingDetailScreen transitions directly to
+          // READ_ONLY_DETAIL (never blank host or forced list redirect).
+          setSelectedTransferId(result.document.id);
           setWorkingReceipt(null);
           setEpcDetailSelection(null);
           setHasPendingScanAttemptState(false);
           setPendingNavigationGuard(null);
-          setPendingCompletionSuccess({
-            transferId: result.document.id,
-            documentCode: result.document.documentCode,
-            receiptCode: getReceiptCodeForTransfer(result.document),
-            goodsType: result.document.goodsType,
-            sourceWarehouseName: srcName,
-            destinationWarehouseName: dstName,
-          });
+          setPendingCompletionSuccess(null);
+          setActiveResultTab('VALID');
         } else if (
           result.refreshedValidEpcs ||
           result.refreshedUnexpectedEligibleEpcs ||
@@ -1099,27 +1229,15 @@ export const ReceivingWorkflowProvider: React.FC<{
         setPendingRecovery(null);
         hasDirtyReceiptRef.current = false;
         hasPendingScanAttemptRef.current = false;
-        const snap = mockDomainRepository.getSnapshot();
-        const srcName =
-          snap.warehouses.find((w) => w.id === result.document!.sourceWarehouseId)
-            ?.name ?? result.document.sourceWarehouseId;
-        const dstName =
-          snap.warehouses.find(
-            (w) => w.id === result.document!.destinationWarehouseId
-          )?.name ?? result.document.destinationWarehouseId;
-
+        // Phase 08 Refinement #10 (REQ-02): Keep selectedTransferId bound to the persisted
+        // COMPLETED Non-RFID receiving document so ReceivingDetailScreen transitions directly to
+        // READ_ONLY_DETAIL.
+        setSelectedTransferId(result.document.id);
         setWorkingReceipt(null);
         setEpcDetailSelection(null);
         setHasPendingScanAttemptState(false);
         setPendingNavigationGuard(null);
-        setPendingCompletionSuccess({
-          transferId: result.document.id,
-          documentCode: result.document.documentCode,
-          receiptCode: getReceiptCodeForTransfer(result.document),
-          goodsType: result.document.goodsType,
-          sourceWarehouseName: srcName,
-          destinationWarehouseName: dstName,
-        });
+        setPendingCompletionSuccess(null);
       }
 
       return result;
@@ -1219,6 +1337,10 @@ export const ReceivingWorkflowProvider: React.FC<{
       clearPendingNavigationGuard,
       toastMessage,
       showToast,
+      clearToast,
+      lastPersistedNavigationTarget,
+      setLastPersistedNavigationTarget,
+      clearLastPersistedNavigationTarget,
       openReceipt,
       openCancelledAttempt,
       clearCancelledAttempt,
@@ -1267,6 +1389,9 @@ export const ReceivingWorkflowProvider: React.FC<{
       clearPendingNavigationGuard,
       toastMessage,
       showToast,
+      clearToast,
+      lastPersistedNavigationTarget,
+      clearLastPersistedNavigationTarget,
       openReceipt,
       openCancelledAttempt,
       clearCancelledAttempt,

@@ -29,8 +29,17 @@ import {
   GlobalFloatingActionItem,
   GlobalFloatingActionMenu,
 } from '../../../components/shared/GlobalFloatingActionMenu';
+import { InvalidEpcStatusContextRow } from '../../../components/shared/InvalidEpcStatusContextRow';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import {
+  createReturnToListFabAction,
+  ReturnToListGuardDialog,
+} from '../../../components/shared/ReturnToListControls';
 import { computeCanonicalSelectionSignature } from '../../../domain/models/documentCancellation';
+import {
+  evaluateReturnToListGuard,
+  ReturnToListDecisionMode,
+} from '../../../services/navigation/returnToListPolicy';
 import {
   isStocktakeReadOnly,
   StocktakeCorrectionIntent,
@@ -51,6 +60,7 @@ import {
   getAvailableEpcSortOptions,
   processEpcListPresentation,
 } from '../../../services/utils/epcSortFilterUtils';
+import { resolveInvalidEpcStatusMeta } from '../../../services/utils/invalidEpcStatusUtils';
 import { P5_ROUTE_PATHS } from '../p5Routes';
 import { revalidateLocationAnalysisAgainstCurrentDomain } from '../services/stocktakeDiscrepancyAnalyzer';
 import { reconcileDocumentAcrossLocations } from '../services/stocktakeReconciliationService';
@@ -217,6 +227,7 @@ export const StocktakeEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
     removeWorkingInvalidEpcs,
     removeWorkingValidEpcs,
     removeConfirmedLocationValidEpcs,
+    discardWorkingAnalysis,
     showToast,
   } = useStocktake();
 
@@ -355,6 +366,12 @@ export const StocktakeEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
       locBreakdown.matchedGroups.find(
         (g) => g.skuKey === epcDetailTarget.skuKey
       ) ??
+      locBreakdown.shortageGroups?.find(
+        (g) => g.skuKey === epcDetailTarget.skuKey
+      ) ??
+      locBreakdown.excessGroups?.find(
+        (g) => g.skuKey === epcDetailTarget.skuKey
+      ) ??
       locBreakdown.discrepancyGroups.find(
         (g) => g.skuKey === epcDetailTarget.skuKey
       ) ??
@@ -449,11 +466,60 @@ export const StocktakeEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
   const [bulkDeleteConfirmOpen, setBulkDeleteConfirmOpen] = useState(false);
   const [bulkValidRemoveConfirmOpen, setBulkValidRemoveConfirmOpen] =
     useState(false);
+  const [singleValidRemoveCode, setSingleValidRemoveCode] = useState<
+    string | null
+  >(null);
+  const [returnGuardMode, setReturnGuardMode] =
+    useState<ReturnToListDecisionMode | null>(null);
   const [qrModalOpen, setQrModalOpen] = useState(false);
   const [sortFilterSheetOpen, setSortFilterSheetOpen] = useState(false);
   const [activeComparisonTab, setActiveComparisonTab] =
     useState<StocktakeComparisonTabKey>('EXPECTED');
   const { feedback, showFeedback } = useEpcFeedbackToast();
+
+  const handleRequestReturnToList = () => {
+    const isReadOnlyOrigin =
+      !epcDetailTarget ||
+      epcDetailTarget.origin === 'SUMMARY' ||
+      epcDetailTarget.origin === 'CREATE_PREVIEW' ||
+      resolvedContext.isFinalized ||
+      activeDocument?.status !== StocktakeStatus.DRAFT;
+
+    if (isReadOnlyOrigin) {
+      closeEpcDetail();
+      onNavigate(P5_ROUTE_PATHS.LIST);
+      return;
+    }
+
+    const decision =
+      epcDetailTarget.origin === 'RESULTS'
+        ? evaluateReturnToListGuard({
+            isNewWorkingSession: true,
+            hasWorkingEntries: true,
+          })
+        : evaluateReturnToListGuard({
+            isDraft: true,
+            isPersistedDraft: true,
+            isDirty: false,
+            isReadOnly: false,
+          });
+
+    if (decision.mode === 'DIRECT') {
+      closeEpcDetail();
+      onNavigate(P5_ROUTE_PATHS.LIST);
+      return;
+    }
+    setReturnGuardMode(decision.mode);
+  };
+
+  const handleConfirmReturnToList = () => {
+    setReturnGuardMode(null);
+    if (epcDetailTarget?.origin === 'RESULTS') {
+      discardWorkingAnalysis();
+    }
+    closeEpcDetail();
+    onNavigate(P5_ROUTE_PATHS.LIST);
+  };
 
   const scopeKey = buildPresentationScopeKey({
     moduleId: 'P5',
@@ -516,7 +582,7 @@ export const StocktakeEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
   if (!epcDetailTarget || (!resolvedGroup && !isInvalidResolutionView)) {
     return (
       <MobileAppShell screenId="P5_EPC_DETAIL" sourceNodeId="2459:854">
-        <div className="min-h-screen bg-[#F5F5F5] flex flex-col">
+        <div className="min-h-screen bg-[#F9FAFB] flex flex-col">
           <header className="sticky top-0 z-10 bg-white border-b border-[#E5E5E5] px-[16px] h-[56px] flex items-center gap-[12px]">
             <button
               type="button"
@@ -634,7 +700,7 @@ export const StocktakeEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
         screenId="P5_EPC_DETAIL_INVALID"
         sourceNodeId={invalidCount === 0 ? '2459:1451' : '2459:1409'}
       >
-        <div className="min-h-screen bg-[#F5F5F5] flex flex-col">
+        <div className="min-h-screen bg-[#F9FAFB] flex flex-col">
           {/* Header */}
           <header className="sticky top-0 z-10 bg-white border-b border-[#E5E5E5] px-[16px] py-[10px] flex items-center gap-[12px]">
             <button
@@ -789,8 +855,27 @@ export const StocktakeEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
                                 {epc.epcCode}
                               </p>
                             </div>
-                            <p className="mt-[4px] text-[12px] leading-[17px] text-[#C10007]">
-                              Lý do: {epc.reason ?? 'EPC không hợp lệ'}
+                            {(() => {
+                              const statusMeta = resolveInvalidEpcStatusMeta(
+                                dataset,
+                                epc.epcCode
+                              );
+                              return (
+                                <InvalidEpcStatusContextRow
+                                  statusLabel={statusMeta.statusLabel}
+                                  contextLabel={statusMeta.contextLabel}
+                                />
+                              );
+                            })()}
+                            <p className="mt-[6px] text-[12px] font-medium leading-[17px] text-[#C10007] flex items-start gap-[4px] break-words">
+                              <AlertTriangle
+                                size={14}
+                                className="shrink-0 mt-[1px]"
+                                aria-hidden="true"
+                              />
+                              <span>
+                                Lý do: {epc.reason ?? 'EPC không hợp lệ'}
+                              </span>
                             </p>
                           </div>
                           <div className="flex items-center gap-[4px] shrink-0">
@@ -836,9 +921,17 @@ export const StocktakeEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
                 icon: <X size={17} aria-hidden="true" />,
                 onClick: handleClose,
               },
+              createReturnToListFabAction(handleRequestReturnToList, {
+                id: 'p5-epc-invalid-return-to-list',
+              }),
             ]}
             selectionBadgeCount={selectedVisibleCount}
-            hidden={bulkDeleteConfirmOpen || qrModalOpen || sortFilterSheetOpen}
+            hidden={
+              bulkDeleteConfirmOpen ||
+              qrModalOpen ||
+              sortFilterSheetOpen ||
+              returnGuardMode !== null
+            }
           />
         </div>
 
@@ -857,6 +950,14 @@ export const StocktakeEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
           selectedCount={selectedVisibleCount}
           onCancel={() => setBulkDeleteConfirmOpen(false)}
           onConfirm={handleConfirmBulkDelete}
+        />
+
+        <ReturnToListGuardDialog
+          mode={returnGuardMode}
+          titleOverride="Rời kết quả quét chưa xác nhận?"
+          descriptionOverride="Kết quả quét của vị trí này chưa được xác nhận vào phiếu kiểm kê. Bạn muốn ở lại hay bỏ kết quả chưa xác nhận và về danh sách phiếu kiểm kê?"
+          onStay={() => setReturnGuardMode(null)}
+          onConfirmReturn={handleConfirmReturnToList}
         />
       </MobileAppShell>
     );
@@ -881,7 +982,7 @@ export const StocktakeEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
   const comparisonDescriptor: EpcSortableDescriptor<StocktakeComparisonEpcRow> = {
     getId: (row) => row.rowKey,
     getEpcCode: (row) => row.epcCode,
-    getLifecycleState: (row) => row.statusBadgeLabel,
+    getLifecycleState: (row) => row.statusBadgeLabel ?? undefined,
   };
   const comparisonPresentation = processEpcListPresentation({
     items: activeDescriptor.items,
@@ -987,6 +1088,50 @@ export const StocktakeEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
     showFeedback('success', res.message);
   };
 
+  const handleConfirmSingleValidRemove = () => {
+    const code = singleValidRemoveCode;
+    setSingleValidRemoveCode(null);
+    if (!code) return;
+
+    if (epcDetailTarget.origin === 'RESULTS') {
+      const res = removeWorkingValidEpcs([code]);
+      setSelectedValidIds((prev) => {
+        const next = new Set(prev);
+        next.delete(code);
+        return next;
+      });
+      if (res.removedCount > 0) {
+        showFeedback(
+          'success',
+          'Đã xóa EPC hợp lệ khỏi kết quả kiểm kê hiện tại.'
+        );
+      }
+      return;
+    }
+
+    const sig = computeCanonicalSelectionSignature([code.trim().toUpperCase()]);
+    const res = removeConfirmedLocationValidEpcs(
+      epcDetailTarget.locationId,
+      [code],
+      sig
+    );
+    setSelectedValidIds((prev) => {
+      const next = new Set(prev);
+      next.delete(code);
+      return next;
+    });
+    if (!res.success) {
+      showFeedback('error', res.message);
+      return;
+    }
+    if (res.revertedToNotScanned) {
+      showToast(res.message);
+      handleClose();
+      return;
+    }
+    showFeedback('success', res.message);
+  };
+
   const siblingTabMatch = hasSearch && filteredRows.length === 0
     ? findSiblingTabEpcMatch(
         searchQuery,
@@ -1009,7 +1154,7 @@ export const StocktakeEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
       sourceNodeId={cardStyle.sourceNodeId}
     >
       <div
-        className="min-h-screen bg-[#F5F5F5] flex flex-col"
+        className="min-h-screen bg-[#F9FAFB] flex flex-col"
         data-ux-override="HUMAN_BA_P5_STOCKTAKE_UX_OVERRIDE_V1.0"
       >
         {/* Top Header */}
@@ -1271,26 +1416,44 @@ export const StocktakeEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
                                 {row.epcCode}
                               </p>
                             </div>
-                            <EpcCopyButton
-                              epcCode={row.epcCode}
-                              onCopyFeedback={showFeedback}
-                            />
+                            <div className="flex items-center gap-[4px] shrink-0">
+                              <EpcCopyButton
+                                epcCode={row.epcCode}
+                                onCopyFeedback={showFeedback}
+                              />
+                              {canBulkRemoveValidEpcs && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setSingleValidRemoveCode(row.epcCode)
+                                  }
+                                  aria-label={`Xóa EPC hợp lệ ${row.epcCode}`}
+                                  className="w-[34px] h-[34px] rounded-[8px] text-[#E7000B] hover:bg-[#FEF2F2] active:bg-[#FEE2E2] flex items-center justify-center shrink-0 cursor-pointer"
+                                >
+                                  <Trash2 size={16} aria-hidden="true" />
+                                </button>
+                              )}
+                            </div>
                           </div>
 
-                          <div className="flex flex-wrap items-center gap-[6px]">
-                            <span
-                              className={`inline-flex items-center px-[8px] py-[2px] rounded-[6px] text-[11px] font-semibold ${getComparisonStatusBadgeClasses(
-                                row.statusBadgeTone
-                              )}`}
-                            >
-                              {row.statusBadgeLabel}
-                            </span>
-                            {row.secondaryMeta && (
-                              <span className="text-[11px] text-[#525252] break-words">
-                                {row.secondaryMeta}
-                              </span>
-                            )}
-                          </div>
+                          {(row.statusBadgeLabel || row.secondaryMeta) && (
+                            <div className="flex flex-wrap items-center gap-[6px]">
+                              {row.statusBadgeLabel && (
+                                <span
+                                  className={`inline-flex items-center px-[8px] py-[2px] rounded-[6px] text-[11px] font-semibold ${getComparisonStatusBadgeClasses(
+                                    row.statusBadgeTone
+                                  )}`}
+                                >
+                                  {row.statusBadgeLabel}
+                                </span>
+                              )}
+                              {row.secondaryMeta && (
+                                <span className="text-[11px] text-[#525252] break-words">
+                                  {row.secondaryMeta}
+                                </span>
+                              )}
+                            </div>
+                          )}
 
                           {row.detailNote && (
                             <p
@@ -1335,11 +1498,20 @@ export const StocktakeEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
               icon: <X size={17} aria-hidden="true" />,
               onClick: handleClose,
             },
+            createReturnToListFabAction(handleRequestReturnToList, {
+              id: 'p5-epc-comparison-return-to-list',
+            }),
           ]}
           selectionBadgeCount={
             canBulkRemoveValidEpcs ? selectedValidVisibleCount : 0
           }
-          hidden={qrModalOpen || bulkValidRemoveConfirmOpen || sortFilterSheetOpen}
+          hidden={
+            qrModalOpen ||
+            bulkValidRemoveConfirmOpen ||
+            singleValidRemoveCode !== null ||
+            sortFilterSheetOpen ||
+            returnGuardMode !== null
+          }
         />
 
         <EpcSortFilterSheet
@@ -1359,6 +1531,32 @@ export const StocktakeEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
           subNote="Hệ thống sẽ giữ nguyên Snapshot dự kiến và tính lại chênh lệch (Thiếu/Dư). Không xóa EPC khỏi dữ liệu gốc và không đánh dấu Mất EPC."
           onCancel={() => setBulkValidRemoveConfirmOpen(false)}
           onConfirm={handleConfirmValidBulkRemove}
+        />
+
+        <EpcValidBulkRemoveConfirmationDialog
+          open={singleValidRemoveCode !== null}
+          selectedCount={1}
+          title="Xóa EPC hợp lệ?"
+          bodyText={`Bạn có chắc muốn xóa EPC ${singleValidRemoveCode ?? ''} khỏi kết quả kiểm kê hiện tại không?`}
+          subNote="Hệ thống sẽ giữ nguyên Snapshot dự kiến và tính lại chênh lệch (Thiếu/Dư). Bạn có thể quét lại EPC này nếu cần."
+          onCancel={() => setSingleValidRemoveCode(null)}
+          onConfirm={handleConfirmSingleValidRemove}
+        />
+
+        <ReturnToListGuardDialog
+          mode={returnGuardMode}
+          titleOverride={
+            epcDetailTarget.origin === 'RESULTS'
+              ? 'Rời kết quả quét chưa xác nhận?'
+              : undefined
+          }
+          descriptionOverride={
+            epcDetailTarget.origin === 'RESULTS'
+              ? 'Kết quả quét của vị trí này chưa được xác nhận vào phiếu kiểm kê. Bạn muốn ở lại hay bỏ kết quả chưa xác nhận và về danh sách phiếu kiểm kê?'
+              : undefined
+          }
+          onStay={() => setReturnGuardMode(null)}
+          onConfirmReturn={handleConfirmReturnToList}
         />
       </div>
     </MobileAppShell>

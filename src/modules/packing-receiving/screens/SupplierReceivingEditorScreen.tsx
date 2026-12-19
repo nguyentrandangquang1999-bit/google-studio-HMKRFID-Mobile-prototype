@@ -17,15 +17,15 @@
 
 import {
   AlertTriangle,
-  ArrowLeft,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   ChevronUp,
   Edit3,
-  ListChecks,
   Radio,
   Save,
+  Scan,
+  Tag,
   XCircle,
 } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
@@ -38,6 +38,8 @@ import {
 import {
   DraftCancellationConfirmationDialog,
   EpcSearchEmptyState,
+  EpcSelectionCheckbox,
+  EpcSequenceBadge,
 } from '../../../components/shared/EpcListStandardControls';
 import {
   SkuListSearchFilterBar,
@@ -48,7 +50,21 @@ import {
   GlobalFloatingActionItem,
   GlobalFloatingActionMenu,
 } from '../../../components/shared/GlobalFloatingActionMenu';
+import {
+  BulkInvalidEpcRemovalDialog,
+  InvalidSkuBulkSelectionBar,
+} from '../../../components/shared/InvalidSkuBulkRemovalControls';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import {
+  createReturnToListFabAction,
+  ReturnToListGuardDialog,
+} from '../../../components/shared/ReturnToListControls';
+import {
+  evaluateReturnToListGuard,
+  resolveModuleReturnDestination,
+  ReturnToListGuardDecisionKind,
+} from '../../../services/navigation/returnToListPolicy';
+import { formatEpcSequenceNumber } from '../../../services/utils/epcListUtils';
 import {
   buildPresentationScopeKey,
   processSkuListPresentation,
@@ -57,6 +73,11 @@ import {
   SkuSortKey,
 } from '../../../services/utils/epcSortFilterUtils';
 import {
+  formatInvalidSkuRemovalSuccessToast,
+  InvalidSkuGroupDescriptor,
+  useInvalidSkuBulkSelection,
+} from '../../../services/utils/invalidSkuBulkRemovalUtils';
+import {
   getPackingListStatusLabel,
   isPackingListDocument,
   SupplierReceivingLine,
@@ -64,7 +85,9 @@ import {
   SupplierReceivingType,
 } from '../../../domain/models/packingReceiving';
 import { useActorPermission } from '../../../state/auth/ActorPermissionContext';
+import { formatPackingListCreatedAt } from '../components/PackingListCard';
 import {
+  PackingListStatusBadge,
   SupplierReceivingStatusBadge,
   SupplierReceivingTypeBadge,
 } from '../components/PackingReceivingBadges';
@@ -84,7 +107,6 @@ import {
   getUnresolvedInvalidCount,
   getWorkingReceiptTotalUnits,
   NonRfidReceivingSkuTab,
-  RfidReceivingSkuTab,
 } from '../services/packingListReadModel';
 import {
   evaluateReceivingCompletionEligibility,
@@ -104,12 +126,17 @@ export const SupplierReceivingEditorScreen: React.FC<
     dataset,
     receivingDocuments,
     workingReceipt,
+    workingReceiptDirty,
     isWorkingReceiptPersistedDraft,
     receiptEntryOrigin,
     selectPackingList,
     setPlDetailBackOrigin,
     selectActiveReceiptLine,
+    resolveInvalidObservationsAcrossLines,
+    editorRfidTab: rfidTab,
+    setEditorRfidTab: setRfidTab,
     saveCurrentDraft,
+    discardWorkingEdits,
     cancelCurrentDraftReceipt,
     completeCurrentReceipt,
     showToast,
@@ -123,7 +150,6 @@ export const SupplierReceivingEditorScreen: React.FC<
     retrySaveRecovery,
   } = usePackingReceiving();
 
-  const [rfidTab, setRfidTab] = useState<RfidReceivingSkuTab>('UNSCANNED');
   const [nonRfidTab, setNonRfidTab] =
     useState<NonRfidReceivingSkuTab>('UNENTERED');
   const [draftDialogOpen, setDraftDialogOpen] = useState(false);
@@ -139,6 +165,13 @@ export const SupplierReceivingEditorScreen: React.FC<
   const [pendingOperationId, setPendingOperationId] = useState<string>('');
   const [actionError, setActionError] = useState<string | null>(null);
   const [qcPanelOpen, setQcPanelOpen] = useState(false);
+  const [returnGuardOpen, setReturnGuardOpen] = useState(false);
+  const [returnGuardKind, setReturnGuardKind] = useState<Exclude<
+    ReturnToListGuardDecisionKind,
+    'DIRECT_NAVIGATE'
+  > | null>(null);
+  const [returnCanSaveDraft, setReturnCanSaveDraft] = useState(false);
+  const [returnSaveError, setReturnSaveError] = useState<string | null>(null);
 
   const sourcePl = useMemo(() => {
     if (!workingReceipt) return null;
@@ -183,8 +216,12 @@ export const SupplierReceivingEditorScreen: React.FC<
 
   const committedLines = useMemo(() => {
     if (!workingReceipt || !isCompleted) return [];
-    return buildCommittedReceiptLineViews(workingReceipt, plSummary);
-  }, [workingReceipt, isCompleted, plSummary]);
+    return buildCommittedReceiptLineViews(
+      workingReceipt,
+      plSummary,
+      receivingDocuments
+    );
+  }, [workingReceipt, isCompleted, plSummary, receivingDocuments]);
 
   // FINAL-F06: All hooks MUST be called unconditionally above any early return!
   const rfidGroups = useMemo(() => {
@@ -235,6 +272,73 @@ export const SupplierReceivingEditorScreen: React.FC<
   const skuPresentation = useScopedSkuPresentation(skuPresentationScopeKey);
   const [skuFilterSheetOpen, setSkuFilterSheetOpen] = useState(false);
 
+  const presentedInvalidRfidLines = useMemo(
+    () =>
+      processSkuListPresentation({
+        items: rfidGroups.invalid,
+        descriptor: {
+          getId: (l) => l.packingListLineId,
+          getSkuCode: (l) => l.skuCode,
+          getProductName: (l) => l.productName,
+          getExpectedCount: (l) =>
+            plSummary?.lineTotalsById.get(l.packingListLineId)
+              ?.expectedQuantity ?? 0,
+          getActualCount: (l) => l.pendingAcceptedEpcs.length,
+          getValidCount: (l) => l.pendingAcceptedEpcs.length,
+          getInvalidCount: (l) => getUnresolvedInvalidCount(l),
+          getExcessCount: (l) => {
+            const rem =
+              plSummary?.lineTotalsById.get(l.packingListLineId)
+                ?.remainingQuantity ?? 0;
+            return Math.max(0, l.pendingAcceptedEpcs.length - rem);
+          },
+          getMissingCount: (l) => {
+            const rem =
+              plSummary?.lineTotalsById.get(l.packingListLineId)
+                ?.remainingQuantity ?? 0;
+            return Math.max(0, rem - l.pendingAcceptedEpcs.length);
+          },
+        },
+        searchQuery: skuPresentation.searchQuery,
+        sortKey: skuPresentation.sortKey,
+        filters: skuPresentation.filters,
+      }),
+    [
+      rfidGroups.invalid,
+      plSummary,
+      skuPresentation.searchQuery,
+      skuPresentation.sortKey,
+      skuPresentation.filters,
+    ]
+  );
+
+  const p10InvalidSkuDescriptor = useMemo<
+    InvalidSkuGroupDescriptor<SupplierReceivingLine>
+  >(
+    () => ({
+      getGroupId: (l) => l.packingListLineId,
+      isUnknownGroup: (l) => !l.skuId,
+      getInvalidEpcCount: (l) => getUnresolvedInvalidCount(l),
+      getRetainedValidEpcCount: (l) => l.pendingAcceptedEpcs.length,
+      getTargetInvalidIds: (l) =>
+        l.pendingInvalidObservations
+          .filter((obs) => !obs.resolved)
+          .map((obs) => `${l.packingListLineId}::${obs.observationId}`),
+      isPreservedExpectedGroup: () => true,
+    }),
+    []
+  );
+
+  const invalidBulkSelection = useInvalidSkuBulkSelection({
+    allInvalidGroups: rfidGroups.invalid,
+    visibleInvalidGroups:
+      !isReadOnly && isRfid && rfidTab === 'INVALID'
+        ? presentedInvalidRfidLines.visibleItems
+        : [],
+    descriptor: p10InvalidSkuDescriptor,
+    resetKey: `${skuPresentationScopeKey}::${skuPresentation.searchQuery}::${skuPresentation.sortKey}::${skuPresentation.filters.join(',')}`,
+  });
+
   if (!workingReceipt) {
     return (
       <MobileAppShell screenId="P10-RECEIPT-DETAIL" sourceNodeId="1829:2">
@@ -254,6 +358,13 @@ export const SupplierReceivingEditorScreen: React.FC<
       </MobileAppShell>
     );
   }
+
+  const returnDestination = resolveModuleReturnDestination('P10', {
+    p10Origin:
+      receiptEntryOrigin === 'PL_DETAIL'
+        ? 'PACKING_LISTS'
+        : 'RECEIVING_DOCUMENTS',
+  });
 
   const navigateBackToOrigin = () => {
     if (receiptEntryOrigin === 'PL_DETAIL') {
@@ -438,39 +549,51 @@ export const SupplierReceivingEditorScreen: React.FC<
                   </div>
                   <ChevronRight
                     size={18}
+                    data-sku-card-chevron="upper-right"
                     className="text-[#99A1AF] shrink-0 mt-[2px]"
+                    aria-hidden="true"
                   />
                 </div>
 
-                <div className="grid grid-cols-3 gap-[8px] pt-[8px] border-t border-[#F3F4F6] text-[12px] text-center">
-                  <div className="rounded-[8px] bg-[#F9FAFB] p-[7px]">
+                <div className="grid grid-cols-4 gap-[6px] pt-[8px] border-t border-[#F3F4F6] text-[11px] text-center">
+                  <div className="rounded-[8px] bg-[#F9FAFB] px-[4px] py-[7px]">
                     <span className="text-[#6A7282] block">Dự kiến</span>
-                    <span className="font-semibold text-[#101828]">
+                    <span className="text-[12px] font-semibold text-[#101828]">
                       {cl.expectedQuantity}
                     </span>
                   </div>
-                  <div className="rounded-[8px] bg-[#EFF6FF] p-[7px]">
+                  <div className="rounded-[8px] bg-[#F9FAFB] px-[4px] py-[7px]">
+                    <span className="text-[#6A7282] block">Nhận trước</span>
+                    <span className="text-[12px] font-semibold text-[#364153]">
+                      {cl.priorReceivedBeforeReceipt}
+                    </span>
+                  </div>
+                  <div className="rounded-[8px] bg-[#EFF6FF] px-[4px] py-[7px]">
                     <span className="text-[#1447E6] block">Phiên này</span>
-                    <span className="font-semibold text-[#1447E6]">
+                    <span className="text-[12px] font-semibold text-[#1447E6]">
                       +{cl.committedQuantity}
                     </span>
                   </div>
-                  {cl.excessQuantity > 0 ? (
-                    <div className="rounded-[8px] bg-[#FFF7ED] border border-[#FFD6A7] p-[7px]">
-                      <span className="text-[#CA3500] block">Dư</span>
-                      <span className="font-semibold text-[#CA3500]">
-                        +{cl.excessQuantity}
-                      </span>
-                    </div>
-                  ) : (
-                    <div className="rounded-[8px] bg-[#F0FDF4] p-[7px]">
-                      <span className="text-[#008236] block">Đã nhận</span>
-                      <span className="font-semibold text-[#008236]">
-                        {cl.resultingCumulativeReceived}
-                      </span>
-                    </div>
-                  )}
+                  <div className="rounded-[8px] bg-[#F0FDF4] px-[4px] py-[7px]">
+                    <span className="text-[#008236] block">Đã nhận</span>
+                    <span className="text-[12px] font-semibold text-[#008236]">
+                      {cl.cumulativeAfterReceipt}
+                    </span>
+                  </div>
                 </div>
+
+                {cl.excessQuantity > 0 && (
+                  <div className="flex items-center justify-between gap-[8px] rounded-[8px] border border-[#FFD6A7] bg-[#FFF7ED] px-[10px] py-[6px] text-[12px]">
+                    <span className="text-[#9A3412]">
+                      Nhận dư so với dự kiến ({cl.priorReceivedBeforeReceipt} +{' '}
+                      {cl.committedQuantity} = {cl.cumulativeAfterReceipt} /{' '}
+                      {cl.expectedQuantity})
+                    </span>
+                    <span className="font-semibold text-[#CA3500] shrink-0">
+                      Dư +{cl.excessQuantity}
+                    </span>
+                  </div>
+                )}
 
                 {isRfid && (
                   <p className="text-[12px] font-medium text-[#155DFC]">
@@ -498,13 +621,9 @@ export const SupplierReceivingEditorScreen: React.FC<
         {/* Read-only Global Floating Action Menu (NO Hoàn thành / NO Mở lại) */}
         <GlobalFloatingActionMenu
           actions={[
-            {
-              id: 'back-to-origin',
-              label: 'Quay lại',
-              tone: 'neutral',
-              icon: <ArrowLeft size={17} aria-hidden="true" />,
-              onClick: navigateBackToOrigin,
-            },
+            createReturnToListFabAction(() => onNavigate(returnDestination), {
+              id: 'p10-completed-return-to-list',
+            }),
           ]}
           hidden={skuFilterSheetOpen}
         />
@@ -779,7 +898,9 @@ export const SupplierReceivingEditorScreen: React.FC<
                       </div>
                       <ChevronRight
                         size={18}
+                        data-sku-card-chevron="upper-right"
                         className="text-[#99A1AF] shrink-0 mt-[2px]"
+                        aria-hidden="true"
                       />
                     </div>
 
@@ -815,9 +936,6 @@ export const SupplierReceivingEditorScreen: React.FC<
                         {isRfid
                           ? `SL EPC ghi nhận trước khi hủy: ${skuLine.acceptedEpcCount} · Lỗi: ${skuLine.invalidObservationCount}`
                           : `SL ghi nhận trước khi hủy: ${skuLine.sessionQuantity} SP`}
-                      </span>
-                      <span className="font-medium text-[#155DFC]">
-                        Xem chi tiết →
                       </span>
                     </div>
 
@@ -858,7 +976,9 @@ export const SupplierReceivingEditorScreen: React.FC<
                         </div>
                         <ChevronRight
                           size={18}
+                          data-sku-card-chevron="upper-right"
                           className="text-[#99A1AF] shrink-0 mt-[2px]"
+                          aria-hidden="true"
                         />
                       </div>
 
@@ -871,9 +991,6 @@ export const SupplierReceivingEditorScreen: React.FC<
                           {isRfid
                             ? `SL EPC ghi nhận trước khi hủy: ${acceptedCount} · Lỗi: ${invalidCount}`
                             : `SL ghi nhận trước khi hủy: ${qty} SP`}
-                        </span>
-                        <span className="font-medium text-[#155DFC]">
-                          Xem chi tiết →
                         </span>
                       </div>
                     </button>
@@ -894,16 +1011,12 @@ export const SupplierReceivingEditorScreen: React.FC<
           })()}
         </main>
 
-        {/* Strictly Read-Only FAB (Quay lại only — ZERO edit/scan/cancel/reopen actions) */}
+        {/* Strictly Read-Only FAB (Về danh sách only — ZERO edit/scan/cancel/reopen actions) */}
         <GlobalFloatingActionMenu
           actions={[
-            {
-              id: 'back-to-origin',
-              label: 'Quay lại',
-              tone: 'neutral',
-              icon: <ArrowLeft size={17} aria-hidden="true" />,
-              onClick: navigateBackToOrigin,
-            },
+            createReturnToListFabAction(() => onNavigate(returnDestination), {
+              id: 'p10-cancelled-return-to-list',
+            }),
           ]}
           hidden={skuFilterSheetOpen}
         />
@@ -982,6 +1095,56 @@ export const SupplierReceivingEditorScreen: React.FC<
     onNavigate(P10_ROUTE_PATHS.RECEIVING_DOCUMENTS);
   };
 
+  const handleRequestReturnToList = () => {
+    setReturnSaveError(null);
+    const decision = evaluateReturnToListGuard({
+      lifecycle: isWorkingReceiptPersistedDraft ? 'DRAFT' : 'NEW_WORKING',
+      isDirty: workingReceiptDirty,
+      isPersistedDraft: isWorkingReceiptPersistedDraft,
+      canSaveDraft: true,
+    });
+    if (decision.kind === 'DIRECT_NAVIGATE') {
+      if (!isWorkingReceiptPersistedDraft) {
+        discardWorkingEdits();
+      }
+      onNavigate(returnDestination);
+      return;
+    }
+    setReturnGuardKind(decision.kind);
+    setReturnCanSaveDraft(decision.canSaveDraft);
+    setReturnGuardOpen(true);
+  };
+
+  const handleSaveDraftAndReturn = () => {
+    setReturnSaveError(null);
+    const res = saveCurrentDraft();
+    if (!res.success) {
+      setReturnSaveError(
+        res.errorMessage ?? 'Không thể lưu tạm phiếu nhập. Vui lòng thử lại.'
+      );
+      return;
+    }
+    setReturnGuardOpen(false);
+    showToast(
+      `Đã lưu tạm ${res.document?.documentCode ?? workingReceipt.documentCode}`,
+      'info'
+    );
+    onNavigate(returnDestination);
+  };
+
+  const handleDiscardAndReturn = () => {
+    setReturnGuardOpen(false);
+    setReturnSaveError(null);
+    discardWorkingEdits();
+    onNavigate(returnDestination);
+  };
+
+  const handleCleanDraftReturn = () => {
+    setReturnGuardOpen(false);
+    setReturnSaveError(null);
+    onNavigate(returnDestination);
+  };
+
   const handleOpenCancelDraftDialog = () => {
     setActionError(null);
     const sig = buildP10CancellationReviewSignature({
@@ -1016,498 +1179,802 @@ export const SupplierReceivingEditorScreen: React.FC<
   // FINAL-F04: Non-RFID Editor maps to Figma V2 node 1829:1167
   const sourceNodeId = isRfid ? '1829:2' : '1829:1167';
 
+  const rfidEmptyMessage =
+    rfidTab === 'VALID'
+      ? 'Chưa có SKU được quét hợp lệ nào'
+      : rfidTab === 'INVALID'
+        ? 'Chưa có SKU nào có EPC không hợp lệ'
+        : 'Tất cả SKU RFID đã được quét.';
+
   return (
     <MobileAppShell screenId="P10-RECEIPT-EDITOR" sourceNodeId={sourceNodeId}>
       <AppHeader
-        title={`Phiếu Nhập ${workingReceipt.documentCode}`}
+        title={
+          isRfid
+            ? `Chi tiết ${workingReceipt.documentCode}`
+            : `Phiếu Nhập ${workingReceipt.documentCode}`
+        }
         onBack={navigateBackToOrigin}
         backAriaLabel="Quay lại"
         sourceReference={sourceNodeId}
       />
 
-      <main className="flex-1 bg-[#F9FAFB] p-[16px] pb-[118px] space-y-[14px]">
-        {/* Góp ý #8 Compact Save Indicator */}
-        <CompactSaveIndicator
-          status={saveIndicatorState.status}
-          lastBusinessSavedAt={saveIndicatorState.lastBusinessSavedAt}
-          recoverySavedAt={saveIndicatorState.recoverySavedAt}
-          errorMessage={saveIndicatorState.errorMessage}
-          onRetryRecoverySave={retrySaveRecovery}
-        />
+      <main
+        className={`flex-1 bg-[#F9FAFB] p-[16px] pb-[132px] space-y-[14px]`}
+      >
+        {isRfid ? (
+          <>
+            {/* Góp ý #8 Compact Save Indicator — Kept outside and immediately above Block 1 */}
+            <CompactSaveIndicator
+              status={saveIndicatorState.status}
+              lastBusinessSavedAt={saveIndicatorState.lastBusinessSavedAt}
+              recoverySavedAt={saveIndicatorState.recoverySavedAt}
+              errorMessage={saveIndicatorState.errorMessage}
+              onRetryRecoverySave={retrySaveRecovery}
+            />
 
-        {/* Header Metadata Summary */}
-        <section className="rounded-[12px] border border-[#E5E7EB] bg-white p-[14px] space-y-[10px]">
-          <div className="flex items-start justify-between gap-[8px]">
-            <div className="min-w-0">
-              <p className="text-[15px] font-semibold text-[#101828]">
-                Từ {workingReceipt.packingListCode}
-              </p>
-              <p className="text-[12px] text-[#4A5565] truncate">
-                {workingReceipt.supplierName}
-              </p>
-            </div>
-            <div className="flex items-center gap-[6px] shrink-0">
-              <SupplierReceivingTypeBadge type={workingReceipt.receivingType} />
-              <SupplierReceivingStatusBadge status={workingReceipt.status} />
-            </div>
-          </div>
-
-          {plSummary && (
-            <div className="grid grid-cols-2 gap-[8px] pt-[8px] border-t border-[#F3F4F6] text-[12px]">
-              <div>
-                <span className="text-[#6A7282] block">
-                  SL SP PL (Đã nhận / Dự kiến)
-                </span>
-                <span className="font-semibold text-[#101828]">
-                  {plSummary.receivedTotal} / {plSummary.expectedTotal}
-                </span>
+            {/* BLOCK 1 — Thông tin phiếu nhập (Unified General Information Container) */}
+            <section
+              data-p10-rfid-general-info-block="true"
+              className="rounded-[12px] border border-[#E5E7EB] bg-white shadow-[0_1px_2px_rgba(16,24,40,0.04)] overflow-hidden"
+            >
+              <div className="px-[14px] py-[10px] border-b border-[#F3F4F6]">
+                <h2 className="text-[14px] leading-[20px] font-bold text-[#101828]">
+                  Thông tin phiếu nhập
+                </h2>
               </div>
-              <div className="text-right">
-                <span className="text-[#6A7282] block">
-                  {isRfid ? 'SL EPC phiên này' : 'SL SP phiên này'}
+
+              {/* Row 1: Receiving Document Loại/Trạng thái */}
+              <div
+                data-p10-rfid-type-status="true"
+                className="px-[14px] py-[10px] border-b border-[#F3F4F6] flex items-center justify-between gap-[8px]"
+              >
+                <span className="text-[13px] font-medium text-[#364153]">
+                  Loại/Trạng thái
                 </span>
-                <span className="font-semibold text-[#155DFC]">
-                  {totalUnits} {isRfid ? 'EPC' : 'SP'}
-                </span>
-              </div>
-            </div>
-          )}
-        </section>
-
-        {/* Action / Blocking Error Banner */}
-        {actionError && (
-          <div
-            role="alert"
-            className="rounded-[10px] border border-[#FFC9C9] bg-[#FEF2F2] p-[12px] flex items-start gap-[8px] text-[12px] text-[#9F0712]"
-          >
-            <AlertTriangle size={16} className="shrink-0 mt-[1px]" />
-            <span>{actionError}</span>
-          </div>
-        )}
-
-        {/* FINAL-F02: Authoritative PL Integrity Error Banner */}
-        {draftRevalidation?.hasAuthoritativePlErrors && (
-          <div
-            role="alert"
-            data-source-node="FRS_DERIVED_UI"
-            className="rounded-[10px] border border-[#FFC9C9] bg-[#FEF2F2] p-[12px] space-y-[4px] text-[12px] text-[#9F0712]"
-          >
-            <div className="flex items-center gap-[6px] font-semibold">
-              <AlertTriangle size={15} />
-              <span>Dữ liệu phiếu nhập không khớp với Packing List gốc:</span>
-            </div>
-            <ul className="pl-[18px] list-disc space-y-[2px]">
-              {draftRevalidation.plIntegrityReport.violations
-                .slice(0, 3)
-                .map((v, idx) => (
-                  <li key={`${v.code}-${idx}`}>{v.message}</li>
-                ))}
-            </ul>
-          </div>
-        )}
-
-        {/* RFID Excess Banner (Allowed on NEW_GOODS with Discrepancy Alert; Blocked on RETURN_RETAGGING) */}
-        {isRfid &&
-          completionEval?.excessLines &&
-          completionEval.excessLines.length > 0 && (
-            <div className="rounded-[10px] border border-[#FFD6A7] bg-[#FFF7ED] p-[12px] flex items-start gap-[8px] text-[12px] text-[#CA3500]">
-              <AlertTriangle size={16} className="shrink-0 mt-[1px]" />
-              <div>
-                <p className="font-semibold">
-                  {plType === 'RETURN_RETAGGING'
-                    ? RETURN_RETAGGING_EXCESS_BLOCK_MESSAGE
-                    : 'Cảnh báo nhận dư RFID so với số lượng còn lại trên PL'}
-                </p>
-                <p className="mt-[2px] text-[#9F2D00]">
-                  {plType === 'RETURN_RETAGGING'
-                    ? 'Vui lòng mở “Xem DS EPC” và dùng “Hủy gán” để đưa số lượng về đúng giới hạn hàng hoàn đã phân bổ.'
-                    : 'Hệ thống vẫn cho phép hoàn thành phiếu nhập theo thực tế và sẽ ghi nhận sự kiện chênh lệch dư.'}
-                </p>
-              </div>
-            </div>
-          )}
-
-        {/* Stale Draft Revalidation Conflict Warning */}
-        {draftRevalidation?.hasStaleConflicts && (
-          <div className="rounded-[10px] border border-[#FFC9C9] bg-[#FEF2F2] p-[12px] space-y-[4px] text-[12px] text-[#9F0712]">
-            <div className="flex items-center gap-[6px] font-semibold">
-              <AlertTriangle size={15} />
-              <span>
-                Phát hiện {draftRevalidation.staleConflicts.length} EPC tạm không còn hợp lệ:
-              </span>
-            </div>
-            <ul className="pl-[18px] list-disc space-y-[2px]">
-              {draftRevalidation.staleConflicts.slice(0, 3).map((c) => (
-                <li key={c.candidateId}>
-                  {c.canonicalEpcCode} ({c.skuCode}): {c.reason}
-                </li>
-              ))}
-            </ul>
-            <p className="text-[11px] text-[#7F1D1D]">
-              Mở “Xem DS EPC” để Hủy gán các EPC xung đột trước khi hoàn thành.
-            </p>
-          </div>
-        )}
-
-        {/* Section Heading + Exclusive 3 Tabs */}
-        <section className="space-y-[10px]">
-          <h2 className="text-[14px] font-semibold text-[#101828]">
-            {isRfid ? 'Chọn SKUs RFID cần nhập' : 'Chọn SKUs thường cần nhập'}
-          </h2>
-
-          {isRfid ? (
-            <div className="grid grid-cols-3 gap-[6px]">
-              {(
-                [
-                  {
-                    id: 'UNSCANNED',
-                    label: `Chưa quét (${rfidGroups.unscanned.length})`,
-                  },
-                  {
-                    id: 'VALID',
-                    label: `Hợp lệ (${rfidGroups.valid.length})`,
-                  },
-                  {
-                    id: 'INVALID',
-                    label: `Không hợp lệ (${rfidGroups.invalid.length})`,
-                  },
-                ] as const
-              ).map((t) => {
-                const active = rfidTab === t.id;
-                return (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => setRfidTab(t.id)}
-                    className={`min-h-[36px] px-[6px] rounded-[8px] text-[12px] font-medium transition-colors cursor-pointer truncate ${
-                      active
-                        ? t.id === 'INVALID'
-                          ? 'bg-[#E7000B] text-white'
-                          : 'bg-[#155DFC] text-white'
-                        : 'bg-white border border-[#E5E7EB] text-[#4A5565]'
-                    }`}
-                  >
-                    {t.label}
-                  </button>
-                );
-              })}
-            </div>
-          ) : (
-            <div className="grid grid-cols-3 gap-[6px]">
-              {(
-                [
-                  {
-                    id: 'UNENTERED',
-                    label: `Chưa nhập (${nonRfidGroups.unentered.length})`,
-                  },
-                  {
-                    id: 'MATCHED',
-                    label: `Khớp (${nonRfidGroups.matched.length})`,
-                  },
-                  {
-                    id: 'MISMATCHED',
-                    label: `Không khớp (${nonRfidGroups.mismatched.length})`,
-                  },
-                ] as const
-              ).map((t) => {
-                const active = nonRfidTab === t.id;
-                return (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => setNonRfidTab(t.id)}
-                    className={`min-h-[36px] px-[6px] rounded-[8px] text-[12px] font-medium transition-colors cursor-pointer truncate ${
-                      active
-                        ? 'bg-[#155DFC] text-white'
-                        : 'bg-white border border-[#E5E7EB] text-[#4A5565]'
-                    }`}
-                  >
-                    {t.label}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-
-          {/* SKU Search, Sort & Filter Toolbar */}
-          {(() => {
-            const draftSortOptions: Array<{ key: SkuSortKey; label: string }> = [
-              { key: 'DEFAULT', label: SKU_SORT_LABELS.DEFAULT },
-              { key: 'SKU_ASC', label: SKU_SORT_LABELS.SKU_ASC },
-              { key: 'SKU_DESC', label: SKU_SORT_LABELS.SKU_DESC },
-              { key: 'NAME_ASC', label: SKU_SORT_LABELS.NAME_ASC },
-              { key: 'EXPECTED_DESC', label: SKU_SORT_LABELS.EXPECTED_DESC },
-              { key: 'ACTUAL_DESC', label: SKU_SORT_LABELS.ACTUAL_DESC },
-              { key: 'DISCREPANCY_DESC', label: SKU_SORT_LABELS.DISCREPANCY_DESC },
-              ...(isRfid
-                ? [{ key: 'INVALID_DESC' as SkuSortKey, label: SKU_SORT_LABELS.INVALID_DESC }]
-                : []),
-            ];
-            const draftFilterTags: SkuFilterTag[] = isRfid
-              ? ['HAS_INVALID', 'EXCESS', 'SHORTAGE', 'MATCHED']
-              : ['EXCESS', 'SHORTAGE', 'MATCHED'];
-            const presentedDraft = processSkuListPresentation({
-              items: visibleLines,
-              descriptor: {
-                getId: (l) => l.packingListLineId,
-                getSkuCode: (l) => l.skuCode,
-                getProductName: (l) => l.productName,
-                getExpectedCount: (l) =>
-                  plSummary?.lineTotalsById.get(l.packingListLineId)?.expectedQuantity ?? 0,
-                getActualCount: (l) =>
-                  isRfid ? l.pendingAcceptedEpcs.length : l.sessionQuantity,
-                getValidCount: (l) => l.pendingAcceptedEpcs.length,
-                getInvalidCount: (l) => getUnresolvedInvalidCount(l),
-                getExcessCount: (l) => {
-                  const rem =
-                    plSummary?.lineTotalsById.get(l.packingListLineId)?.remainingQuantity ?? 0;
-                  const q = isRfid ? l.pendingAcceptedEpcs.length : l.sessionQuantity;
-                  return Math.max(0, q - rem);
-                },
-                getMissingCount: (l) => {
-                  const rem =
-                    plSummary?.lineTotalsById.get(l.packingListLineId)?.remainingQuantity ?? 0;
-                  const q = isRfid ? l.pendingAcceptedEpcs.length : l.sessionQuantity;
-                  return Math.max(0, rem - q);
-                },
-              },
-              searchQuery: skuPresentation.searchQuery,
-              sortKey: skuPresentation.sortKey,
-              filters: skuPresentation.filters,
-            });
-            const hasSearchOrFilter =
-              skuPresentation.searchQuery.trim().length > 0 ||
-              skuPresentation.activeSortFilterCount > 0;
-
-            return (
-              <>
-                {visibleLines.length > 0 && (
-                  <SkuListSearchFilterBar
-                    value={skuPresentation.searchQuery}
-                    onChange={skuPresentation.setSearchQuery}
-                    totalCount={presentedDraft.totalCount}
-                    visibleCount={presentedDraft.visibleCount}
-                    activeSortFilterCount={skuPresentation.activeSortFilterCount}
-                    activeSortKey={skuPresentation.sortKey}
-                    onOpenSortFilter={() => setSkuFilterSheetOpen(true)}
-                    onResetSortFilter={skuPresentation.resetSortAndFilters}
+                <div className="flex items-center gap-[6px] shrink-0">
+                  <SupplierReceivingTypeBadge
+                    type={workingReceipt.receivingType}
                   />
-                )}
+                  <SupplierReceivingStatusBadge
+                    status={workingReceipt.status}
+                    labelOverride={
+                      workingReceipt.status === SupplierReceivingStatus.DRAFT
+                        ? 'Tạm'
+                        : undefined
+                    }
+                  />
+                </div>
+              </div>
 
-                {visibleLines.length === 0 ? (
-                  <div className="rounded-[12px] border border-[#E5E7EB] bg-white p-[20px] text-center text-[13px] text-[#6A7282]">
-                    Không có SKU nào trong mục này.
+              {/* Row 2: Source Packing List Information & Session EPC Count */}
+              <div
+                data-p10-rfid-source-pl="true"
+                className="px-[14px] py-[12px] space-y-[8px]"
+              >
+                <div className="flex items-center justify-between gap-[8px]">
+                  <p className="min-w-0 truncate text-[15px] leading-[22px] font-bold text-[#101828]">
+                    Từ {workingReceipt.packingListCode}
+                  </p>
+                  {sourcePl && (
+                    <div className="shrink-0">
+                      <PackingListStatusBadge status={sourcePl.status} />
+                    </div>
+                  )}
+                </div>
+
+                <p className="text-[13px] leading-[19px] text-[#4A5565] break-words">
+                  {sourcePl?.supplierName || workingReceipt.supplierName || '-'}
+                </p>
+
+                <div className="grid grid-cols-2 gap-[12px] pt-[2px]">
+                  <div className="min-w-0">
+                    <span className="block text-[12px] leading-[16px] text-[#6A7282]">
+                      Ngày tạo
+                    </span>
+                    <span className="mt-[2px] block text-[13px] leading-[19px] font-semibold text-[#101828] tabular-nums">
+                      {formatPackingListCreatedAt(sourcePl?.createdAt)}
+                    </span>
                   </div>
-                ) : presentedDraft.visibleItems.length === 0 && hasSearchOrFilter ? (
-                  <EpcSearchEmptyState
-                    onClearSearch={() => {
-                      skuPresentation.clearSearch();
-                      skuPresentation.resetSortAndFilters();
-                    }}
+                  <div className="min-w-0 text-right">
+                    <span className="block text-[12px] leading-[16px] text-[#6A7282]">
+                      SL SP (Đã nhận / Dự kiến)
+                    </span>
+                    <span className="mt-[2px] block text-[13px] leading-[19px] font-semibold text-[#101828] tabular-nums">
+                      {plSummary
+                        ? `${plSummary.receivedTotal} / ${plSummary.expectedTotal}`
+                        : '-'}
+                      {plSummary && plSummary.excessTotal > 0 && (
+                        <span className="ml-[4px] text-[12px] font-semibold text-[#CA3500]">
+                          (Dư: +{plSummary.excessTotal})
+                        </span>
+                      )}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Preserved Existing Session EPC Counter */}
+                <div className="flex items-center justify-between pt-[8px] border-t border-[#F3F4F6] text-[12.5px]">
+                  <span className="text-[#6A7282]">SL EPC phiên này</span>
+                  <span className="font-semibold text-[#155DFC] tabular-nums">
+                    {totalUnits} EPC
+                  </span>
+                </div>
+              </div>
+            </section>
+          </>
+        ) : (
+          <>
+            {/* Góp ý #8 Compact Save Indicator (Non-RFID — unchanged) */}
+            <CompactSaveIndicator
+              status={saveIndicatorState.status}
+              lastBusinessSavedAt={saveIndicatorState.lastBusinessSavedAt}
+              recoverySavedAt={saveIndicatorState.recoverySavedAt}
+              errorMessage={saveIndicatorState.errorMessage}
+              onRetryRecoverySave={retrySaveRecovery}
+            />
+
+            {/* Header Metadata Summary (Non-RFID — includes Ngày tạo matching RFID) */}
+            <section className="rounded-[12px] border border-[#E5E7EB] bg-white p-[14px] space-y-[10px]">
+              <div className="flex items-start justify-between gap-[8px]">
+                <div className="min-w-0">
+                  <p className="text-[15px] font-semibold text-[#101828]">
+                    Từ {workingReceipt.packingListCode}
+                  </p>
+                  <p className="text-[12px] text-[#4A5565] truncate">
+                    {workingReceipt.supplierName}
+                  </p>
+                </div>
+                <div className="flex items-center gap-[6px] shrink-0">
+                  <SupplierReceivingTypeBadge
+                    type={workingReceipt.receivingType}
                   />
-                ) : (
-                  <div className="space-y-[10px]">
-                    {presentedDraft.visibleItems.map((line) => {
-                const totals = plSummary?.lineTotalsById.get(
-                  line.packingListLineId
-                );
-                const isOrphanedLine = !totals;
-                const expectedDisplay = totals ? totals.expectedQuantity : 'Lỗi';
-                const prevRecvDisplay = totals ? totals.receivedQuantity : 'Lỗi';
-                const remainingNum = totals?.remainingQuantity ?? 0;
-                const remainingDisplay = totals ? totals.remainingQuantity : 'Lỗi';
-                const unresolvedInvalid = getUnresolvedInvalidCount(line);
-                const acceptedCount = line.pendingAcceptedEpcs.length;
-                const sessionQty = isRfid ? acceptedCount : line.sessionQuantity;
-                const sessionExcess = totals
-                  ? Math.max(sessionQty - remainingNum, 0)
-                  : 0;
+                  <SupplierReceivingStatusBadge status={workingReceipt.status} />
+                </div>
+              </div>
 
-                if (isRfid) {
-                  const hasExcessWarning = !isOrphanedLine && acceptedCount > remainingNum;
-                  return (
-                    <div
-                      key={line.packingListLineId}
-                      className={`rounded-[12px] border bg-white p-[14px] space-y-[10px] ${
-                        isOrphanedLine || unresolvedInvalid > 0
-                          ? 'border-[#FFC9C9]'
-                          : hasExcessWarning
-                            ? 'border-[#FFD6A7]'
-                            : acceptedCount > 0
-                              ? 'border-[#B9F8CF]'
-                              : 'border-[#E5E7EB]'
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-[8px]">
-                        <div className="min-w-0">
-                          <p className="text-[14px] font-semibold text-[#101828]">
-                            {line.skuCode}
-                          </p>
-                          <p className="text-[13px] text-[#4A5565] truncate">
-                            {line.productName}
-                          </p>
-                        </div>
-                        <span className="text-[11px] font-semibold px-[7px] py-[2px] rounded-[6px] bg-[#EFF6FF] text-[#1447E6] shrink-0">
-                          Còn lại: {remainingDisplay}
-                        </span>
-                      </div>
+              <div className="grid grid-cols-2 gap-[8px] pt-[8px] border-t border-[#F3F4F6] text-[12px]">
+                <div className="min-w-0">
+                  <span className="text-[#6A7282] block">Ngày tạo</span>
+                  <span className="mt-[2px] block font-semibold text-[#101828] tabular-nums">
+                    {formatPackingListCreatedAt(
+                      sourcePl?.createdAt ?? workingReceipt.createdAt
+                    )}
+                  </span>
+                </div>
+                {plSummary && (
+                  <div className="min-w-0 text-right">
+                    <span className="text-[#6A7282] block">
+                      SL SP PL (Đã nhận / Dự kiến)
+                    </span>
+                    <span className="mt-[2px] block font-semibold text-[#101828] tabular-nums">
+                      {plSummary.receivedTotal} / {plSummary.expectedTotal}
+                    </span>
+                  </div>
+                )}
+              </div>
 
-                      <div className="grid grid-cols-3 gap-[8px] text-[12px] text-center">
-                        <div className="rounded-[8px] bg-[#F9FAFB] p-[6px]">
-                          <span className="text-[#6A7282] block">Dự kiến</span>
-                          <span className="font-semibold text-[#101828]">
-                            {expectedDisplay}
-                          </span>
-                        </div>
-                        <div className="rounded-[8px] bg-[#F9FAFB] p-[6px]">
-                          <span className="text-[#6A7282] block">Đã nhận</span>
-                          <span className="font-semibold text-[#101828]">
-                            {prevRecvDisplay}
-                          </span>
-                        </div>
-                        <div className="rounded-[8px] bg-[#F0FDF4] p-[6px]">
-                          <span className="text-[#008236] block">Hợp lệ</span>
-                          <span className="font-semibold text-[#008236]">
-                            {acceptedCount}
-                          </span>
-                        </div>
-                      </div>
+              <div className="flex items-center justify-between pt-[8px] border-t border-[#F3F4F6] text-[12px]">
+                <span className="text-[#6A7282]">SL SP phiên này</span>
+                <span className="font-semibold text-[#155DFC] tabular-nums">
+                  {totalUnits} SP
+                </span>
+              </div>
+            </section>
+          </>
+        )}
 
-                      {unresolvedInvalid > 0 && (
-                        <p className="text-[12px] font-medium text-[#E7000B]">
-                          ⚠ {unresolvedInvalid} EPC không hợp lệ cần xử lý trước khi hoàn thành.
-                        </p>
-                      )}
+        <div className="space-y-[14px]">
+          {/* Action / Blocking Error Banner */}
+          {actionError && (
+            <div
+              role="alert"
+              className="rounded-[10px] border border-[#FFC9C9] bg-[#FEF2F2] p-[12px] flex items-start gap-[8px] text-[12px] text-[#9F0712]"
+            >
+              <AlertTriangle size={16} className="shrink-0 mt-[1px]" />
+              <span>{actionError}</span>
+            </div>
+          )}
 
-                      {hasExcessWarning && (
-                        <p className="text-[12px] font-medium text-[#CA3500]">
-                          ⚠ Nhận dư +{acceptedCount - remainingNum} EPC ({acceptedCount}/{remainingNum})
-                        </p>
-                      )}
+          {/* FINAL-F02: Authoritative PL Integrity Error Banner */}
+          {draftRevalidation?.hasAuthoritativePlErrors && (
+            <div
+              role="alert"
+              data-source-node="FRS_DERIVED_UI"
+              className="rounded-[10px] border border-[#FFC9C9] bg-[#FEF2F2] p-[12px] space-y-[4px] text-[12px] text-[#9F0712]"
+            >
+              <div className="flex items-center gap-[6px] font-semibold">
+                <AlertTriangle size={15} />
+                <span>Dữ liệu phiếu nhập không khớp với Packing List gốc:</span>
+              </div>
+              <ul className="pl-[18px] list-disc space-y-[2px]">
+                {draftRevalidation.plIntegrityReport.violations
+                  .slice(0, 3)
+                  .map((v, idx) => (
+                    <li key={`${v.code}-${idx}`}>{v.message}</li>
+                  ))}
+              </ul>
+            </div>
+          )}
 
-                      <div className="grid grid-cols-2 gap-[8px] pt-[4px]">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            selectActiveReceiptLine(line.packingListLineId);
-                            onNavigate(P10_ROUTE_PATHS.RFID_SCANNER);
-                          }}
-                          className="min-h-[38px] px-[10px] rounded-[8px] bg-[#030213] hover:bg-[#1E1E2E] text-white text-[13px] font-medium flex items-center justify-center gap-[6px] cursor-pointer"
-                        >
-                          <Radio size={14} />
-                          <span>Map EPC</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            selectActiveReceiptLine(line.packingListLineId);
-                            onNavigate(P10_ROUTE_PATHS.EPC_DETAIL);
-                          }}
-                          className="min-h-[38px] px-[10px] rounded-[8px] border border-[#D1D5DC] bg-white hover:bg-[#F9FAFB] text-[#101828] text-[13px] font-medium flex items-center justify-center gap-[6px] cursor-pointer"
-                        >
-                          <ListChecks size={14} />
-                          <span>Xem DS EPC</span>
-                        </button>
-                      </div>
-                    </div>
-                  );
-                }
+          {/* RFID Excess Banner (Allowed on NEW_GOODS with Discrepancy Alert; Blocked on RETURN_RETAGGING) */}
+          {isRfid &&
+            completionEval?.excessLines &&
+            completionEval.excessLines.length > 0 && (
+              <div className="rounded-[10px] border border-[#FFD6A7] bg-[#FFF7ED] p-[12px] flex items-start gap-[8px] text-[12px] text-[#CA3500]">
+                <AlertTriangle size={16} className="shrink-0 mt-[1px]" />
+                <div>
+                  <p className="font-semibold">
+                    {plType === 'RETURN_RETAGGING'
+                      ? RETURN_RETAGGING_EXCESS_BLOCK_MESSAGE
+                      : 'Cảnh báo nhận dư RFID so với số lượng còn lại trên PL'}
+                  </p>
+                  <p className="mt-[2px] text-[#9F2D00]">
+                    {plType === 'RETURN_RETAGGING'
+                      ? 'Vui lòng mở “Xem DS EPC” và dùng “Hủy gán” để đưa số lượng về đúng giới hạn hàng hoàn đã phân bổ.'
+                      : 'Hệ thống vẫn cho phép hoàn thành phiếu nhập theo thực tế và sẽ ghi nhận sự kiện chênh lệch dư.'}
+                  </p>
+                </div>
+              </div>
+            )}
 
-                // Non-RFID SKU Card (tap to enter/edit quantity)
-                return (
-                  <button
-                    key={line.packingListLineId}
-                    type="button"
-                    onClick={() => {
-                      selectActiveReceiptLine(line.packingListLineId);
-                      onNavigate(P10_ROUTE_PATHS.QUANTITY_INPUT);
-                    }}
-                    className={`w-full text-left rounded-[12px] border bg-white p-[14px] hover:border-[#155DFC] transition-colors cursor-pointer space-y-[10px] ${
-                      isOrphanedLine
-                        ? 'border-[#FFC9C9]'
-                        : sessionExcess > 0
-                          ? 'border-[#FFD6A7]'
-                          : sessionQty > 0 && sessionQty === remainingNum
-                            ? 'border-[#B9F8CF]'
-                            : 'border-[#E5E7EB]'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-[8px]">
-                      <div className="min-w-0">
-                        <p className="text-[14px] font-semibold text-[#101828]">
-                          {line.skuCode}
-                        </p>
-                        <p className="text-[13px] text-[#4A5565] truncate">
-                          {line.productName}
-                        </p>
-                      </div>
-                      <span className="inline-flex items-center gap-[4px] text-[12px] font-medium text-[#155DFC] shrink-0">
-                        <Edit3 size={14} />
-                        <span>{sessionQty > 0 ? 'Sửa SL' : 'Nhập SL'}</span>
-                      </span>
-                    </div>
+          {/* Stale Draft Revalidation Conflict Warning */}
+          {draftRevalidation?.hasStaleConflicts && (
+            <div className="rounded-[10px] border border-[#FFC9C9] bg-[#FEF2F2] p-[12px] space-y-[4px] text-[12px] text-[#9F0712]">
+              <div className="flex items-center gap-[6px] font-semibold">
+                <AlertTriangle size={15} />
+                <span>
+                  Phát hiện {draftRevalidation.staleConflicts.length} EPC tạm không còn hợp lệ:
+                </span>
+              </div>
+              <ul className="pl-[18px] list-disc space-y-[2px]">
+                {draftRevalidation.staleConflicts.slice(0, 3).map((c) => (
+                  <li key={c.candidateId}>
+                    {c.canonicalEpcCode} ({c.skuCode}): {c.reason}
+                  </li>
+                ))}
+              </ul>
+              <p className="text-[11px] text-[#7F1D1D]">
+                Mở “Xem DS EPC” để Hủy gán các EPC xung đột trước khi hoàn thành.
+              </p>
+            </div>
+          )}
 
-                    <div className="grid grid-cols-4 gap-[6px] text-[11px] text-center">
-                      <div className="rounded-[8px] bg-[#F9FAFB] p-[6px]">
-                        <span className="text-[#6A7282] block">Dự kiến</span>
-                        <span className="text-[13px] font-semibold text-[#101828]">
-                          {expectedDisplay}
-                        </span>
-                      </div>
-                      <div className="rounded-[8px] bg-[#F9FAFB] p-[6px]">
-                        <span className="text-[#6A7282] block">Đã nhận</span>
-                        <span className="text-[13px] font-semibold text-[#101828]">
-                          {prevRecvDisplay}
-                        </span>
-                      </div>
-                      <div className="rounded-[8px] bg-[#EFF6FF] p-[6px]">
-                        <span className="text-[#1447E6] block">Còn lại</span>
-                        <span className="text-[13px] font-semibold text-[#1447E6]">
-                          {remainingDisplay}
-                        </span>
-                      </div>
-                      <div
-                        className={`rounded-[8px] p-[6px] ${
-                          sessionExcess > 0
-                            ? 'bg-[#FFF7ED] border border-[#FFD6A7]'
-                            : sessionQty > 0
-                              ? 'bg-[#F0FDF4]'
-                              : 'bg-[#F9FAFB]'
+          {/* BLOCK 2 — Danh sách SKU RFID cần nhập (Separate visual container for RFID; preserved flat section for Non-RFID) */}
+          <section
+            data-p10-rfid-sku-list-block={isRfid ? 'true' : undefined}
+            className={
+              isRfid
+                ? 'rounded-[12px] border border-[#E5E7EB] bg-white shadow-[0_1px_2px_rgba(16,24,40,0.04)] overflow-hidden'
+                : 'space-y-[10px]'
+            }
+          >
+            {isRfid ? (
+              <div className="border-b border-[#E5E7EB]">
+                <h2 className="px-[14px] pt-[12px] text-[14px] leading-[20px] font-bold text-[#101828]">
+                  Danh sách SKU RFID cần nhập
+                </h2>
+
+                <div
+                  role="tablist"
+                  aria-label="Phân loại kết quả quét SKU RFID"
+                  className="mt-[6px] grid grid-cols-3 px-[6px]"
+                >
+                  {(
+                    [
+                      {
+                        id: 'UNSCANNED',
+                        label: 'Chưa quét',
+                        count: rfidGroups.unscanned.length,
+                      },
+                      {
+                        id: 'VALID',
+                        label: 'Hợp lệ',
+                        count: rfidGroups.valid.length,
+                      },
+                      {
+                        id: 'INVALID',
+                        label: 'Không hợp lệ',
+                        count: rfidGroups.invalid.length,
+                      },
+                    ] as const
+                  ).map((t) => {
+                    const active = rfidTab === t.id;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => setRfidTab(t.id)}
+                        className={`min-h-[40px] px-[4px] pb-[8px] pt-[6px] border-b-2 text-[12.5px] transition-colors cursor-pointer inline-flex items-center justify-center gap-[5px] min-w-0 ${
+                          active
+                            ? 'border-[#155DFC] text-[#155DFC] font-semibold'
+                            : 'border-transparent text-[#6A7282] font-medium hover:text-[#364153]'
                         }`}
                       >
+                        <span className="truncate">{t.label}</span>
                         <span
-                          className={`block ${
-                            sessionExcess > 0
-                              ? 'text-[#CA3500]'
-                              : sessionQty > 0
-                                ? 'text-[#008236]'
-                                : 'text-[#6A7282]'
+                          className={`inline-flex items-center justify-center min-w-[18px] h-[18px] px-[5px] rounded-full text-[11px] font-semibold tabular-nums shrink-0 ${
+                            active
+                              ? 'bg-[#EFF6FF] text-[#155DFC]'
+                              : t.id === 'INVALID' && t.count > 0
+                                ? 'bg-[#FEF2F2] text-[#C10007]'
+                                : 'bg-[#F3F4F6] text-[#4A5565]'
                           }`}
                         >
-                          Phiên này
+                          {t.count}
                         </span>
-                        <span
-                          className={`text-[13px] font-semibold ${
-                            sessionExcess > 0
-                              ? 'text-[#CA3500]'
-                              : sessionQty > 0
-                                ? 'text-[#008236]'
-                                : 'text-[#101828]'
-                          }`}
-                        >
-                          {sessionQty}
-                        </span>
-                      </div>
-                    </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <>
+                <h2 className="text-[14px] font-semibold text-[#101828]">
+                  Chọn SKUs thường cần nhập
+                </h2>
 
-                    {sessionExcess > 0 && (
-                      <div className="rounded-[8px] bg-[#FFF7ED] border border-[#FFD6A7] px-[10px] py-[6px] text-[12px] font-medium text-[#CA3500]">
-                        Cảnh báo dư: +{sessionExcess} so với số lượng còn lại ({remainingNum})
-                      </div>
+                <div className="grid grid-cols-3 gap-[6px]">
+                  {(
+                    [
+                      {
+                        id: 'UNENTERED',
+                        label: `Chưa nhập (${nonRfidGroups.unentered.length})`,
+                      },
+                      {
+                        id: 'MATCHED',
+                        label: `Khớp (${nonRfidGroups.matched.length})`,
+                      },
+                      {
+                        id: 'MISMATCHED',
+                        label: `Không khớp (${nonRfidGroups.mismatched.length})`,
+                      },
+                    ] as const
+                  ).map((t) => {
+                    const active = nonRfidTab === t.id;
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => setNonRfidTab(t.id)}
+                        className={`min-h-[36px] px-[6px] rounded-[8px] text-[12px] font-medium transition-colors cursor-pointer truncate ${
+                          active
+                            ? 'bg-[#155DFC] text-white'
+                            : 'bg-white border border-[#E5E7EB] text-[#4A5565]'
+                        }`}
+                      >
+                        {t.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+
+            <div className={isRfid ? 'p-[12px] space-y-[10px]' : 'space-y-[10px]'}>
+            {/* SKU Search, Sort & Filter Toolbar */}
+            {(() => {
+              const draftSortOptions: Array<{ key: SkuSortKey; label: string }> = [
+                { key: 'DEFAULT', label: SKU_SORT_LABELS.DEFAULT },
+                { key: 'SKU_ASC', label: SKU_SORT_LABELS.SKU_ASC },
+                { key: 'SKU_DESC', label: SKU_SORT_LABELS.SKU_DESC },
+                { key: 'NAME_ASC', label: SKU_SORT_LABELS.NAME_ASC },
+                { key: 'EXPECTED_DESC', label: SKU_SORT_LABELS.EXPECTED_DESC },
+                { key: 'ACTUAL_DESC', label: SKU_SORT_LABELS.ACTUAL_DESC },
+                { key: 'DISCREPANCY_DESC', label: SKU_SORT_LABELS.DISCREPANCY_DESC },
+                ...(isRfid
+                  ? [{ key: 'INVALID_DESC' as SkuSortKey, label: SKU_SORT_LABELS.INVALID_DESC }]
+                  : []),
+              ];
+              const draftFilterTags: SkuFilterTag[] = isRfid
+                ? ['HAS_INVALID', 'EXCESS', 'SHORTAGE', 'MATCHED']
+                : ['EXCESS', 'SHORTAGE', 'MATCHED'];
+              const presentedDraft = processSkuListPresentation({
+                items: visibleLines,
+                descriptor: {
+                  getId: (l) => l.packingListLineId,
+                  getSkuCode: (l) => l.skuCode,
+                  getProductName: (l) => l.productName,
+                  getExpectedCount: (l) =>
+                    plSummary?.lineTotalsById.get(l.packingListLineId)?.expectedQuantity ?? 0,
+                  getActualCount: (l) =>
+                    isRfid ? l.pendingAcceptedEpcs.length : l.sessionQuantity,
+                  getValidCount: (l) => l.pendingAcceptedEpcs.length,
+                  getInvalidCount: (l) => getUnresolvedInvalidCount(l),
+                  getExcessCount: (l) => {
+                    const rem =
+                      plSummary?.lineTotalsById.get(l.packingListLineId)?.remainingQuantity ?? 0;
+                    const q = isRfid ? l.pendingAcceptedEpcs.length : l.sessionQuantity;
+                    return Math.max(0, q - rem);
+                  },
+                  getMissingCount: (l) => {
+                    const rem =
+                      plSummary?.lineTotalsById.get(l.packingListLineId)?.remainingQuantity ?? 0;
+                    const q = isRfid ? l.pendingAcceptedEpcs.length : l.sessionQuantity;
+                    return Math.max(0, rem - q);
+                  },
+                },
+                searchQuery: skuPresentation.searchQuery,
+                sortKey: skuPresentation.sortKey,
+                filters: skuPresentation.filters,
+              });
+              const hasSearchOrFilter =
+                skuPresentation.searchQuery.trim().length > 0 ||
+                skuPresentation.activeSortFilterCount > 0;
+
+              return (
+                <>
+                  {visibleLines.length > 0 && (
+                    <SkuListSearchFilterBar
+                      value={skuPresentation.searchQuery}
+                      onChange={skuPresentation.setSearchQuery}
+                      totalCount={presentedDraft.totalCount}
+                      visibleCount={presentedDraft.visibleCount}
+                      activeSortFilterCount={skuPresentation.activeSortFilterCount}
+                      activeSortKey={skuPresentation.sortKey}
+                      onOpenSortFilter={() => setSkuFilterSheetOpen(true)}
+                      onResetSortFilter={skuPresentation.resetSortAndFilters}
+                    />
+                  )}
+
+                  {isRfid &&
+                    rfidTab === 'INVALID' &&
+                    presentedDraft.visibleItems.length > 0 && (
+                      <InvalidSkuBulkSelectionBar
+                        visibleCount={presentedDraft.visibleItems.length}
+                        selectAllState={invalidBulkSelection.selectAllState}
+                        impact={invalidBulkSelection.impact}
+                        onToggleSelectAll={
+                          invalidBulkSelection.toggleSelectAllVisible
+                        }
+                        onRequestBulkRemove={
+                          invalidBulkSelection.requestOpenDialog
+                        }
+                      />
                     )}
-                  </button>
-                );
-              })}
+
+                  {visibleLines.length === 0 ? (
+                    isRfid ? (
+                      <div
+                        data-rfid-empty-state="true"
+                        className="py-[40px] px-[20px] flex flex-col items-center justify-center text-center gap-[10px]"
+                      >
+                        <Scan
+                          size={30}
+                          strokeWidth={1.75}
+                          className="text-[#99A1AF]"
+                          aria-hidden="true"
+                        />
+                        <p className="text-[13px] text-[#6A7282]">
+                          {rfidEmptyMessage}
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="rounded-[12px] border border-[#E5E7EB] bg-white p-[20px] text-center text-[13px] text-[#6A7282]">
+                        Không có SKU nào trong mục này.
+                      </div>
+                    )
+                  ) : presentedDraft.visibleItems.length === 0 && hasSearchOrFilter ? (
+                    <EpcSearchEmptyState
+                      onClearSearch={() => {
+                        skuPresentation.clearSearch();
+                        skuPresentation.resetSortAndFilters();
+                      }}
+                    />
+                  ) : (
+                    <div className="space-y-[10px]">
+                      {presentedDraft.visibleItems.map((line, idx) => {
+                        const totals = plSummary?.lineTotalsById.get(
+                          line.packingListLineId
+                        );
+                        const isOrphanedLine = !totals;
+                        const expectedDisplay = totals ? totals.expectedQuantity : 'Lỗi';
+                        const prevRecvDisplay = totals ? totals.receivedQuantity : 'Lỗi';
+                        const remainingNum = totals?.remainingQuantity ?? 0;
+                        const remainingDisplay = totals ? totals.remainingQuantity : 'Lỗi';
+                        const unresolvedInvalid = getUnresolvedInvalidCount(line);
+                        const acceptedCount = line.pendingAcceptedEpcs.length;
+                        const sessionQty = isRfid ? acceptedCount : line.sessionQuantity;
+                        const sessionExcess = totals
+                          ? Math.max(sessionQty - remainingNum, 0)
+                          : 0;
+                        const sequenceLabel = formatEpcSequenceNumber(idx + 1);
+
+                        if (isRfid) {
+                          const hasExcessWarning = !isOrphanedLine && acceptedCount > remainingNum;
+                          const isInvalidTabSelectable =
+                            rfidTab === 'INVALID' && unresolvedInvalid > 0;
+                          const isLineSelected =
+                            isInvalidTabSelectable &&
+                            invalidBulkSelection.isSelected(
+                              line.packingListLineId
+                            );
+                          return (
+                            <div
+                              key={line.packingListLineId}
+                              data-rfid-sku-card="true"
+                              className={`rounded-[12px] border p-[14px] shadow-[0_1px_2px_rgba(16,24,40,0.05)] transition-colors ${
+                                isLineSelected
+                                  ? 'bg-[#FFF5F5] border-[#155DFC]'
+                                  : isOrphanedLine || unresolvedInvalid > 0
+                                    ? 'bg-white border-[#FFC9C9]'
+                                    : hasExcessWarning
+                                      ? 'bg-white border-[#FFD6A7]'
+                                      : acceptedCount > 0
+                                        ? 'bg-white border-[#B9F8CF]'
+                                        : 'bg-white border-[#E5E7EB]'
+                              }`}
+                            >
+                              {/* Row 1: Optional Checkbox + STT + SKU Code + RFID Badge + Functional Detail Chevron */}
+                              <div className="flex items-start justify-between gap-[8px]">
+                                <div className="flex items-start gap-[6px] min-w-0 flex-1">
+                                  {isInvalidTabSelectable && (
+                                    <div className="shrink-0 -mt-[6px]">
+                                      <EpcSelectionCheckbox
+                                        checked={isLineSelected}
+                                        onChange={() =>
+                                          invalidBulkSelection.toggleGroup(
+                                            line.packingListLineId
+                                          )
+                                        }
+                                        ariaLabel={`Chọn SKU ${line.skuCode}`}
+                                      />
+                                    </div>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      selectActiveReceiptLine(
+                                        line.packingListLineId,
+                                        unresolvedInvalid > 0 ? 'INVALID' : 'VALID'
+                                      );
+                                      onNavigate(P10_ROUTE_PATHS.EPC_DETAIL);
+                                    }}
+                                    className="min-w-0 flex-1 text-left cursor-pointer"
+                                  >
+                                    <div className="flex items-center gap-[6px] min-w-0">
+                                      <EpcSequenceBadge
+                                        sequenceLabel={sequenceLabel}
+                                        tone={
+                                          unresolvedInvalid > 0
+                                            ? 'danger'
+                                            : acceptedCount > 0
+                                              ? 'success'
+                                              : 'neutral'
+                                        }
+                                      />
+                                      <p className="min-w-0 truncate text-[14px] leading-[20px] font-bold text-[#101828]">
+                                        {line.skuCode}
+                                      </p>
+                                    </div>
+                                    <p className="mt-[2px] text-[12.5px] leading-[18px] text-[#4A5565] break-words">
+                                      {line.productName}
+                                    </p>
+                                  </button>
+                                </div>
+                                <div className="flex items-center gap-[6px] shrink-0">
+                                  <SupplierReceivingTypeBadge
+                                    type={SupplierReceivingType.RFID}
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      selectActiveReceiptLine(
+                                        line.packingListLineId,
+                                        unresolvedInvalid > 0 ? 'INVALID' : 'VALID'
+                                      );
+                                      onNavigate(P10_ROUTE_PATHS.EPC_DETAIL);
+                                    }}
+                                    aria-label={`Xem chi tiết EPC của ${line.skuCode}`}
+                                    className="p-[2px] -mr-[4px] rounded-[6px] text-[#99A1AF] hover:text-[#4A5565] hover:bg-[#F3F4F6] cursor-pointer"
+                                  >
+                                    <ChevronRight
+                                      size={18}
+                                      data-sku-card-chevron="upper-right"
+                                      aria-hidden="true"
+                                    />
+                                  </button>
+                                </div>
+                              </div>
+
+                              {/* Row 3: Four Primary Quantity Fields (Figma Order, Inline Clean Metadata) */}
+                              <div
+                                data-rfid-sku-quantities="4-fields"
+                                className="mt-[10px] grid grid-cols-4 gap-[6px]"
+                              >
+                                <div className="min-w-0">
+                                  <span className="block text-[11px] leading-[15px] text-[#6A7282] truncate">
+                                    Dự kiến
+                                  </span>
+                                  <span className="mt-[2px] block text-[13px] leading-[18px] font-semibold text-[#101828] tabular-nums">
+                                    {expectedDisplay}
+                                  </span>
+                                </div>
+                                <div className="min-w-0">
+                                  <span className="block text-[11px] leading-[15px] text-[#6A7282] truncate">
+                                    Đã nhận
+                                  </span>
+                                  <span className="mt-[2px] block text-[13px] leading-[18px] font-semibold text-[#101828] tabular-nums">
+                                    {prevRecvDisplay}
+                                  </span>
+                                </div>
+                                <div className="min-w-0">
+                                  <span className="block text-[11px] leading-[15px] text-[#6A7282] truncate">
+                                    Còn lại
+                                  </span>
+                                  <span
+                                    className={`mt-[2px] block text-[13px] leading-[18px] font-semibold tabular-nums ${
+                                      !isOrphanedLine && remainingNum > 0
+                                        ? 'text-[#CA3500]'
+                                        : 'text-[#101828]'
+                                    }`}
+                                  >
+                                    {remainingDisplay}
+                                  </span>
+                                </div>
+                                <div className="min-w-0">
+                                  <span className="block text-[11px] leading-[15px] text-[#6A7282] truncate">
+                                    SL Phiên này
+                                  </span>
+                                  <span
+                                    className={`mt-[2px] block text-[13px] leading-[18px] font-semibold tabular-nums ${
+                                      hasExcessWarning
+                                        ? 'text-[#CA3500]'
+                                        : acceptedCount > 0
+                                          ? 'text-[#008236]'
+                                          : 'text-[#6A7282]'
+                                    }`}
+                                  >
+                                    {acceptedCount}
+                                  </span>
+                                </div>
+                              </div>
+
+                              {/* Preserved Validation & Over-Receipt Notices */}
+                              {unresolvedInvalid > 0 && (
+                                <p className="mt-[8px] text-[12px] font-medium text-[#E7000B]">
+                                  ⚠ {unresolvedInvalid} EPC không hợp lệ cần xử lý trước khi hoàn thành.
+                                </p>
+                              )}
+
+                              {hasExcessWarning && (
+                                <p className="mt-[6px] text-[12px] font-medium text-[#CA3500]">
+                                  ⚠ Nhận dư +{acceptedCount - remainingNum} EPC ({acceptedCount}/{remainingNum})
+                                </p>
+                              )}
+
+                              {/* Row 4: Compact Left-Aligned Action Group (Map EPC + Xem DS EPC) */}
+                              <div className="mt-[12px] flex items-center gap-[8px] flex-wrap">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    selectActiveReceiptLine(line.packingListLineId);
+                                    onNavigate(P10_ROUTE_PATHS.RFID_SCANNER);
+                                  }}
+                                  className="min-h-[36px] px-[12px] rounded-[8px] bg-[#EFF6FF] hover:bg-[#DBEAFE] text-[#155DFC] border border-[#BFDBFE]/70 text-[12.5px] font-semibold inline-flex items-center gap-[6px] cursor-pointer transition-colors"
+                                >
+                                  <Radio size={14} aria-hidden="true" />
+                                  <span>Map EPC</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    selectActiveReceiptLine(line.packingListLineId);
+                                    onNavigate(P10_ROUTE_PATHS.EPC_DETAIL);
+                                  }}
+                                  className="min-h-[36px] px-[12px] rounded-[8px] bg-[#F3F4F6] hover:bg-[#E5E7EB] text-[#364153] text-[12.5px] font-medium inline-flex items-center gap-[6px] cursor-pointer transition-colors"
+                                >
+                                  <Tag size={14} aria-hidden="true" />
+                                  <span>Xem DS EPC</span>
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        }
+
+                        // Non-RFID SKU Card (out of scope — preserved unchanged)
+                        return (
+                          <button
+                            key={line.packingListLineId}
+                            type="button"
+                            onClick={() => {
+                              selectActiveReceiptLine(line.packingListLineId);
+                              onNavigate(P10_ROUTE_PATHS.QUANTITY_INPUT);
+                            }}
+                            className={`w-full text-left rounded-[12px] border bg-white p-[14px] hover:border-[#155DFC] transition-colors cursor-pointer space-y-[10px] ${
+                              isOrphanedLine
+                                ? 'border-[#FFC9C9]'
+                                : sessionExcess > 0
+                                  ? 'border-[#FFD6A7]'
+                                  : sessionQty > 0 && sessionQty === remainingNum
+                                    ? 'border-[#B9F8CF]'
+                                    : 'border-[#E5E7EB]'
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-[8px]">
+                              <div className="min-w-0">
+                                <p className="text-[14px] font-semibold text-[#101828]">
+                                  {line.skuCode}
+                                </p>
+                                <p className="text-[13px] text-[#4A5565] truncate">
+                                  {line.productName}
+                                </p>
+                              </div>
+                              <span className="inline-flex items-center gap-[4px] text-[12px] font-medium text-[#155DFC] shrink-0">
+                                <Edit3 size={14} />
+                                <span>{sessionQty > 0 ? 'Sửa SL' : 'Nhập SL'}</span>
+                                <ChevronRight
+                                  size={18}
+                                  data-sku-card-chevron="upper-right"
+                                  className="text-[#99A1AF] shrink-0"
+                                  aria-hidden="true"
+                                />
+                              </span>
+                            </div>
+
+                            <div className="grid grid-cols-4 gap-[6px] text-[11px] text-center">
+                              <div className="rounded-[8px] bg-[#F9FAFB] p-[6px]">
+                                <span className="text-[#6A7282] block">Dự kiến</span>
+                                <span className="text-[13px] font-semibold text-[#101828]">
+                                  {expectedDisplay}
+                                </span>
+                              </div>
+                              <div className="rounded-[8px] bg-[#F9FAFB] p-[6px]">
+                                <span className="text-[#6A7282] block">Đã nhận</span>
+                                <span className="text-[13px] font-semibold text-[#101828]">
+                                  {prevRecvDisplay}
+                                </span>
+                              </div>
+                              <div className="rounded-[8px] bg-[#EFF6FF] p-[6px]">
+                                <span className="text-[#1447E6] block">Còn lại</span>
+                                <span className="text-[13px] font-semibold text-[#1447E6]">
+                                  {remainingDisplay}
+                                </span>
+                              </div>
+                              <div
+                                className={`rounded-[8px] p-[6px] ${
+                                  sessionExcess > 0
+                                    ? 'bg-[#FFF7ED] border border-[#FFD6A7]'
+                                    : sessionQty > 0
+                                      ? 'bg-[#F0FDF4]'
+                                      : 'bg-[#F9FAFB]'
+                                }`}
+                              >
+                                <span
+                                  className={`block ${
+                                    sessionExcess > 0
+                                      ? 'text-[#CA3500]'
+                                      : sessionQty > 0
+                                        ? 'text-[#008236]'
+                                        : 'text-[#6A7282]'
+                                  }`}
+                                >
+                                  Phiên này
+                                </span>
+                                <span
+                                  className={`text-[13px] font-semibold ${
+                                    sessionExcess > 0
+                                      ? 'text-[#CA3500]'
+                                      : sessionQty > 0
+                                        ? 'text-[#008236]'
+                                        : 'text-[#101828]'
+                                  }`}
+                                >
+                                  {sessionQty}
+                                </span>
+                              </div>
+                            </div>
+
+                            {sessionExcess > 0 && (
+                              <div className="rounded-[8px] bg-[#FFF7ED] border border-[#FFD6A7] px-[10px] py-[6px] text-[12px] font-medium text-[#CA3500]">
+                                Cảnh báo dư: +{sessionExcess} so với số lượng còn lại ({remainingNum})
+                              </div>
+                            )}
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
 
@@ -1523,35 +1990,37 @@ export const SupplierReceivingEditorScreen: React.FC<
                 </>
               );
             })()}
+            </div>
           </section>
 
-        {/* Collapsible Prototype QC Helper (rollback simulation) */}
-        <section className="rounded-[10px] border border-[#E5E7EB] bg-white overflow-hidden">
-          <button
-            type="button"
-            onClick={() => setQcPanelOpen((p) => !p)}
-            className="w-full min-h-[40px] px-[14px] flex items-center justify-between text-[12px] font-semibold text-[#4A5565] cursor-pointer"
-          >
-            <span>Tùy chọn kiểm thử giao dịch (Prototype QC)</span>
-            {qcPanelOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
-          </button>
-          {qcPanelOpen && (
-            <div className="px-[14px] pb-[12px] pt-[6px] border-t border-[#F3F4F6]">
-              <label className="flex items-center gap-[8px] text-[12px] text-[#364153] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={simulateNextCommitFailure}
-                  onChange={(e) =>
-                    setSimulateNextCommitFailure(e.target.checked)
-                  }
-                />
-                <span>
-                  Mô phỏng lỗi ghi dữ liệu ở lần Hoàn thành kế tiếp (kiểm tra rollback)
-                </span>
-              </label>
-            </div>
-          )}
-        </section>
+          {/* Collapsible Prototype QC Helper (rollback simulation — preserved, collapsed by default) */}
+          <section className="rounded-[10px] border border-[#E5E7EB] bg-white overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setQcPanelOpen((p) => !p)}
+              className="w-full min-h-[40px] px-[14px] flex items-center justify-between text-[12px] font-semibold text-[#4A5565] cursor-pointer"
+            >
+              <span>Tùy chọn kiểm thử giao dịch (Prototype QC)</span>
+              {qcPanelOpen ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+            </button>
+            {qcPanelOpen && (
+              <div className="px-[14px] pb-[12px] pt-[6px] border-t border-[#F3F4F6]">
+                <label className="flex items-center gap-[8px] text-[12px] text-[#364153] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={simulateNextCommitFailure}
+                    onChange={(e) =>
+                      setSimulateNextCommitFailure(e.target.checked)
+                    }
+                  />
+                  <span>
+                    Mô phỏng lỗi ghi dữ liệu ở lần Hoàn thành kế tiếp (kiểm tra rollback)
+                  </span>
+                </label>
+              </div>
+            )}
+          </section>
+        </div>
       </main>
 
       {/* Global Floating Action Menu: Hoàn thành Phiếu Nhập + Lưu tạm + Hủy phiếu (persisted DRAFT only) */}
@@ -1587,14 +2056,58 @@ export const SupplierReceivingEditorScreen: React.FC<
                 } satisfies GlobalFloatingActionItem,
               ]
             : []),
+          createReturnToListFabAction(handleRequestReturnToList, {
+            id: 'p10-draft-return-to-list',
+          }),
         ]}
         hidden={
           draftDialogOpen ||
           completeDialogOpen ||
           cancelDraftDialogOpen ||
+          returnGuardOpen ||
           skuFilterSheetOpen ||
-          Boolean(pendingRecovery)
+          Boolean(pendingRecovery) ||
+          invalidBulkSelection.dialogOpen
         }
+      />
+
+      <BulkInvalidEpcRemovalDialog
+        open={invalidBulkSelection.dialogOpen}
+        impact={invalidBulkSelection.impact}
+        isSubmitting={invalidBulkSelection.isSubmitting}
+        onCancel={invalidBulkSelection.closeDialog}
+        onConfirm={() => {
+          void invalidBulkSelection.confirmRemoval((currentImpact) => {
+            const byLine = new Map<string, string[]>();
+            for (const encoded of currentImpact.targetInvalidIds) {
+              const sepIdx = encoded.indexOf('::');
+              if (sepIdx <= 0) continue;
+              const lineId = encoded.slice(0, sepIdx);
+              const obsId = encoded.slice(sepIdx + 2);
+              if (!obsId) continue;
+              const list = byLine.get(lineId) ?? [];
+              list.push(obsId);
+              byLine.set(lineId, list);
+            }
+            const targets = Array.from(byLine.entries()).map(
+              ([packingListLineId, observationIds]) => ({
+                packingListLineId,
+                observationIds,
+              })
+            );
+            const resolvedCount =
+              resolveInvalidObservationsAcrossLines(targets);
+            if (resolvedCount > 0) {
+              showToast(
+                formatInvalidSkuRemovalSuccessToast(
+                  resolvedCount,
+                  currentImpact.retainedValidEpcCount
+                ),
+                'success'
+              );
+            }
+          });
+        }}
       />
 
       <DraftRecoveryDialog
@@ -1635,6 +2148,21 @@ export const SupplierReceivingEditorScreen: React.FC<
         impactDescription={`Chỉ hủy phiếu nhập tạm ${workingReceipt.documentCode}. Phiếu đóng gói nguồn ${workingReceipt.packingListCode}, số lượng lũy kế PL, tồn kho và phân bổ hàng hoàn sẽ không bị thay đổi.`}
         onCancel={() => setCancelDraftDialogOpen(false)}
         onConfirm={handleConfirmCancelDraft}
+      />
+
+      <ReturnToListGuardDialog
+        open={returnGuardOpen}
+        kind={returnGuardKind}
+        canSaveDraft={returnCanSaveDraft}
+        documentCode={workingReceipt.documentCode}
+        saveError={returnSaveError}
+        onStay={() => {
+          setReturnGuardOpen(false);
+          setReturnSaveError(null);
+        }}
+        onSaveAndReturn={handleSaveDraftAndReturn}
+        onDiscardAndReturn={handleDiscardAndReturn}
+        onConfirmCleanDraftReturn={handleCleanDraftReturn}
       />
     </MobileAppShell>
   );

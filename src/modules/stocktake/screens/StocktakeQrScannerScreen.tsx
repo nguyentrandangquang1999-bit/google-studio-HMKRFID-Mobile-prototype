@@ -13,13 +13,26 @@ import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
 import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
-import { ResolvedLocationHierarchy } from '../../../domain/models/locationTransfer';
+import {
+  createReturnToListFabAction,
+  ReturnToListGuardDialog,
+} from '../../../components/shared/ReturnToListControls';
+import {
+  evaluateReturnToListGuard,
+  ReturnToListDecisionMode,
+} from '../../../services/navigation/returnToListPolicy';
 import { LocationType } from '../../../domain/models/types';
 import {
+  getRoomsForWarehouse,
   getSelectableLeafBinsForWarehouse,
-  validateQrCodeForDestination,
+  getShelvesForRoom,
 } from '../../location-transfer/services/locationHierarchyService';
 import { P5_ROUTE_PATHS } from '../p5Routes';
+import {
+  getStocktakeScopeLevelLabel,
+  ResolvedStocktakeLocationScope,
+  validateQrCodeForStocktakeScope,
+} from '../services/stocktakeSnapshotService';
 import { useStocktake } from '../state/StocktakeContext';
 
 interface QrToastState {
@@ -28,23 +41,25 @@ interface QrToastState {
 }
 
 /**
- * Stocktake QR Location Scanner Screen (Section XVI — Sources 2459:341, 2459:392, 2459:398).
- * - Records exactly 01 valid location candidate per scan attempt.
- * - Does not add to setup list until user taps "Lưu kết quả".
- * - Keeps prior valid candidate intact if an unrelated scan capture fails.
+ * Stocktake QR Location Scanner Screen (Refinement #12 REQ-01).
+ * - Supports scanning QR codes at any valid level in the active warehouse (Phòng / Kệ / Ô).
+ * - Records exactly 01 valid Location Scope candidate per scan attempt.
+ * - Sets the single active Location Scope on "Lưu kết quả" and hydrates the 4-level dropdowns.
  */
 export const StocktakeQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
   activeWarehouse,
   onNavigate,
   onBack,
 }) => {
-  const { dataset, addCreateLocationId, showToast } = useStocktake();
+  const { dataset, setCreateLocationScope, showToast } = useStocktake();
 
   const [scannedCandidate, setScannedCandidate] =
-    useState<ResolvedLocationHierarchy | null>(null);
+    useState<ResolvedStocktakeLocationScope | null>(null);
   const [qrToast, setQrToast] = useState<QrToastState | null>(null);
   const [simPanelOpen, setSimPanelOpen] = useState(true);
   const [manualQrInput, setManualQrInput] = useState('');
+  const [returnGuardMode, setReturnGuardMode] =
+    useState<ReturnToListDecisionMode | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -60,6 +75,20 @@ export const StocktakeQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
     [dataset, activeWarehouse.id]
   );
 
+  const validWarehouseRooms = useMemo(
+    () => getRoomsForWarehouse(dataset, activeWarehouse.id),
+    [dataset, activeWarehouse.id]
+  );
+
+  const validWarehouseShelves = useMemo(() => {
+    return validWarehouseRooms.flatMap((room) =>
+      getShelvesForRoom(dataset, activeWarehouse.id, room.id).map((shelf) => ({
+        room,
+        shelf,
+      }))
+    );
+  }, [dataset, activeWarehouse.id, validWarehouseRooms]);
+
   const foreignWarehouseBin = useMemo(
     () =>
       dataset.locations.find(
@@ -67,16 +96,6 @@ export const StocktakeQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
           l.warehouseId !== activeWarehouse.id &&
           l.locationType === LocationType.BIN &&
           l.active !== false
-      ),
-    [dataset.locations, activeWarehouse.id]
-  );
-
-  const nonLeafRoom = useMemo(
-    () =>
-      dataset.locations.find(
-        (l) =>
-          l.warehouseId === activeWarehouse.id &&
-          l.locationType === LocationType.ROOM
       ),
     [dataset.locations, activeWarehouse.id]
   );
@@ -95,18 +114,18 @@ export const StocktakeQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
     rawQrCode: string,
     controlledFailureReason?: string
   ) => {
-    const result = validateQrCodeForDestination(
+    const result = validateQrCodeForStocktakeScope(
       dataset,
       rawQrCode,
       activeWarehouse.id,
       { controlledFailureReason }
     );
 
-    if (result.valid && result.hierarchy) {
-      setScannedCandidate(result.hierarchy);
+    if (result.valid && result.scope && result.scope.fullPath) {
+      setScannedCandidate(result.scope);
       showQrToast({
         kind: 'SUCCESS',
-        message: result.hierarchy.fullPath,
+        message: result.scope.fullPath,
       });
     } else {
       // Do NOT clear an earlier valid candidate on an unrelated failure
@@ -125,15 +144,25 @@ export const StocktakeQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
   };
 
   const handleSaveResult = () => {
-    if (!scannedCandidate) return;
-    const res = addCreateLocationId(scannedCandidate.binId);
-    if (!res.added && res.duplicate) {
-      showToast('Vị trí đã có trong danh sách cần kiểm.');
-    } else if (!res.added) {
+    if (!scannedCandidate?.scopeId) return;
+    const res = setCreateLocationScope(scannedCandidate.scopeId);
+    if (!res.applied) {
       showToast(res.errorMessage ?? 'Không thể lưu vị trí đã quét.');
       return;
     }
     onNavigate(P5_ROUTE_PATHS.CREATE);
+  };
+
+  const handleRequestReturnToList = () => {
+    const decision = evaluateReturnToListGuard({
+      isActiveScanner: true,
+      hasUnrecordedScanData: Boolean(scannedCandidate),
+    });
+    if (decision.mode === 'DIRECT') {
+      onNavigate(P5_ROUTE_PATHS.LIST);
+      return;
+    }
+    setReturnGuardMode(decision.mode);
   };
 
   return (
@@ -239,6 +268,31 @@ export const StocktakeQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
 
             {simPanelOpen && (
               <div className="px-[14px] pb-[14px] pt-[8px] border-t border-[#F3F4F6] space-y-[10px]">
+                {/* Room & Shelf level QR options */}
+                <div className="flex flex-wrap gap-[6px]">
+                  {validWarehouseRooms.map((room) => (
+                    <button
+                      key={room.id}
+                      type="button"
+                      onClick={() => handleQrCapture(room.qrCode ?? room.id)}
+                      className="px-[10px] py-[6px] rounded-[8px] border border-[#C7D2FE] bg-[#EEF2FF] hover:bg-[#E0E7FF] text-[12px] font-medium text-[#3730A3] cursor-pointer"
+                    >
+                      Phòng: {room.name}
+                    </button>
+                  ))}
+                  {validWarehouseShelves.map(({ room, shelf }) => (
+                    <button
+                      key={shelf.id}
+                      type="button"
+                      onClick={() => handleQrCapture(shelf.qrCode ?? shelf.id)}
+                      className="px-[10px] py-[6px] rounded-[8px] border border-[#C7D2FE] bg-[#EEF2FF] hover:bg-[#E0E7FF] text-[12px] font-medium text-[#3730A3] cursor-pointer"
+                    >
+                      Kệ: {room.name} › {shelf.name}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Leaf BIN QR options */}
                 <div className="flex flex-wrap gap-[6px]">
                   {validWarehouseBins.map(({ location, hierarchy }) => (
                     <button
@@ -269,17 +323,6 @@ export const StocktakeQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
                       Lỗi: Vị trí kho khác
                     </button>
                   )}
-                  {nonLeafRoom && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        handleQrCapture(nonLeafRoom.qrCode ?? nonLeafRoom.id)
-                      }
-                      className="px-[10px] py-[6px] rounded-[8px] border border-[#FFC9C9] bg-[#FEF2F2] text-[12px] font-medium text-[#C10007] cursor-pointer"
-                    >
-                      Lỗi: Không phải Ô
-                    </button>
-                  )}
                   <button
                     type="button"
                     onClick={() =>
@@ -302,7 +345,7 @@ export const StocktakeQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
                     type="text"
                     value={manualQrInput}
                     onChange={(e) => setManualQrInput(e.target.value)}
-                    placeholder="Nhập mã QR vị trí (vd: QR-LOC-B-R3-S2-B1)"
+                    placeholder="Nhập mã QR vị trí (vd: QR-LOC-A-R1, QR-LOC-A-R1-S1-B1)"
                     className="flex-1 min-w-0 h-[36px] px-[10px] rounded-[8px] border border-[#D1D5DC] text-[12px] text-[#101828]"
                   />
                   <button
@@ -323,11 +366,16 @@ export const StocktakeQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
             Vị trí đã quét
           </h2>
 
-          {scannedCandidate ? (
+          {scannedCandidate?.fullPath ? (
             <div className="rounded-[10px] border border-[#BEDBFF] bg-white px-[14px] py-[12px] flex items-center justify-between gap-[10px]">
-              <span className="text-[14px] font-medium text-[#101828] break-words min-w-0">
-                {scannedCandidate.fullPath}
-              </span>
+              <div className="min-w-0">
+                <span className="block text-[11px] font-semibold text-[#1447E6] uppercase tracking-wide">
+                  Cấp {getStocktakeScopeLevelLabel(scannedCandidate.scopeLevel)}
+                </span>
+                <span className="mt-[2px] block text-[14px] font-medium text-[#101828] break-words">
+                  {scannedCandidate.fullPath}
+                </span>
+              </div>
               <button
                 type="button"
                 onClick={() => setScannedCandidate(null)}
@@ -372,8 +420,23 @@ export const StocktakeQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
               ? 'Vui lòng quét 1 vị trí hợp lệ trước khi lưu'
               : undefined,
           },
+          createReturnToListFabAction(handleRequestReturnToList, {
+            id: 'p5-qr-return-to-list',
+          }),
         ]}
+        hidden={returnGuardMode !== null}
         ariaLabel="Thao tác quét vị trí"
+      />
+
+      <ReturnToListGuardDialog
+        mode={returnGuardMode}
+        descriptionOverride="Vị trí vừa quét QR chưa được lưu vào phạm vi kiểm kê. Bạn muốn ở lại hay bỏ kết quả quét và về danh sách phiếu kiểm kê?"
+        onStay={() => setReturnGuardMode(null)}
+        onConfirmReturn={() => {
+          setReturnGuardMode(null);
+          setScannedCandidate(null);
+          onNavigate(P5_ROUTE_PATHS.LIST);
+        }}
       />
     </MobileAppShell>
   );

@@ -142,6 +142,21 @@ export function evaluateDisposalCompletionEligibility(
 
   // Revalidate every accepted EPC against current shared domain data (Section XXIX)
   const revalidation = revalidateDraftDisposalDocument(dataset, doc);
+
+  // User Req 1: Block completion while ANY invalid scanned EPC remains on the draft document
+  const rejectedCount = doc.rejectedScannedEpcs?.length ?? 0;
+  if (rejectedCount > 0) {
+    const invalidMsg = `Còn ${rejectedCount} EPC không hợp lệ. Vui lòng xóa toàn bộ EPC không hợp lệ trước khi hoàn thành phiếu xuất hủy.`;
+    return {
+      allowed: false,
+      reason: invalidMsg,
+      revalidation,
+      blockingReasons: [invalidMsg, ...revalidation.blockingReasons],
+      materialChangeWarnings: revalidation.materialChangeWarnings,
+      requiresFreshReview: false,
+    };
+  }
+
   if (revalidation.hasBlockingInvalidLines) {
     return {
       allowed: false,

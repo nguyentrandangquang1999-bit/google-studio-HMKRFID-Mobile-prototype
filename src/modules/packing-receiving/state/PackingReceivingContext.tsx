@@ -40,8 +40,10 @@ import { mockDomainRepository } from '../../../services/repositories/mockReposit
 import { useActorPermission } from '../../../state/auth/ActorPermissionContext';
 import { useWarehouseContext } from '../../../state/warehouse/WarehouseContext';
 import {
+  classifyRfidSkuLine,
   getPackingListsFromDataset,
   getSupplierReceivingDocumentsFromDataset,
+  RfidReceivingSkuTab,
 } from '../services/packingListReadModel';
 import { ensureP10FixturesSeeded } from '../services/packingReceivingFixtureProvider';
 import { P10NavigationGuardReason } from '../services/receivingNavigationGuard';
@@ -58,6 +60,7 @@ import {
   createWorkingReceivingDocument,
   P10DraftCancellationResult,
   resolveInvalidObservationInWorkingReceipt,
+  resolveInvalidObservationsAcrossLinesInWorkingReceipt,
   resolveInvalidObservationsInWorkingReceipt,
   SaveSupplierReceivingDraftResult,
   saveSupplierReceivingDraft,
@@ -79,6 +82,7 @@ export interface P10ToastMessage {
 
 export type P10ReceiptEntryOrigin = 'PL_DETAIL' | 'RECEIVING_LIST';
 export type P10PlDetailBackOrigin = 'PACKING_LISTS' | 'RECEIVING_LIST';
+export type P10SelectPlBackOrigin = 'RECEIVING_LIST' | 'PACKING_LISTS';
 
 export interface P10LiveGuardState {
   hasDirtyReceipt: boolean;
@@ -100,6 +104,36 @@ const DEFAULT_EPC_DETAIL_UI_STATE: P10EpcDetailUiState = {
   strictEditSnapshot: null,
 };
 
+function computeDefaultP10RfidTab(
+  receipt: SupplierReceivingDocument | null
+): RfidReceivingSkuTab {
+  if (!receipt || receipt.receivingType !== SupplierReceivingType.RFID) {
+    return 'UNSCANNED';
+  }
+  let hasInvalid = false;
+  let hasValid = false;
+  for (const line of receipt.receiptLines) {
+    const cls = classifyRfidSkuLine(line);
+    if (cls === 'INVALID') {
+      hasInvalid = true;
+    } else if (cls === 'VALID') {
+      hasValid = true;
+    }
+  }
+  if (hasInvalid) return 'INVALID';
+  if (hasValid) return 'VALID';
+  return 'UNSCANNED';
+}
+
+function hasAnyUnresolvedP10Invalid(
+  receipt: SupplierReceivingDocument | null
+): boolean {
+  if (!receipt) return false;
+  return receipt.receiptLines.some((line) =>
+    line.pendingInvalidObservations.some((obs) => !obs.resolved)
+  );
+}
+
 interface PackingReceivingContextValue {
   dataset: SharedDomainDataset;
   packingLists: PackingListDocument[];
@@ -109,6 +143,8 @@ interface PackingReceivingContextValue {
   scopedReceivingPlId: string | null;
   plDetailBackOrigin: P10PlDetailBackOrigin;
   setPlDetailBackOrigin: (origin: P10PlDetailBackOrigin) => void;
+  selectPlBackOrigin: P10SelectPlBackOrigin;
+  setSelectPlBackOrigin: (origin: P10SelectPlBackOrigin) => void;
   workingReceipt: SupplierReceivingDocument | null;
   workingReceiptDirty: boolean;
   isWorkingReceiptPersistedDraft: boolean;
@@ -118,6 +154,8 @@ interface PackingReceivingContextValue {
   setEpcDetailStrictEditMode: (enabled: boolean) => void;
   epcDetailUiState: P10EpcDetailUiState;
   setEpcDetailUiState: React.Dispatch<React.SetStateAction<P10EpcDetailUiState>>;
+  editorRfidTab: RfidReceivingSkuTab;
+  setEditorRfidTab: React.Dispatch<React.SetStateAction<RfidReceivingSkuTab>>;
   simulateNextCommitFailure: boolean;
   setSimulateNextCommitFailure: (enabled: boolean) => void;
   toast: P10ToastMessage | null;
@@ -143,7 +181,10 @@ interface PackingReceivingContextValue {
     receiptId: string,
     origin?: P10ReceiptEntryOrigin
   ) => SupplierReceivingDocument | null;
-  selectActiveReceiptLine: (packingListLineId: string | null) => void;
+  selectActiveReceiptLine: (
+    packingListLineId: string | null,
+    initialTab?: 'VALID' | 'INVALID'
+  ) => void;
   applyScanToActiveLine: (params: {
     packingListLineId: string;
     evaluation: EvaluatedReceivingScanResult;
@@ -172,6 +213,12 @@ interface PackingReceivingContextValue {
   resolveInvalidObservations: (
     packingListLineId: string,
     observationIds: string[]
+  ) => number;
+  resolveInvalidObservationsAcrossLines: (
+    targets: ReadonlyArray<{
+      packingListLineId: string;
+      observationIds: readonly string[];
+    }>
   ) => number;
   restoreWorkingReceiptSnapshot: (snapshot: SupplierReceivingDocument) => void;
   setNonRfidQuantity: (packingListLineId: string, quantity: number) => void;
@@ -236,6 +283,8 @@ export const PackingReceivingProvider: React.FC<{
   );
   const [plDetailBackOrigin, setPlDetailBackOrigin] =
     useState<P10PlDetailBackOrigin>('PACKING_LISTS');
+  const [selectPlBackOrigin, setSelectPlBackOrigin] =
+    useState<P10SelectPlBackOrigin>('RECEIVING_LIST');
   const [workingReceipt, setWorkingReceipt] =
     useState<SupplierReceivingDocument | null>(null);
   const [workingReceiptDirty, setWorkingReceiptDirty] = useState(false);
@@ -247,6 +296,8 @@ export const PackingReceivingProvider: React.FC<{
   const [epcDetailStrictEditMode, setEpcDetailStrictEditMode] = useState(false);
   const [epcDetailUiState, setEpcDetailUiState] =
     useState<P10EpcDetailUiState>(DEFAULT_EPC_DETAIL_UI_STATE);
+  const [editorRfidTab, setEditorRfidTab] =
+    useState<RfidReceivingSkuTab>('UNSCANNED');
   const [simulateNextCommitFailure, setSimulateNextCommitFailure] =
     useState(false);
   const [toast, setToast] = useState<P10ToastMessage | null>(null);
@@ -330,6 +381,7 @@ export const PackingReceivingProvider: React.FC<{
       setSelectedPackingListId(null);
       setScopedReceivingPlId(null);
       setPlDetailBackOrigin('PACKING_LISTS');
+      setSelectPlBackOrigin('RECEIVING_LIST');
       setWorkingReceipt(null);
       setActiveReceiptLineId(null);
       setEpcDetailUiState(DEFAULT_EPC_DETAIL_UI_STATE);
@@ -495,16 +547,23 @@ export const PackingReceivingProvider: React.FC<{
   }, []);
 
   const selectActiveReceiptLine = useCallback(
-    (packingListLineId: string | null) => {
+    (
+      packingListLineId: string | null,
+      initialTab?: 'VALID' | 'INVALID'
+    ) => {
       setActiveReceiptLineId(packingListLineId);
       setEpcDetailUiState((prev) =>
-        prev.lineId === packingListLineId
+        prev.lineId === packingListLineId && !initialTab
           ? prev
           : {
               lineId: packingListLineId,
-              activeTab: 'VALID',
-              searchQuery: '',
-              strictEditSnapshot: null,
+              activeTab: initialTab ?? 'VALID',
+              searchQuery:
+                prev.lineId === packingListLineId ? prev.searchQuery : '',
+              strictEditSnapshot:
+                prev.lineId === packingListLineId
+                  ? prev.strictEditSnapshot
+                  : null,
             }
       );
     },
@@ -530,6 +589,7 @@ export const PackingReceivingProvider: React.FC<{
       setSelectedPackingListId(pl.id);
       setReceiptEntryOrigin(origin);
       setWorkingReceipt(fresh);
+      setEditorRfidTab('UNSCANNED');
       setActiveReceiptLineId(null);
       setEpcDetailUiState(DEFAULT_EPC_DETAIL_UI_STATE);
       setDirtySync(false);
@@ -561,6 +621,7 @@ export const PackingReceivingProvider: React.FC<{
       setSelectedPackingListId(found.packingListId);
       setReceiptEntryOrigin(origin);
       setWorkingReceipt(found);
+      setEditorRfidTab(computeDefaultP10RfidTab(found));
       setActiveReceiptLineId(null);
       setEpcDetailUiState(DEFAULT_EPC_DETAIL_UI_STATE);
       setDirtySync(false);
@@ -630,18 +691,73 @@ export const PackingReceivingProvider: React.FC<{
     }) => {
       setWorkingReceipt((prev) => {
         if (!prev || prev.status !== SupplierReceivingStatus.DRAFT) return prev;
-        return applyScanCaptureToWorkingReceipt({
+        const next = applyScanCaptureToWorkingReceipt({
           receipt: prev,
           packingListLineId: params.packingListLineId,
           evaluation: params.evaluation,
           sessionId: params.sessionId,
           rawCount: params.rawCount,
         });
+        setEditorRfidTab(computeDefaultP10RfidTab(next));
+        return next;
       });
       setDirtySync(true);
       setHasPendingScanAttempt(false);
     },
     [setDirtySync, setHasPendingScanAttempt]
+  );
+
+  const persistReceiptAutoSync = useCallback(
+    (nextReceipt: SupplierReceivingDocument): SupplierReceivingDocument => {
+      if (
+        !activeWarehouse ||
+        nextReceipt.status !== SupplierReceivingStatus.DRAFT
+      ) {
+        setWorkingReceipt(nextReceipt);
+        setDirtySync(true);
+        return nextReceipt;
+      }
+
+      const saveRes = saveSupplierReceivingDraft(mockDomainRepository, {
+        workingReceipt: nextReceipt,
+        activeWarehouseId: activeWarehouse.id,
+        actor: activeActor,
+      });
+
+      if (saveRes.success && saveRes.document) {
+        clearRecoveryCheckpoint({
+          actorId: activeActor.actorId,
+          warehouseId: activeWarehouse.id,
+          moduleId: 'P10',
+          documentId: isWorkingReceiptPersistedDraft ? nextReceipt.id : null,
+          workingSessionId: nextReceipt.id,
+        });
+        clearRecoveryCheckpoint({
+          actorId: activeActor.actorId,
+          warehouseId: activeWarehouse.id,
+          moduleId: 'P10',
+          documentId: saveRes.document.id,
+          workingSessionId: saveRes.document.id,
+        });
+        setRecoverySavedAt(null);
+        setRecoverySaveError(null);
+        setPendingRecovery(null);
+        setRecoveryTick((t) => t + 1);
+        setWorkingReceipt(saveRes.document);
+        setDirtySync(false);
+        return saveRes.document;
+      }
+
+      setWorkingReceipt(nextReceipt);
+      setDirtySync(true);
+      return nextReceipt;
+    },
+    [
+      activeWarehouse,
+      activeActor,
+      isWorkingReceiptPersistedDraft,
+      setDirtySync,
+    ]
   );
 
   const commitScanToActiveLine = useCallback(
@@ -680,11 +796,15 @@ export const PackingReceivingProvider: React.FC<{
       });
 
       if (res.success) {
-        if (!res.emptySession) {
-          setWorkingReceipt(res.updatedReceipt);
-          setDirtySync(true);
-        }
         setHasPendingScanAttempt(false);
+        if (!res.emptySession) {
+          const persisted = persistReceiptAutoSync(res.updatedReceipt);
+          setEditorRfidTab(computeDefaultP10RfidTab(persisted));
+          return {
+            ...res,
+            updatedReceipt: persisted,
+          };
+        }
       }
       return res;
     },
@@ -692,24 +812,37 @@ export const PackingReceivingProvider: React.FC<{
       workingReceipt,
       activeWarehouse,
       activeActor,
-      setDirtySync,
+      persistReceiptAutoSync,
       setHasPendingScanAttempt,
     ]
   );
 
   const unassignEpcCandidate = useCallback(
     (packingListLineId: string, candidateId: string) => {
-      setWorkingReceipt((prev) => {
-        if (!prev || prev.status !== SupplierReceivingStatus.DRAFT) return prev;
-        return unassignAcceptedEpcFromWorkingReceipt(
-          prev,
-          packingListLineId,
-          candidateId
-        );
-      });
-      setDirtySync(true);
+      if (
+        !workingReceipt ||
+        workingReceipt.status !== SupplierReceivingStatus.DRAFT
+      ) {
+        return;
+      }
+      const next = unassignAcceptedEpcFromWorkingReceipt(
+        workingReceipt,
+        packingListLineId,
+        candidateId
+      );
+      if (isWorkingReceiptPersistedDraft) {
+        persistReceiptAutoSync(next);
+      } else {
+        setWorkingReceipt(next);
+        setDirtySync(true);
+      }
     },
-    [setDirtySync]
+    [
+      workingReceipt,
+      isWorkingReceiptPersistedDraft,
+      persistReceiptAutoSync,
+      setDirtySync,
+    ]
   );
 
   const unassignEpcCandidates = useCallback(
@@ -726,27 +859,53 @@ export const PackingReceivingProvider: React.FC<{
         candidateIds
       );
       if (res.removedCount > 0) {
-        setWorkingReceipt(res.receipt);
-        setDirtySync(true);
+        if (isWorkingReceiptPersistedDraft) {
+          persistReceiptAutoSync(res.receipt);
+        } else {
+          setWorkingReceipt(res.receipt);
+          setDirtySync(true);
+        }
       }
       return res.removedCount;
     },
-    [workingReceipt, setDirtySync]
+    [
+      workingReceipt,
+      isWorkingReceiptPersistedDraft,
+      persistReceiptAutoSync,
+      setDirtySync,
+    ]
   );
 
   const resolveInvalidObservation = useCallback(
     (packingListLineId: string, observationId: string) => {
-      setWorkingReceipt((prev) => {
-        if (!prev || prev.status !== SupplierReceivingStatus.DRAFT) return prev;
-        return resolveInvalidObservationInWorkingReceipt(
-          prev,
-          packingListLineId,
-          observationId
-        );
-      });
-      setDirtySync(true);
+      if (
+        !workingReceipt ||
+        workingReceipt.status !== SupplierReceivingStatus.DRAFT
+      ) {
+        return;
+      }
+      const hadInvalid = hasAnyUnresolvedP10Invalid(workingReceipt);
+      const next = resolveInvalidObservationInWorkingReceipt(
+        workingReceipt,
+        packingListLineId,
+        observationId
+      );
+      if (isWorkingReceiptPersistedDraft) {
+        persistReceiptAutoSync(next);
+      } else {
+        setWorkingReceipt(next);
+        setDirtySync(true);
+      }
+      if (hadInvalid && !hasAnyUnresolvedP10Invalid(next)) {
+        setEditorRfidTab('VALID');
+      }
     },
-    [setDirtySync]
+    [
+      workingReceipt,
+      isWorkingReceiptPersistedDraft,
+      persistReceiptAutoSync,
+      setDirtySync,
+    ]
   );
 
   const resolveInvalidObservations = useCallback(
@@ -757,18 +916,70 @@ export const PackingReceivingProvider: React.FC<{
       ) {
         return 0;
       }
+      const hadInvalid = hasAnyUnresolvedP10Invalid(workingReceipt);
       const res = resolveInvalidObservationsInWorkingReceipt(
         workingReceipt,
         packingListLineId,
         observationIds
       );
       if (res.resolvedCount > 0) {
-        setWorkingReceipt(res.receipt);
-        setDirtySync(true);
+        if (isWorkingReceiptPersistedDraft) {
+          persistReceiptAutoSync(res.receipt);
+        } else {
+          setWorkingReceipt(res.receipt);
+          setDirtySync(true);
+        }
+        if (hadInvalid && !hasAnyUnresolvedP10Invalid(res.receipt)) {
+          setEditorRfidTab('VALID');
+        }
       }
       return res.resolvedCount;
     },
-    [workingReceipt, setDirtySync]
+    [
+      workingReceipt,
+      isWorkingReceiptPersistedDraft,
+      persistReceiptAutoSync,
+      setDirtySync,
+    ]
+  );
+
+  const resolveInvalidObservationsAcrossLines = useCallback(
+    (
+      targets: ReadonlyArray<{
+        packingListLineId: string;
+        observationIds: readonly string[];
+      }>
+    ): number => {
+      if (
+        !workingReceipt ||
+        workingReceipt.status !== SupplierReceivingStatus.DRAFT
+      ) {
+        return 0;
+      }
+      const hadInvalid = hasAnyUnresolvedP10Invalid(workingReceipt);
+      const res = resolveInvalidObservationsAcrossLinesInWorkingReceipt(
+        workingReceipt,
+        targets
+      );
+      if (res.resolvedCount > 0) {
+        if (isWorkingReceiptPersistedDraft) {
+          persistReceiptAutoSync(res.receipt);
+        } else {
+          setWorkingReceipt(res.receipt);
+          setDirtySync(true);
+        }
+        if (hadInvalid && !hasAnyUnresolvedP10Invalid(res.receipt)) {
+          setEditorRfidTab('VALID');
+        }
+      }
+      return res.resolvedCount;
+    },
+    [
+      workingReceipt,
+      isWorkingReceiptPersistedDraft,
+      persistReceiptAutoSync,
+      setDirtySync,
+    ]
   );
 
   const restoreWorkingReceiptSnapshot = useCallback(
@@ -983,6 +1194,7 @@ export const PackingReceivingProvider: React.FC<{
     setHasPendingScanAttempt(false);
     setHasPendingQuantityEdit(false);
     setWorkingReceipt(null);
+    setEditorRfidTab('UNSCANNED');
     setActiveReceiptLineId(null);
     setEpcDetailUiState(DEFAULT_EPC_DETAIL_UI_STATE);
   }, [
@@ -1001,6 +1213,7 @@ export const PackingReceivingProvider: React.FC<{
     }
     const restored = pendingRecovery.checkpoint.recordedWorkingPayload;
     setWorkingReceipt(restored);
+    setEditorRfidTab(computeDefaultP10RfidTab(restored));
     setDirtySync(true);
     setRecoverySavedAt(pendingRecovery.checkpoint.recoverySavedAt);
     setRecoverySaveError(null);
@@ -1066,6 +1279,9 @@ export const PackingReceivingProvider: React.FC<{
       setSelectedPackingListId(target.recordedWorkingPayload.packingListId);
       setReceiptEntryOrigin('RECEIVING_LIST');
       setWorkingReceipt(target.recordedWorkingPayload);
+      setEditorRfidTab(
+        computeDefaultP10RfidTab(target.recordedWorkingPayload)
+      );
       setActiveReceiptLineId(null);
       setDirtySync(true);
       setRecoverySavedAt(target.recoverySavedAt);
@@ -1133,6 +1349,8 @@ export const PackingReceivingProvider: React.FC<{
       scopedReceivingPlId,
       plDetailBackOrigin,
       setPlDetailBackOrigin,
+      selectPlBackOrigin,
+      setSelectPlBackOrigin,
       workingReceipt,
       workingReceiptDirty,
       isWorkingReceiptPersistedDraft,
@@ -1142,6 +1360,8 @@ export const PackingReceivingProvider: React.FC<{
       setEpcDetailStrictEditMode,
       epcDetailUiState,
       setEpcDetailUiState,
+      editorRfidTab,
+      setEditorRfidTab,
       simulateNextCommitFailure,
       setSimulateNextCommitFailure,
       toast,
@@ -1164,6 +1384,7 @@ export const PackingReceivingProvider: React.FC<{
       unassignEpcCandidates,
       resolveInvalidObservation,
       resolveInvalidObservations,
+      resolveInvalidObservationsAcrossLines,
       restoreWorkingReceiptSnapshot,
       setNonRfidQuantity,
       saveCurrentDraft,
@@ -1188,6 +1409,7 @@ export const PackingReceivingProvider: React.FC<{
       selectedPackingList,
       scopedReceivingPlId,
       plDetailBackOrigin,
+      selectPlBackOrigin,
       workingReceipt,
       workingReceiptDirty,
       isWorkingReceiptPersistedDraft,
@@ -1195,6 +1417,7 @@ export const PackingReceivingProvider: React.FC<{
       receiptEntryOrigin,
       epcDetailStrictEditMode,
       epcDetailUiState,
+      editorRfidTab,
       simulateNextCommitFailure,
       toast,
       showToast,
@@ -1214,6 +1437,7 @@ export const PackingReceivingProvider: React.FC<{
       unassignEpcCandidates,
       resolveInvalidObservation,
       resolveInvalidObservations,
+      resolveInvalidObservationsAcrossLines,
       restoreWorkingReceiptSnapshot,
       setNonRfidQuantity,
       saveCurrentDraft,

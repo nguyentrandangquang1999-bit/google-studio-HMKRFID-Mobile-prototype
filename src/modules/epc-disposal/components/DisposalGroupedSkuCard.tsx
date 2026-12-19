@@ -1,21 +1,24 @@
 import { AlertTriangle, ChevronRight } from 'lucide-react';
 import React from 'react';
+import { EpcSequenceBadge } from '../../../components/shared/EpcListStandardControls';
 import { DisposalSkuGroup } from '../../../domain/models/epcDisposal';
 
 export interface DisposalGroupedSkuCardProps {
   group: DisposalSkuGroup;
   isDraft: boolean;
+  sequenceLabel?: string;
   onSelect: () => void;
 }
 
 /**
  * Grouped SKU Card for P7 Draft & Completed Document Detail
- * (Sources 2885:478, 2885:574, 2885:670).
- * Strictly follows 02/06 Remastered layout (no 29/04 tabs or annotation borders).
+ * (Sources 2885:478, 2885:574, 2885:670 + Refinement #14 Global SKU Card Standard).
+ * White background, green border for valid SKU cards, STT badge (#01).
  */
 export const DisposalGroupedSkuCard: React.FC<DisposalGroupedSkuCardProps> = ({
   group,
   isDraft,
+  sequenceLabel,
   onSelect,
 }) => {
   const showInvalidState = isDraft && group.hasBlockingInvalid;
@@ -37,16 +40,18 @@ export const DisposalGroupedSkuCard: React.FC<DisposalGroupedSkuCardProps> = ({
       <div className="flex items-start justify-between gap-[10px]">
         <div className="min-w-0 flex-1">
           <div className="flex items-center flex-wrap gap-[8px]">
+            {sequenceLabel && (
+              <EpcSequenceBadge
+                sequenceLabel={sequenceLabel}
+                tone={showInvalidState ? 'danger' : 'neutral'}
+              />
+            )}
             <span className="text-[15px] font-bold text-[#101828] leading-[20px] break-all">
               {group.skuCode}
             </span>
-            {showInvalidState ? (
+            {showInvalidState && (
               <span className="inline-flex items-center px-[8px] py-[2px] rounded-[6px] bg-[#FFE2E2] text-[#C10007] text-[12px] font-semibold">
                 Cần xử lý
-              </span>
-            ) : (
-              <span className="inline-flex items-center px-[8px] py-[2px] rounded-[6px] bg-[#DCFCE7] text-[#008236] text-[12px] font-semibold">
-                Hợp lệ
               </span>
             )}
           </div>
@@ -62,6 +67,7 @@ export const DisposalGroupedSkuCard: React.FC<DisposalGroupedSkuCardProps> = ({
 
         <ChevronRight
           size={18}
+          data-sku-card-chevron="upper-right"
           className="text-[#99A1AF] shrink-0 mt-[2px]"
           aria-hidden="true"
         />

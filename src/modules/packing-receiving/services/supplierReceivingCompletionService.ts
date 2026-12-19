@@ -1048,6 +1048,44 @@ export function completeSupplierReceivingDocument(
         P10_DEFAULT_ACTOR.name;
       const resolvedActorRole = perm.resolvedRole;
 
+      const preCompletionReceipts = working.receivingDocuments.filter(
+        isSupplierReceivingDocument
+      );
+      const preCompletionPlSummary = computePackingListSummary(
+        livePl,
+        preCompletionReceipts
+      );
+      const excessByPlLineId = new Map(
+        txElig.excessLines.map((ex) => [ex.packingListLineId, ex])
+      );
+      const lineSnapshots = nextDoc.receiptLines
+        .filter((line) => line.sessionQuantity > 0)
+        .map((line) => {
+          const plAcc = preCompletionPlSummary.lineTotalsById.get(
+            line.packingListLineId
+          );
+          const expectedQuantity = plAcc?.expectedQuantity ?? 0;
+          const priorReceivedBeforeReceipt = plAcc?.receivedQuantity ?? 0;
+          const remainingBeforeReceipt =
+            plAcc?.remainingQuantity ??
+            Math.max(0, expectedQuantity - priorReceivedBeforeReceipt);
+          const ex = excessByPlLineId.get(line.packingListLineId);
+          return {
+            packingListLineId: line.packingListLineId,
+            skuId: line.skuId,
+            skuCode: line.skuCode,
+            expectedQuantity,
+            priorReceivedBeforeReceipt,
+            receivedInThisReceipt: line.sessionQuantity,
+            resultingCumulativeReceived:
+              priorReceivedBeforeReceipt + line.sessionQuantity,
+            remainingBeforeReceipt,
+            excessDelta:
+              ex?.excessDelta ??
+              Math.max(0, line.sessionQuantity - remainingBeforeReceipt),
+          };
+        });
+
       const completionRecord: SupplierReceivingCompletionRecord = {
         completionId: `P10-CMP-${Date.now()}-${Math.random()
           .toString(36)
@@ -1073,6 +1111,7 @@ export function completeSupplierReceivingDocument(
           receivedInThisReceipt: ex.receivedInThisReceipt,
           excessDelta: ex.excessDelta,
         })),
+        lineSnapshots,
       };
 
       nextDoc.status = SupplierReceivingStatus.COMPLETED;

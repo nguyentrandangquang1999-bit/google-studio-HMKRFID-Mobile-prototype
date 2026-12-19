@@ -133,6 +133,8 @@ export interface EpcDisposalDocument extends DocumentReference<EpcDisposalStatus
   customReason: string | null;
   reasonDisplay: string | null;
   acceptedEpcLines: DisposalAcceptedEpcLine[];
+  /** Invalid EPCs classified and excluded at Ghi nhận so the user can review why they were rejected */
+  rejectedScannedEpcs?: DisposalScannedEpc[];
   completedAt: string | null;
   completedById: string | null;
   completedByName: string | null;

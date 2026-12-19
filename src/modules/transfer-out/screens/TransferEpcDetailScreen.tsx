@@ -23,8 +23,18 @@ import {
   FloatingActionItem,
   GlobalFloatingActionMenu,
 } from '../../../components/shared/GlobalFloatingActionMenu';
+import { InvalidEpcStatusContextRow } from '../../../components/shared/InvalidEpcStatusContextRow';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import {
+  createReturnToListFabAction,
+  ReturnToListGuardDialog,
+} from '../../../components/shared/ReturnToListControls';
 import { P1EpcValidationOutcome, RecordedEpc } from '../../../domain/models/transfer';
+import {
+  evaluateReturnToListGuard,
+  resolveModuleReturnDestination,
+  ReturnToListGuardDecisionKind,
+} from '../../../services/navigation/returnToListPolicy';
 import {
   computeSelectAllState,
   countSelectedVisibleIds,
@@ -39,6 +49,7 @@ import {
   getAvailableEpcSortOptions,
   processEpcListPresentation,
 } from '../../../services/utils/epcSortFilterUtils';
+import { resolveInvalidEpcStatusMeta } from '../../../services/utils/invalidEpcStatusUtils';
 import { P1_ROUTE_PATHS } from '../p1Routes';
 import {
   flattenRfidLines,
@@ -59,12 +70,16 @@ export const TransferEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
   onNavigate,
 }) => {
   const {
+    dataset,
     workingDraft,
     readOnlyDocument,
     epcDetailContext,
     removeInvalidEpcs,
     removeValidEpcs,
+    saveDraft,
+    discardWorkingDraft,
     closeEpcDetail,
+    isMutating,
   } = useTransferWorkflow();
 
   const scopeKey = buildPresentationScopeKey({
@@ -79,6 +94,12 @@ export const TransferEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
   const [sortFilterSheetOpen, setSortFilterSheetOpen] = useState(false);
   const [selectedCodes, setSelectedCodes] = useState<Set<string>>(() => new Set());
   const [bulkConfirmOpen, setBulkConfirmOpen] = useState(false);
+  const [singleValidRemoveCode, setSingleValidRemoveCode] = useState<string | null>(null);
+  const [returnGuardKind, setReturnGuardKind] = useState<Exclude<
+    ReturnToListGuardDecisionKind,
+    'DIRECT_NAVIGATE'
+  > | null>(null);
+  const [returnSaveError, setReturnSaveError] = useState<string | null>(null);
   const { feedback, showFeedback } = useEpcFeedbackToast();
 
   const {
@@ -287,6 +308,66 @@ export const TransferEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
     showFeedback('success', 'Đã xóa 1 EPC lỗi.');
   };
 
+  const handleConfirmSingleValidRemove = () => {
+    if (!singleValidRemoveCode) return;
+    const removed = removeValidEpcs([singleValidRemoveCode]);
+    setSelectedCodes((prev) => {
+      const next = new Set(prev);
+      next.delete(singleValidRemoveCode);
+      return next;
+    });
+    setSingleValidRemoveCode(null);
+    if (removed > 0) {
+      showFeedback('success', 'Đã xóa 1 EPC hợp lệ khỏi phiếu chuyển.');
+    }
+  };
+
+  const p1ListPath = resolveModuleReturnDestination('P1');
+
+  const handleRequestReturnToList = () => {
+    setReturnSaveError(null);
+    if (epcDetailContext.origin === 'READONLY' || !workingDraft) {
+      closeEpcDetail();
+      onNavigate(p1ListPath);
+      return;
+    }
+    const decision = evaluateReturnToListGuard({
+      lifecycle: 'DRAFT',
+      isPersistedDraft: Boolean(workingDraft.documentId),
+      isDirty: workingDraft.isDirty,
+      canSaveDraft: true,
+    });
+    if (decision.kind === 'DIRECT_NAVIGATE') {
+      discardWorkingDraft();
+      closeEpcDetail();
+      onNavigate(p1ListPath);
+      return;
+    }
+    setReturnGuardKind(decision.kind);
+  };
+
+  const handleSaveDraftAndReturnToList = () => {
+    setReturnSaveError(null);
+    const res = saveDraft();
+    if (!res.success) {
+      setReturnSaveError(
+        res.errorMessage ?? 'Không thể lưu tạm phiếu chuyển. Vui lòng thử lại.'
+      );
+      return;
+    }
+    setReturnGuardKind(null);
+    closeEpcDetail();
+    onNavigate(p1ListPath);
+  };
+
+  const handleDiscardAndReturnToList = () => {
+    setReturnSaveError(null);
+    setReturnGuardKind(null);
+    discardWorkingDraft();
+    closeEpcDetail();
+    onNavigate(p1ListPath);
+  };
+
   const renderValidBadge = (epc: RecordedEpc) => {
     if (
       epc.validationOutcome ===
@@ -307,11 +388,8 @@ export const TransferEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
         </span>
       );
     }
-    return (
-      <span className="inline-flex items-center px-[8px] py-[2px] rounded-full bg-[#DCFCE7] text-[#008236] text-[11px] font-semibold shrink-0">
-        Hợp lệ
-      </span>
-    );
+    // REQ-05: Suppress redundant generic "Hợp lệ" status pill when screen/tab context is already Valid EPCs
+    return null;
   };
 
   const sourceNodeId = isInvalidMode
@@ -511,14 +589,32 @@ export const TransferEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
                         )}
                       </div>
                     </div>
-                    <div className="flex items-center justify-between gap-[8px] flex-wrap">
-                      <p className="text-[12px] text-[#C10007] break-words">
-                        Lý do: {epc.validationReason}
+                    {(() => {
+                      const statusMeta = resolveInvalidEpcStatusMeta(
+                        dataset,
+                        epc.epcCode,
+                        {
+                          observedLifecycle: epc.observedLifecycle,
+                          observedWarehouseId: epc.observedWarehouseId,
+                        }
+                      );
+                      return (
+                        <InvalidEpcStatusContextRow
+                          statusLabel={statusMeta.statusLabel}
+                          contextLabel={statusMeta.contextLabel}
+                        />
+                      );
+                    })()}
+                    {epc.validationReason && (
+                      <p className="text-[12px] font-medium text-[#C10007] flex items-start gap-[4px] break-words">
+                        <AlertTriangle
+                          size={14}
+                          className="shrink-0 mt-[1px]"
+                          aria-hidden="true"
+                        />
+                        <span>Lý do: {epc.validationReason}</span>
                       </p>
-                      <span className="inline-flex items-center px-[7px] py-[1px] rounded-full bg-[#FEE2E2] text-[#C10007] text-[11px] font-semibold shrink-0">
-                        Lỗi
-                      </span>
-                    </div>
+                    )}
                   </div>
                 </div>
               ) : (
@@ -541,17 +637,41 @@ export const TransferEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
                           {epc.epcCode}
                         </span>
                       </div>
-                      <EpcCopyButton
-                        epcCode={epc.epcCode}
-                        onCopyFeedback={showFeedback}
-                      />
+                      <div className="flex items-center gap-[4px] shrink-0">
+                        <EpcCopyButton
+                          epcCode={epc.epcCode}
+                          onCopyFeedback={showFeedback}
+                        />
+                        {isEditableValid && (
+                          <button
+                            type="button"
+                            onClick={() => setSingleValidRemoveCode(epc.epcCode)}
+                            aria-label={`Xóa ${epc.epcCode}`}
+                            className="w-[32px] h-[32px] rounded-[8px] flex items-center justify-center text-[#E7000B] hover:bg-[#FEF2F2] transition-colors cursor-pointer shrink-0"
+                          >
+                            <Trash2 size={16} />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <div className="flex items-center justify-between gap-[8px] flex-wrap">
-                      <span className="text-[12px] text-[#9F2D00]">
-                        {epc.validationReason || ''}
-                      </span>
-                      {renderValidBadge(epc)}
-                    </div>
+                    {(() => {
+                      const differentiatedBadge = renderValidBadge(epc);
+                      if (!epc.validationReason && !differentiatedBadge) {
+                        return null;
+                      }
+                      return (
+                        <div className="flex items-center justify-between gap-[8px] flex-wrap">
+                          {epc.validationReason ? (
+                            <span className="text-[12px] text-[#9F2D00]">
+                              {epc.validationReason}
+                            </span>
+                          ) : (
+                            <span />
+                          )}
+                          {differentiatedBadge}
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
               )
@@ -560,7 +680,7 @@ export const TransferEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
         )}
       </main>
 
-      {/* R2.4 & R2.5 Global Floating Action Menu */}
+      {/* R2.4 & R2.5 + Refinement #09 Global Floating Action Menu */}
       <GlobalFloatingActionMenu
         actions={
           [
@@ -592,23 +712,44 @@ export const TransferEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
               onClick: handleClose,
               variant: 'dark' as const,
             },
+            createReturnToListFabAction(handleRequestReturnToList, {
+              id: 'p1-epc-return-to-list',
+            }),
           ] as FloatingActionItem[]
         }
         selectionBadgeCount={
           isEditableInvalid || isEditableValid ? selectedVisibleCount : 0
         }
-        hidden={bulkConfirmOpen || qrModalOpen}
+        hidden={
+          bulkConfirmOpen ||
+          Boolean(singleValidRemoveCode) ||
+          Boolean(returnGuardKind) ||
+          qrModalOpen
+        }
         sourceNodeId={sourceNodeId}
       />
 
       {isEditableValid ? (
-        <EpcValidBulkRemoveConfirmationDialog
-          open={bulkConfirmOpen}
-          selectedCount={selectedVisibleCount}
-          subNote="Các EPC đã chọn sẽ bị loại khỏi phiếu chuyển hàng đang soạn và tự động cập nhật lại số lượng SKU, tổng EPC và giá trị. Dữ liệu EPC gốc trong hệ thống không bị xóa."
-          onCancel={() => setBulkConfirmOpen(false)}
-          onConfirm={handleConfirmBulkDelete}
-        />
+        <>
+          <EpcValidBulkRemoveConfirmationDialog
+            open={bulkConfirmOpen}
+            selectedCount={selectedVisibleCount}
+            subNote="Các EPC đã chọn sẽ bị loại khỏi phiếu chuyển hàng đang soạn và tự động cập nhật lại số lượng SKU, tổng EPC và giá trị. Dữ liệu EPC gốc trong hệ thống không bị xóa."
+            onCancel={() => setBulkConfirmOpen(false)}
+            onConfirm={handleConfirmBulkDelete}
+          />
+          <EpcValidBulkRemoveConfirmationDialog
+            open={Boolean(singleValidRemoveCode)}
+            selectedCount={1}
+            subNote={
+              singleValidRemoveCode
+                ? `EPC ${singleValidRemoveCode} sẽ bị loại khỏi phiếu chuyển hàng đang soạn và có thể quét lại nếu cần. Dữ liệu EPC gốc trong hệ thống không bị xóa.`
+                : undefined
+            }
+            onCancel={() => setSingleValidRemoveCode(null)}
+            onConfirm={handleConfirmSingleValidRemove}
+          />
+        </>
       ) : (
         <EpcBulkDeleteConfirmationDialog
           open={bulkConfirmOpen}
@@ -617,6 +758,22 @@ export const TransferEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
           onConfirm={handleConfirmBulkDelete}
         />
       )}
+
+      <ReturnToListGuardDialog
+        open={Boolean(returnGuardKind)}
+        kind={returnGuardKind}
+        canSaveDraft
+        documentCode={workingDraft?.documentCode}
+        saveError={returnSaveError}
+        isSaving={isMutating}
+        onStay={() => {
+          setReturnSaveError(null);
+          setReturnGuardKind(null);
+        }}
+        onSaveAndReturn={handleSaveDraftAndReturnToList}
+        onDiscardAndReturn={handleDiscardAndReturnToList}
+        onConfirmCleanDraftReturn={handleDiscardAndReturnToList}
+      />
     </MobileAppShell>
   );
 };

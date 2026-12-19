@@ -22,6 +22,11 @@ import {
 import { P4_MODULE_RENDERERS } from './modules/epc-radar/p4ModuleRenderers';
 import { registerP4Routes } from './modules/epc-radar/p4Routes';
 import { EpcRadarProvider } from './modules/epc-radar/state/EpcRadarContext';
+import { EPC_TRACEABILITY_MODULE_RENDERERS } from './modules/epc-traceability/epcTraceabilityModuleRenderers';
+import {
+  EpcTraceabilityProvider,
+  useEpcTraceability,
+} from './modules/epc-traceability/state/EpcTraceabilityContext';
 import { P3_MODULE_RENDERERS } from './modules/location-transfer/p3ModuleRenderers';
 import { registerP3Routes } from './modules/location-transfer/p3Routes';
 import { evaluateLocationNavigationGuard } from './modules/location-transfer/services/locationNavigationGuard';
@@ -84,12 +89,12 @@ const ALL_MODULE_RENDERERS = {
   ...P7_MODULE_RENDERERS,
   ...P8_MODULE_RENDERERS,
   ...P10_MODULE_RENDERERS,
+  ...EPC_TRACEABILITY_MODULE_RENDERERS,
 };
 
 const GuardedAppRouter: React.FC = () => {
   const {
-    workingDraft,
-    hasPendingScanAttempt: p1PendingScan,
+    getLiveGuardState: getP1LiveGuardState,
     setHasPendingScanAttempt: setP1PendingScan,
     pendingNavigationGuard: p1PendingGuard,
     requestGuardedNavigation: requestP1Guard,
@@ -160,14 +165,18 @@ const GuardedAppRouter: React.FC = () => {
     showToast: showP10Toast,
   } = usePackingReceiving();
 
+  const { resetTraceabilityViewForListEntry } = useEpcTraceability();
+
   const navigationGuard = useCallback<AppNavigationGuard>(
     (fromPath, toPath, _source, proceed) => {
-      // 1. Evaluate P1 outbound transfer guard
+      // 1. Evaluate P1 outbound transfer guard using live synchronous ref state
+      // so same-tick navigation after Ghi nhận / Lưu tạm / Hoàn thành / Hủy quét never reads stale closures
+      const p1LiveGuard = getP1LiveGuardState();
       const p1Decision = evaluateTransferNavigationGuard({
         fromPath,
         toPath,
-        hasDirtyDraft: Boolean(workingDraft?.isDirty),
-        hasPendingScanAttempt: p1PendingScan,
+        hasDirtyDraft: p1LiveGuard.hasDirtyDraft,
+        hasPendingScanAttempt: p1LiveGuard.hasPendingScanAttempt,
       });
 
       if (p1Decision.blocked && p1Decision.reason) {
@@ -270,11 +279,14 @@ const GuardedAppRouter: React.FC = () => {
         }
       }
 
+      if (fromPath !== '/epc/history' && toPath === '/epc/history') {
+        resetTraceabilityViewForListEntry();
+      }
+
       return true;
     },
     [
-      workingDraft?.isDirty,
-      p1PendingScan,
+      getP1LiveGuardState,
       requestP1Guard,
       getP2LiveGuardState,
       requestP2Guard,
@@ -290,6 +302,7 @@ const GuardedAppRouter: React.FC = () => {
       requestP10Guard,
       setScopedReceivingPlId,
       setPlDetailBackOrigin,
+      resetTraceabilityViewForListEntry,
     ]
   );
 
@@ -297,7 +310,7 @@ const GuardedAppRouter: React.FC = () => {
   const handleP1SaveAndProceed = () => {
     if (!p1PendingGuard) return;
     const proceed = p1PendingGuard.onProceed;
-    const result = saveP1Draft();
+    const result = saveP1Draft({ keepOpenAsPersistedDraft: false });
     clearP1Guard();
     if (!result.success) {
       showP1Toast(result.errorMessage ?? 'Không thể lưu tạm phiếu chuyển.');
@@ -661,7 +674,9 @@ export default function App() {
                   <EpcDisposalProvider>
                     <EpcBatchProvider>
                       <PackingReceivingProvider>
-                        <GuardedAppRouter />
+                        <EpcTraceabilityProvider>
+                          <GuardedAppRouter />
+                        </EpcTraceabilityProvider>
                       </PackingReceivingProvider>
                     </EpcBatchProvider>
                   </EpcDisposalProvider>

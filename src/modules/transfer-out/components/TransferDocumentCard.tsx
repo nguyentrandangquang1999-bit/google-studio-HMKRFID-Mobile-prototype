@@ -1,15 +1,15 @@
-import { ArrowRight } from 'lucide-react';
 import React from 'react';
+import { WarehouseRouteInline } from '../../../components/shared/WarehouseRouteDisplay';
 import {
   TransferDocument,
   TransferGoodsType,
-  TransferStatus,
 } from '../../../domain/models/transfer';
 import { SKU, Warehouse } from '../../../domain/models/types';
 import {
   computeTransferTotals,
   formatDateTimeVi,
   formatVnd,
+  resolveTransferStatusMeta,
 } from '../services/transferSelectors';
 
 export interface TransferDocumentCardProps {
@@ -26,9 +26,7 @@ export const TransferDocumentCard: React.FC<TransferDocumentCardProps> = ({
   onSelect,
 }) => {
   const isRfid = document.goodsType === TransferGoodsType.RFID;
-  const isDraft = document.status === TransferStatus.DRAFT;
-  const isCompleted = document.status === TransferStatus.COMPLETED;
-  const isCancelled = document.status === TransferStatus.CANCELLED;
+  const statusMeta = resolveTransferStatusMeta(document.status);
 
   const sourceWarehouseName =
     warehouses.find((w) => w.id === document.sourceWarehouseId)?.name ??
@@ -51,6 +49,7 @@ export const TransferDocumentCard: React.FC<TransferDocumentCardProps> = ({
       onClick={() => onSelect(document)}
       data-transfer-doc-id={document.id}
       data-transfer-status={document.status}
+      data-unified-transfer-card="P1"
       className="w-full text-left bg-white border border-[#E5E7EB] rounded-[12px] p-[14px] shadow-[0_1px_2px_rgba(16,24,40,0.04)] hover:border-[#BEDBFF] active:bg-[#F9FAFB] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#155DFC] transition-colors cursor-pointer"
     >
       {/* Top row: Code + Goods badge + Status badge */}
@@ -71,73 +70,72 @@ export const TransferDocumentCard: React.FC<TransferDocumentCardProps> = ({
         </div>
 
         <span
-          className={
-            isCancelled
-              ? 'inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#FEE2E2] text-[#B91C1C] text-[12px] font-medium shrink-0'
-              : isDraft
-                ? 'inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#FEF9C2] text-[#A65F00] text-[12px] font-medium shrink-0'
-                : isCompleted
-                  ? 'inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#DCFCE7] text-[#008236] text-[12px] font-medium shrink-0'
-                  : 'inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#DBEAFE] text-[#1447E6] text-[12px] font-medium shrink-0'
-          }
+          className={`inline-flex items-center px-[10px] py-[2px] rounded-full text-[12px] font-medium shrink-0 ${statusMeta.badgeClass}`}
         >
-          {isCancelled
-            ? 'Đã hủy'
-            : isDraft
-              ? 'Tạm'
-              : isCompleted
-                ? 'Hoàn thành'
-                : 'Đang đi'}
+          {statusMeta.label}
         </span>
       </div>
 
       {/* Warehouse route */}
-      <div className="mt-[8px] flex items-center gap-[6px] text-[13px] font-medium text-[#364153]">
-        <span className="truncate">{sourceWarehouseName}</span>
-        <ArrowRight size={14} className="text-[#6A7282] shrink-0" />
-        <span className="truncate">{destWarehouseName}</span>
-      </div>
+      <WarehouseRouteInline
+        sourceWarehouseName={sourceWarehouseName}
+        destinationWarehouseName={destWarehouseName}
+        className="mt-[8px]"
+      />
 
-      {/* Details grid */}
-      <div className="mt-[10px] pt-[10px] border-t border-[#F3F4F6] space-y-[8px]">
-        <div className="flex items-baseline justify-between gap-[8px]">
-          <span className="text-[11px] font-semibold uppercase tracking-[0.4px] text-[#6A7282] shrink-0">
+      {/* Sender & Receiver Stacked Groups — Phase 08 Refinement #10 REQ-01 clear separation */}
+      <div
+        data-transfer-card-stacked-users="true"
+        className="mt-[12px] pt-[12px] border-t border-[#F3F4F6] space-y-[14px]"
+      >
+        <div
+          data-transfer-party-block="sender"
+          className="flex flex-col gap-[4px] min-w-0"
+        >
+          <span className="text-[11px] font-semibold uppercase tracking-[0.4px] text-[#6A7282]">
             Người chuyển
           </span>
-          <span className="text-[13px] text-[#101828] text-right truncate">
-            {document.createdByName} ·{' '}
-            <span className="text-[#4A5565] tabular-nums">
-              {formatDateTimeVi(
-                document.outboundCompletedAt ?? document.createdAt
-              )}
-            </span>
+          <span className="text-[13px] font-medium leading-[18px] text-[#101828] break-words [overflow-wrap:anywhere]">
+            {document.createdByName}
+          </span>
+          <span className="text-[12px] leading-[16px] text-[#6A7282] tabular-nums">
+            {formatDateTimeVi(
+              document.outboundCompletedAt ?? document.createdAt
+            )}
           </span>
         </div>
 
-        <div className="flex items-baseline justify-between gap-[8px]">
-          <span className="text-[11px] font-semibold uppercase tracking-[0.4px] text-[#6A7282] shrink-0">
+        <div
+          data-transfer-party-block="receiver"
+          className="flex flex-col gap-[4px] min-w-0 pt-[12px] border-t border-[#F3F4F6]"
+        >
+          <span className="text-[11px] font-semibold uppercase tracking-[0.4px] text-[#6A7282]">
             Người nhận
           </span>
           {document.receivedByName ? (
-            <span className="text-[13px] text-[#101828] text-right truncate">
-              {document.receivedByName} ·{' '}
-              <span className="text-[#4A5565] tabular-nums">
-                {formatDateTimeVi(document.receivedAt)}
+            <>
+              <span className="text-[13px] font-medium leading-[18px] text-[#101828] break-words [overflow-wrap:anywhere]">
+                {document.receivedByName}
               </span>
-            </span>
+              {document.receivedAt && (
+                <span className="text-[12px] leading-[16px] text-[#6A7282] tabular-nums">
+                  {formatDateTimeVi(document.receivedAt)}
+                </span>
+              )}
+            </>
           ) : (
-            <span className="text-[13px] italic text-[#99A1AF] text-right">
+            <span className="text-[13px] leading-[18px] italic text-[#99A1AF]">
               (đang cập nhật)
             </span>
           )}
         </div>
 
-        <div className="flex items-baseline justify-between gap-[8px] pt-[4px] border-t border-[#F3F4F6]">
-          <div>
+        <div className="flex flex-wrap items-baseline justify-between gap-x-[12px] gap-y-[4px] pt-[10px] border-t border-[#F3F4F6]">
+          <div className="min-w-0">
             <span className="text-[11px] font-semibold uppercase tracking-[0.4px] text-[#6A7282] block">
               Hàng hoá
             </span>
-            <span className="text-[13px] font-medium text-[#364153]">
+            <span className="mt-[2px] block text-[13px] font-medium text-[#364153] break-words">
               {goodsSummaryText}
             </span>
           </div>

@@ -1,4 +1,4 @@
-import { AlertCircle, AlertTriangle, CheckCircle2 } from 'lucide-react';
+import { AlertCircle, AlertTriangle, CheckCircle2, ScanLine } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
@@ -9,11 +9,24 @@ import {
   useScopedSkuPresentation,
 } from '../../../components/shared/EpcSortFilterControls';
 import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
+import {
+  BulkInvalidEpcRemovalDialog,
+  InvalidSkuBulkSelectionBar,
+} from '../../../components/shared/InvalidSkuBulkRemovalControls';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import {
+  createReturnToListFabAction,
+  ReturnToListGuardDialog,
+} from '../../../components/shared/ReturnToListControls';
+import {
+  evaluateReturnToListGuard,
+  ReturnToListDecisionMode,
+} from '../../../services/navigation/returnToListPolicy';
 import {
   StocktakeResultTabKey,
   StocktakeSkuAnalysisGroup,
 } from '../../../domain/models/stocktake';
+import { formatEpcSequenceNumber } from '../../../services/utils/epcListUtils';
 import {
   buildPresentationScopeKey,
   processSkuListPresentation,
@@ -21,8 +34,14 @@ import {
   SkuFilterTag,
   SkuSortKey,
 } from '../../../services/utils/epcSortFilterUtils';
+import {
+  formatInvalidSkuRemovalSuccessToast,
+  InvalidSkuGroupDescriptor,
+  useInvalidSkuBulkSelection,
+} from '../../../services/utils/invalidSkuBulkRemovalUtils';
 import { TransferConfirmationDialog } from '../../transfer-out/components/TransferConfirmationDialog';
 import { StocktakeGroupedSkuCard } from '../components/StocktakeGroupedSkuCard';
+import { StocktakeQuantitySummaryCard } from '../components/StocktakeQuantitySummaryCard';
 import { P5_ROUTE_PATHS } from '../p5Routes';
 import { revalidateLocationAnalysisAgainstCurrentDomain } from '../services/stocktakeDiscrepancyAnalyzer';
 import { evaluateLocationConfirmationEligibility } from '../services/stocktakeReconciliationService';
@@ -46,7 +65,10 @@ export const StocktakeResultScreen: React.FC<ModuleRouteRendererProps> = ({
     activeResultTab,
     setActiveResultTab,
     openEpcDetail,
+    removeWorkingInvalidEpcs,
     confirmWorkingLocationResult,
+    discardWorkingAnalysis,
+    toastMessage,
     showToast,
     saveIndicatorState,
     retrySaveRecovery,
@@ -57,6 +79,8 @@ export const StocktakeResultScreen: React.FC<ModuleRouteRendererProps> = ({
   const [showPostObservationReviewDialog, setShowPostObservationReviewDialog] =
     useState(false);
   const [skuFilterSheetOpen, setSkuFilterSheetOpen] = useState(false);
+  const [returnGuardMode, setReturnGuardMode] =
+    useState<ReturnToListDecisionMode | null>(null);
 
   const skuScopeKey = buildPresentationScopeKey({
     moduleId: 'P5_RESULT_SKU',
@@ -115,6 +139,87 @@ export const StocktakeResultScreen: React.FC<ModuleRouteRendererProps> = ({
     ]
   );
 
+  const unscannedGroups = useMemo(
+    () =>
+      (liveWorkingAnalysis?.skuGroups ?? []).filter(
+        (g) => g.primaryTab === 'UNSCANNED'
+      ),
+    [liveWorkingAnalysis]
+  );
+  const validGroups = useMemo(
+    () =>
+      (liveWorkingAnalysis?.skuGroups ?? []).filter(
+        (g) => g.primaryTab === 'VALID'
+      ),
+    [liveWorkingAnalysis]
+  );
+  const invalidGroups = useMemo(
+    () =>
+      (liveWorkingAnalysis?.skuGroups ?? []).filter(
+        (g) => g.primaryTab === 'INVALID'
+      ),
+    [liveWorkingAnalysis]
+  );
+
+  const activeGroups =
+    activeResultTab === 'UNSCANNED'
+      ? unscannedGroups
+      : activeResultTab === 'VALID'
+        ? validGroups
+        : invalidGroups;
+
+  const skuPresentation = useMemo(
+    () =>
+      processSkuListPresentation({
+        items: activeGroups,
+        descriptor: {
+          getId: (g) => g.skuKey,
+          getSkuCode: (g) => g.skuCode,
+          getProductName: (g) => g.productName,
+          getValidCount: (g) => g.validObservedEpcs.length,
+          getInvalidCount: (g) => g.invalidObservedEpcs.length,
+          getExpectedCount: (g) => g.expectedEpcs.length,
+          getActualCount: (g) => g.validObservedEpcs.length,
+          getMissingCount: (g) => g.missingEpcIds.length,
+          getExcessCount: (g) => g.excessEpcIds.length,
+          getDiscrepancyMagnitude: (g) =>
+            g.missingEpcIds.length + g.excessEpcIds.length,
+          getUnscannedCount: (g) =>
+            g.discrepancyKind === 'UNSCANNED'
+              ? g.expectedEpcs.length
+              : g.missingEpcIds.length,
+        },
+        searchQuery: skuSearchQuery,
+        sortKey: skuSortKey,
+        filters: skuFilters,
+      }),
+    [activeGroups, skuSearchQuery, skuSortKey, skuFilters]
+  );
+
+  const visibleSkuGroups = skuPresentation.visibleItems;
+
+  const p5InvalidSkuDescriptor = useMemo<
+    InvalidSkuGroupDescriptor<StocktakeSkuAnalysisGroup>
+  >(
+    () => ({
+      getGroupId: (g) => g.skuKey,
+      isUnknownGroup: (g) => !g.skuId || g.skuKey.startsWith('UNKNOWN'),
+      getInvalidEpcCount: (g) => g.invalidObservedEpcs.length,
+      getRetainedValidEpcCount: (g) => g.validObservedEpcs.length,
+      getTargetInvalidIds: (g) => g.invalidObservedEpcs.map((e) => e.epcCode),
+      isPreservedExpectedGroup: (g) => g.expectedEpcs.length > 0,
+    }),
+    []
+  );
+
+  const invalidBulkSelection = useInvalidSkuBulkSelection({
+    allInvalidGroups: invalidGroups,
+    visibleInvalidGroups:
+      activeResultTab === 'INVALID' ? visibleSkuGroups : [],
+    descriptor: p5InvalidSkuDescriptor,
+    resetKey: `${skuScopeKey}::${skuSearchQuery}::${skuSortKey}::${skuFilters.join(',')}`,
+  });
+
   if (!activeDocument || !activeLocationId || !liveWorkingAnalysis || !locationEntry) {
     return (
       <MobileAppShell screenId="P5-RESULT-GUARD" sourceNodeId="2695:253">
@@ -124,7 +229,7 @@ export const StocktakeResultScreen: React.FC<ModuleRouteRendererProps> = ({
           onBack={() => onNavigate(P5_ROUTE_PATHS.DETAIL)}
           backAriaLabel="Quay lại chi tiết phiếu kiểm"
         />
-        <main className="flex-1 bg-white px-[16px] py-[48px] text-center">
+        <main className="flex-1 bg-[#F9FAFB] px-[16px] py-[48px] text-center">
           <p className="text-[15px] font-semibold text-[#171717]">
             Chưa có kết quả phân tích quét
           </p>
@@ -143,16 +248,6 @@ export const StocktakeResultScreen: React.FC<ModuleRouteRendererProps> = ({
     );
   }
 
-  const unscannedGroups = liveWorkingAnalysis.skuGroups.filter(
-    (g) => g.primaryTab === 'UNSCANNED'
-  );
-  const validGroups = liveWorkingAnalysis.skuGroups.filter(
-    (g) => g.primaryTab === 'VALID'
-  );
-  const invalidGroups = liveWorkingAnalysis.skuGroups.filter(
-    (g) => g.primaryTab === 'INVALID'
-  );
-
   const tabs: Array<{
     key: StocktakeResultTabKey;
     label: string;
@@ -162,37 +257,6 @@ export const StocktakeResultScreen: React.FC<ModuleRouteRendererProps> = ({
     { key: 'VALID', label: 'Hợp lệ', count: validGroups.length },
     { key: 'INVALID', label: 'Không hợp lệ', count: invalidGroups.length },
   ];
-
-  const activeGroups =
-    activeResultTab === 'UNSCANNED'
-      ? unscannedGroups
-      : activeResultTab === 'VALID'
-        ? validGroups
-        : invalidGroups;
-
-  const skuPresentation = processSkuListPresentation({
-    items: activeGroups,
-    descriptor: {
-      getId: (g) => g.skuKey,
-      getSkuCode: (g) => g.skuCode,
-      getProductName: (g) => g.productName,
-      getValidCount: (g) => g.validObservedEpcs.length,
-      getInvalidCount: (g) => g.invalidObservedEpcs.length,
-      getExpectedCount: (g) => g.expectedEpcs.length,
-      getActualCount: (g) => g.validObservedEpcs.length,
-      getMissingCount: (g) => g.missingEpcIds.length,
-      getExcessCount: (g) => g.excessEpcIds.length,
-      getDiscrepancyMagnitude: (g) =>
-        g.missingEpcIds.length + g.excessEpcIds.length,
-      getUnscannedCount: (g) =>
-        g.discrepancyKind === 'UNSCANNED' ? g.expectedEpcs.length : g.missingEpcIds.length,
-    },
-    searchQuery: skuSearchQuery,
-    sortKey: skuSortKey,
-    filters: skuFilters,
-  });
-
-  const visibleSkuGroups = skuPresentation.visibleItems;
   const skuSortOptions: Array<{ key: SkuSortKey; label: string }> = [
     { key: 'DEFAULT', label: SKU_SORT_LABELS.DEFAULT },
     { key: 'DISCREPANCY_DESC', label: SKU_SORT_LABELS.DISCREPANCY_DESC },
@@ -272,6 +336,19 @@ export const StocktakeResultScreen: React.FC<ModuleRouteRendererProps> = ({
     executeConfirmLocation();
   };
 
+  const handleRequestReturnToList = () => {
+    const decision = evaluateReturnToListGuard({
+      isNewWorkingSession: true,
+      hasWorkingEntries: true,
+    });
+    if (decision.mode === 'DIRECT') {
+      discardWorkingAnalysis();
+      onNavigate(P5_ROUTE_PATHS.LIST);
+      return;
+    }
+    setReturnGuardMode(decision.mode);
+  };
+
   const snapshotIntegrityIssues = locationEntry.snapshotIntegrityIssues ?? [];
   const blockingInconsistencies =
     liveWorkingAnalysis.blockingInconsistencies ?? [];
@@ -289,7 +366,7 @@ export const StocktakeResultScreen: React.FC<ModuleRouteRendererProps> = ({
         sourceReference={masterSourceNodeId}
       />
 
-      <main className="flex-1 bg-white px-[16px] py-[16px] pb-[108px] space-y-[16px]">
+      <main className="flex-1 bg-[#F9FAFB] px-[16px] py-[16px] pb-[108px] space-y-[16px]">
         {/* SECTION 01: Vị trí kiểm Blue Info Panel */}
         <section className="rounded-[16px] border border-[#BEDBFF] bg-[#EFF6FF] p-[16px]">
           <p className="text-[14px] font-medium text-[#1447E6]">Vị trí kiểm</p>
@@ -306,6 +383,21 @@ export const StocktakeResultScreen: React.FC<ModuleRouteRendererProps> = ({
           errorMessage={saveIndicatorState.errorMessage}
           onRetryRecoverySave={retrySaveRecovery}
         />
+
+        {/* Quick Global Scan Continuation (accumulates 2nd+ scan into Hợp lệ & Không hợp lệ) */}
+        <div className="space-y-[6px]">
+          <button
+            type="button"
+            onClick={() => onNavigate(P5_ROUTE_PATHS.SCANNER)}
+            className="w-full min-h-[44px] px-[14px] rounded-[10px] border border-[#00A63E] bg-white hover:bg-[#F0FDF4] text-[#008236] text-[13.5px] font-semibold flex items-center justify-center gap-[8px] transition-colors cursor-pointer"
+          >
+            <ScanLine size={16} aria-hidden="true" />
+            <span>Quét chung (Global Scan)</span>
+          </button>
+          <p className="text-[12px] leading-[16px] text-[#6A7282] text-center">
+            Quét tất cả EPC, hệ thống sẽ nhóm theo SKU sau
+          </p>
+        </div>
 
         {/* P5-F04: Snapshot Integrity Issue Blocking Alert */}
         {snapshotIntegrityIssues.length > 0 && (
@@ -390,6 +482,13 @@ export const StocktakeResultScreen: React.FC<ModuleRouteRendererProps> = ({
             </div>
           )}
 
+        {/* REQ-06: Unified Stocktake Quantity Summary Block */}
+        <StocktakeQuantitySummaryCard
+          expectedCount={locationEntry.expectedEpcs.length}
+          recordedCount={liveWorkingAnalysis.acceptedEpcIds.length}
+          isScanned
+        />
+
         {/* SECTION 02: Danh sách SKU */}
         <section className="space-y-[12px]">
           <h2 className="text-[16px] font-semibold text-[#171717]">
@@ -469,6 +568,17 @@ export const StocktakeResultScreen: React.FC<ModuleRouteRendererProps> = ({
             />
           )}
 
+          {/* Refinement #16: SKU-Level Bulk Invalid EPC Selection Toolbar */}
+          {activeResultTab === 'INVALID' && visibleSkuGroups.length > 0 && (
+            <InvalidSkuBulkSelectionBar
+              visibleCount={visibleSkuGroups.length}
+              selectAllState={invalidBulkSelection.selectAllState}
+              impact={invalidBulkSelection.impact}
+              onToggleSelectAll={invalidBulkSelection.toggleSelectAllVisible}
+              onRequestBulkRemove={invalidBulkSelection.requestOpenDialog}
+            />
+          )}
+
           {/* SECTION 05: Updated Grouped SKU Cards */}
           {activeGroups.length === 0 ? (
             <div className="rounded-[16px] border border-[#E5E5E5] bg-[#FAFAFA] px-[16px] py-[32px] text-center">
@@ -524,11 +634,22 @@ export const StocktakeResultScreen: React.FC<ModuleRouteRendererProps> = ({
             </div>
           ) : (
             <div className="space-y-[12px]">
-              {visibleSkuGroups.map((group) => (
+              {visibleSkuGroups.map((group, idx) => (
                 <StocktakeGroupedSkuCard
                   key={group.skuKey}
                   group={group}
                   variant="SCAN_RESULT"
+                  sequenceLabel={formatEpcSequenceNumber(idx + 1)}
+                  selectable={activeResultTab === 'INVALID'}
+                  selected={
+                    activeResultTab === 'INVALID' &&
+                    invalidBulkSelection.isSelected(group.skuKey)
+                  }
+                  onToggleSelect={
+                    activeResultTab === 'INVALID'
+                      ? () => invalidBulkSelection.toggleGroup(group.skuKey)
+                      : undefined
+                  }
                   onSelect={handleOpenSkuDetail}
                 />
               ))}
@@ -552,14 +673,46 @@ export const StocktakeResultScreen: React.FC<ModuleRouteRendererProps> = ({
               ? 'Cần xử lý hết EPC không hợp lệ trước khi xác nhận'
               : undefined,
           },
+          createReturnToListFabAction(handleRequestReturnToList, {
+            id: 'p5-result-return-to-list',
+          }),
         ]}
         hidden={
           showEmptyAfterInvalidDialog ||
           showPostObservationReviewDialog ||
-          skuFilterSheetOpen
+          skuFilterSheetOpen ||
+          returnGuardMode !== null ||
+          invalidBulkSelection.dialogOpen
         }
         ariaLabel="Thao tác xác nhận kiểm kê"
       />
+
+      <BulkInvalidEpcRemovalDialog
+        open={invalidBulkSelection.dialogOpen}
+        impact={invalidBulkSelection.impact}
+        isSubmitting={invalidBulkSelection.isSubmitting}
+        onCancel={invalidBulkSelection.closeDialog}
+        onConfirm={() => {
+          void invalidBulkSelection.confirmRemoval((currentImpact) => {
+            removeWorkingInvalidEpcs(currentImpact.targetInvalidIds);
+            showToast(
+              formatInvalidSkuRemovalSuccessToast(
+                currentImpact.invalidEpcToDeleteCount,
+                currentImpact.retainedValidEpcCount
+              )
+            );
+          });
+        }}
+      />
+
+      {toastMessage && (
+        <div
+          role="status"
+          className="fixed bottom-[86px] left-1/2 -translate-x-1/2 z-50 max-w-[380px] w-[calc(100%-32px)] bg-[#101828] text-white text-[13px] font-medium px-[16px] py-[12px] rounded-[12px] shadow-lg text-center"
+        >
+          {toastMessage}
+        </div>
+      )}
 
       <SkuSortFilterSheet
         open={skuFilterSheetOpen}
@@ -614,6 +767,18 @@ export const StocktakeResultScreen: React.FC<ModuleRouteRendererProps> = ({
         onConfirm={() => {
           setShowPostObservationReviewDialog(false);
           executeConfirmLocation();
+        }}
+      />
+
+      <ReturnToListGuardDialog
+        mode={returnGuardMode}
+        titleOverride="Rời kết quả quét chưa xác nhận?"
+        descriptionOverride="Kết quả quét của vị trí này chưa được xác nhận vào phiếu kiểm kê. Bạn muốn ở lại để xác nhận hay bỏ kết quả chưa xác nhận và về danh sách phiếu kiểm kê?"
+        onStay={() => setReturnGuardMode(null)}
+        onConfirmReturn={() => {
+          setReturnGuardMode(null);
+          discardWorkingAnalysis();
+          onNavigate(P5_ROUTE_PATHS.LIST);
         }}
       />
     </MobileAppShell>

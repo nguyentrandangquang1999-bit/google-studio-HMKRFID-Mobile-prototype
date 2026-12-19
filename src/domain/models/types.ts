@@ -107,21 +107,43 @@ export interface InventoryRecord {
   sourceReferenceId?: string | null;
 }
 
+export interface LocationTransferMovedEpcSnapshot {
+  epcId: string;
+  epcCode: string;
+  skuId: string;
+  skuCode: string;
+  skuName: string;
+  sourceLocationId: string | null;
+  sourceLocationPath: string;
+  lifecycleState: string;
+}
+
 /**
- * Lightweight internal operation idempotency record for P3 internal location transfers.
- * Never exposed as a user-facing document list or history screen (Section XXIII).
+ * Durable internal operation record for P3 internal location transfers.
+ * Extended additively in Phase 08 Refinement #13 (REQ-07) to power the canonical
+ * Location Transfer List and Read-Only Completed Movement Detail screens.
  */
 export interface LocationTransferOperationRecord {
   operationId: string;
+  /** Canonical sequential human-readable code (e.g. CVT-001) */
+  documentCode?: string;
   warehouseId: string;
   destinationLocationId: string;
   destinationLocationPath: string;
+  /** Scope level of the selected destination (WAREHOUSE | ROOM | SHELF | BIN) */
+  destinationScopeLevel?: 'WAREHOUSE' | 'ROOM' | 'SHELF' | 'BIN';
   scanMode: 'GLOBAL' | 'LOCAL';
   selectedSkuId: string | null;
   movedEpcIds: string[];
   movedEpcCodes: string[];
   movedCount: number;
   completedAt: string;
+  actorId?: string;
+  actorName?: string;
+  /** Truthful source summary (exact single source path, "Chưa gán vị trí", or "Nhiều vị trí nguồn") */
+  sourceLocationSummary?: string;
+  /** Immutable per-EPC movement snapshot captured before destination location update */
+  movedEpcDetails?: LocationTransferMovedEpcSnapshot[];
 }
 
 /**

@@ -622,3 +622,73 @@ export function validateNonRfidActualQuantityInput(
     errorMessage: null,
   };
 }
+
+export type NonRfidQuantityVisualStateKind =
+  | 'INVALID'
+  | 'EXCESS'
+  | 'SHORTAGE'
+  | 'MATCH';
+
+export interface NonRfidQuantityVisualState {
+  state: NonRfidQuantityVisualStateKind;
+  isEmptyUnset: boolean;
+  validation: NonRfidQuantityValidationResult;
+  shortageCount: number;
+  excessCount: number;
+}
+
+/**
+ * Deterministic visual state resolver for P2 Non-RFID Receiving SKU inputs (Phase 08 Refinement #10 — REQ-05).
+ * Strict precedence:
+ * 1. INVALID (non-integer, negative, decimal, text, or empty unset) -> Red error
+ * 2. EXCESS (valid actual > expected) -> Amber/Yellow warning
+ * 3. SHORTAGE (valid actual < expected, including explicit 0 when expected > 0) -> Purple semantic feedback
+ * 4. MATCH (valid actual === expected) -> Neutral default
+ */
+export function resolveNonRfidQuantityVisualState(
+  expectedQuantity: number,
+  rawInput: string | number
+): NonRfidQuantityVisualState {
+  const isEmptyUnset =
+    typeof rawInput === 'string' ? rawInput.trim() === '' : false;
+  const validation = validateNonRfidActualQuantityInput(rawInput);
+
+  if (!validation.valid || validation.parsedValue === null) {
+    return {
+      state: 'INVALID',
+      isEmptyUnset,
+      validation,
+      shortageCount: 0,
+      excessCount: 0,
+    };
+  }
+
+  if (validation.parsedValue > expectedQuantity) {
+    return {
+      state: 'EXCESS',
+      isEmptyUnset: false,
+      validation,
+      shortageCount: 0,
+      excessCount: validation.parsedValue - expectedQuantity,
+    };
+  }
+
+  if (validation.parsedValue < expectedQuantity) {
+    return {
+      state: 'SHORTAGE',
+      isEmptyUnset: false,
+      validation,
+      shortageCount: expectedQuantity - validation.parsedValue,
+      excessCount: 0,
+    };
+  }
+
+  return {
+    state: 'MATCH',
+    isEmptyUnset: false,
+    validation,
+    shortageCount: 0,
+    excessCount: 0,
+  };
+}
+

@@ -76,14 +76,15 @@ export const EpcBatchScanMethodDialog: React.FC<
 };
 
 /**
- * 2. Record Scan Confirmation Dialog — Source 1251:882
- * Displays actual frozen total, valid (green), and invalid (red) counts.
+ * 2. Record Scan Confirmation Dialog — Global Raw Scanning Standard (Phase 08 Refinement #11 REQ-06)
+ * Displays only neutral total captured EPC count with HMK Primary Blue confirm CTA.
+ * Classification into Valid/Invalid occurs on the post-recording Batch Detail screen.
  */
 interface EpcBatchRecordDialogProps {
   open: boolean;
   totalCount: number;
-  validCount: number;
-  invalidCount: number;
+  validCount?: number;
+  invalidCount?: number;
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -91,8 +92,6 @@ interface EpcBatchRecordDialogProps {
 export const EpcBatchRecordDialog: React.FC<EpcBatchRecordDialogProps> = ({
   open,
   totalCount,
-  validCount,
-  invalidCount,
   onConfirm,
   onCancel,
 }) => {
@@ -106,31 +105,24 @@ export const EpcBatchRecordDialog: React.FC<EpcBatchRecordDialogProps> = ({
       data-source-node="1251:882"
       className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center px-[16px]"
     >
-      <div className="w-full max-w-[361px] bg-white rounded-[10px] shadow-xl p-[20px]">
+      <div className="w-full max-w-[361px] bg-white rounded-[12px] shadow-xl p-[20px]">
         <h2
           id="p8-record-confirm-title"
           className="text-[18px] font-semibold text-[#101828] text-center"
         >
           Ghi nhận EPC đã quét?
         </h2>
-        <p className="mt-[10px] text-[14px] text-[#4A5565] text-center tabular-nums">
-          Bạn đã quét <span className="font-semibold text-[#101828]">{totalCount}</span> EPC
+        <p className="mt-[10px] text-[14px] leading-[20px] text-[#4A5565] text-center tabular-nums">
+          Bạn đã quét{' '}
+          <span className="font-semibold text-[#101828]">{totalCount}</span>{' '}
+          EPC.
         </p>
-
-        <div className="mt-[12px] rounded-[10px] bg-[#F9FAFB] border border-[#E5E7EB] px-[14px] py-[10px] space-y-[4px] text-[14px] tabular-nums">
-          <p className="font-medium text-[#008236]">
-            • Hợp lệ: <span className="font-bold">{validCount}</span>
-          </p>
-          <p className="font-medium text-[#C10007]">
-            • Lỗi: <span className="font-bold">{invalidCount}</span>
-          </p>
-        </div>
 
         <div className="mt-[18px] space-y-[8px]">
           <button
             type="button"
             onClick={onConfirm}
-            className="w-full h-[46px] rounded-[10px] bg-[#030213] hover:bg-[#1E2939] text-white text-[15px] font-semibold transition-colors cursor-pointer"
+            className="w-full h-[46px] rounded-[10px] bg-[#155DFC] hover:bg-[#1447E6] text-white text-[15px] font-semibold transition-colors cursor-pointer"
           >
             Ghi nhận
           </button>
@@ -219,7 +211,7 @@ export const EpcBatchCompletionDialog: React.FC<
           <button
             type="button"
             onClick={onCancel}
-            className="h-[52px] rounded-[10px] bg-[#E5E7EB] hover:bg-[#D1D5DC] text-[#101828] text-[15px] font-semibold transition-colors cursor-pointer"
+            className="h-[52px] rounded-[10px] border border-[#D1D5DC] bg-white hover:bg-[#F9FAFB] text-[#364153] text-[15px] font-semibold transition-colors cursor-pointer"
           >
             Hủy
           </button>

@@ -24,8 +24,19 @@ import {
   GlobalFloatingActionMenu,
 } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import {
+  createReturnToListFabAction,
+  ReturnToListGuardDialog,
+} from '../../../components/shared/ReturnToListControls';
 import { computeCanonicalSelectionSignature } from '../../../domain/models/documentCancellation';
-import { EpcDisposalStatus } from '../../../domain/models/epcDisposal';
+import {
+  DisposalScannedEpc,
+  EpcDisposalStatus,
+} from '../../../domain/models/epcDisposal';
+import {
+  evaluateReturnToListGuard,
+  ReturnToListDecisionMode,
+} from '../../../services/navigation/returnToListPolicy';
 import {
   computeSelectAllState,
   countSelectedVisibleIds,
@@ -39,12 +50,17 @@ import {
   getAvailableEpcSortOptions,
   processEpcListPresentation,
 } from '../../../services/utils/epcSortFilterUtils';
+import { InvalidEpcStatusContextRow } from '../../../components/shared/InvalidEpcStatusContextRow';
+import { resolveInvalidEpcStatusMeta } from '../../../services/utils/invalidEpcStatusUtils';
 import { P7_ROUTE_PATHS } from '../p7Routes';
 import {
   getDisposalLifecycleLabel,
   revalidateDraftDisposalDocument,
 } from '../services/disposalEpcValidator';
-import { groupDisposalLinesBySku } from '../services/disposalSelectors';
+import {
+  groupDisposalLinesBySku,
+  groupRejectedDisposalEpcsBySku,
+} from '../services/disposalSelectors';
 import { useEpcDisposal } from '../state/EpcDisposalContext';
 
 /**
@@ -62,16 +78,22 @@ export const DisposalEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
     dataset,
     activeDocument,
     selectedSkuId,
+    selectedSkuMode,
     removeEpcFromActiveDraft,
     removeEpcsFromActiveDraft,
+    removeRejectedEpcsFromActiveDraft,
   } = useEpcDisposal();
 
   const [removeError, setRemoveError] = useState<string | null>(null);
   const [selectedEpcIds, setSelectedEpcIds] = useState<Set<string>>(
     () => new Set()
   );
+  const isDraft = activeDocument?.status === EpcDisposalStatus.DRAFT;
+  const isCancelled = activeDocument?.status === EpcDisposalStatus.CANCELLED;
+  const isInvalidSkuMode = isDraft && selectedSkuMode === 'INVALID';
+
   const scopeKey = buildPresentationScopeKey({
-    moduleId: 'P7',
+    moduleId: isInvalidSkuMode ? 'P7_INVALID' : 'P7',
     warehouseId: activeDocument?.warehouseId ?? null,
     documentId: activeDocument?.id ?? null,
     subScopeId: selectedSkuId ?? 'NONE',
@@ -94,20 +116,26 @@ export const DisposalEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
   const [sortFilterSheetOpen, setSortFilterSheetOpen] = useState(false);
   const [bulkDeleteConfirmOpen, setBulkDeleteConfirmOpen] = useState(false);
   const [clearedInvalidBanner, setClearedInvalidBanner] = useState(false);
+  const [returnGuardMode, setReturnGuardMode] =
+    useState<ReturnToListDecisionMode | null>(null);
   const { toast, showFeedback } = useEpcFeedbackToast();
 
-  const isDraft = activeDocument?.status === EpcDisposalStatus.DRAFT;
-  const isCancelled = activeDocument?.status === EpcDisposalStatus.CANCELLED;
-
-  // Clear selection when SKU, document, search, sort, or filters change
+  // Clear selection when SKU, mode, document, search, sort, or filters change
   useEffect(() => {
     setSelectedEpcIds(new Set());
-  }, [selectedSkuId, activeDocument?.id, searchQuery, sortKey, filters]);
+  }, [
+    selectedSkuId,
+    selectedSkuMode,
+    activeDocument?.id,
+    searchQuery,
+    sortKey,
+    filters,
+  ]);
 
   useEffect(() => {
     setClearedInvalidBanner(false);
     setRemoveError(null);
-  }, [selectedSkuId, activeDocument?.id]);
+  }, [selectedSkuId, selectedSkuMode, activeDocument?.id]);
 
   const revalidation = useMemo(() => {
     if (!activeDocument || !isDraft) return undefined;
@@ -115,10 +143,18 @@ export const DisposalEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
   }, [dataset, activeDocument, isDraft]);
 
   const skuGroup = useMemo(() => {
-    if (!activeDocument || !selectedSkuId) return null;
+    if (!activeDocument || !selectedSkuId || isInvalidSkuMode) return null;
     const groups = groupDisposalLinesBySku(activeDocument, revalidation);
     return groups.find((g) => g.skuId === selectedSkuId) ?? null;
-  }, [activeDocument, selectedSkuId, revalidation]);
+  }, [activeDocument, selectedSkuId, isInvalidSkuMode, revalidation]);
+
+  const invalidSkuGroup = useMemo(() => {
+    if (!activeDocument || !selectedSkuId || !isInvalidSkuMode) return null;
+    const groups = groupRejectedDisposalEpcsBySku(
+      activeDocument.rejectedScannedEpcs ?? []
+    );
+    return groups.find((g) => g.skuKey === selectedSkuId) ?? null;
+  }, [activeDocument, selectedSkuId, isInvalidSkuMode]);
 
   const revalByEpcId = useMemo(
     () =>
@@ -176,19 +212,84 @@ export const DisposalEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
     [skuGroup?.lines, epcDescriptor, searchQuery, searchMode, sortKey, filters]
   );
 
+  const invalidEpcDescriptor = useMemo<
+    EpcSortableDescriptor<DisposalScannedEpc>
+  >(
+    () => ({
+      getId: (item) => item.epcCode,
+      getEpcCode: (item) => item.epcCode,
+      getScannedAt: (item) => item.capturedAt,
+      getLifecycleState: (item) =>
+        item.observedLifecycle
+          ? getDisposalLifecycleLabel(item.observedLifecycle)
+          : 'Không xác định',
+      getInvalidReason: (item) => item.validationReason ?? 'EPC không hợp lệ',
+    }),
+    []
+  );
+
+  const invalidEpcPresentation = useMemo(
+    () =>
+      processEpcListPresentation({
+        items: invalidSkuGroup?.items ?? [],
+        descriptor: invalidEpcDescriptor,
+        searchQuery,
+        searchMode,
+        sortKey,
+        filters,
+      }),
+    [
+      invalidSkuGroup?.items,
+      invalidEpcDescriptor,
+      searchQuery,
+      searchMode,
+      sortKey,
+      filters,
+    ]
+  );
+
   const filteredLines = epcPresentation.visibleRows;
+  const filteredInvalidRows = invalidEpcPresentation.visibleRows;
+
   const sortOptions = useMemo(
-    () => getAvailableEpcSortOptions(skuGroup?.lines ?? [], epcDescriptor),
-    [skuGroup?.lines, epcDescriptor]
+    () =>
+      isInvalidSkuMode
+        ? getAvailableEpcSortOptions(
+            invalidSkuGroup?.items ?? [],
+            invalidEpcDescriptor
+          )
+        : getAvailableEpcSortOptions(skuGroup?.lines ?? [], epcDescriptor),
+    [
+      isInvalidSkuMode,
+      invalidSkuGroup?.items,
+      invalidEpcDescriptor,
+      skuGroup?.lines,
+      epcDescriptor,
+    ]
   );
   const filterGroups = useMemo(
-    () => getAvailableEpcFilterGroups(skuGroup?.lines ?? [], epcDescriptor),
-    [skuGroup?.lines, epcDescriptor]
+    () =>
+      isInvalidSkuMode
+        ? getAvailableEpcFilterGroups(
+            invalidSkuGroup?.items ?? [],
+            invalidEpcDescriptor
+          )
+        : getAvailableEpcFilterGroups(skuGroup?.lines ?? [], epcDescriptor),
+    [
+      isInvalidSkuMode,
+      invalidSkuGroup?.items,
+      invalidEpcDescriptor,
+      skuGroup?.lines,
+      epcDescriptor,
+    ]
   );
 
   const qrCandidates = useMemo(
-    () => (skuGroup?.lines ?? []).map((line) => line.epcCode),
-    [skuGroup?.lines]
+    () =>
+      isInvalidSkuMode
+        ? (invalidSkuGroup?.items ?? []).map((item) => item.epcCode)
+        : (skuGroup?.lines ?? []).map((line) => line.epcCode),
+    [isInvalidSkuMode, invalidSkuGroup?.items, skuGroup?.lines]
   );
 
   const totalDriftedInvalidCount = useMemo(() => {
@@ -199,11 +300,14 @@ export const DisposalEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
     }).length;
   }, [isDraft, skuGroup, revalByEpcId]);
 
-  // R2.5: In editable DRAFT mode, EVERY visible EPC row (valid or drifted invalid) is eligible for bulk removal
+  // R2.5: In editable DRAFT mode, EVERY visible EPC row (valid or invalid) is eligible for bulk removal
   const visibleEditableIds = useMemo(() => {
     if (!isDraft) return [];
+    if (isInvalidSkuMode) {
+      return filteredInvalidRows.map(({ item }) => item.epcCode);
+    }
     return filteredLines.map(({ item }) => item.epcId);
-  }, [isDraft, filteredLines]);
+  }, [isDraft, isInvalidSkuMode, filteredInvalidRows, filteredLines]);
 
   const selectAllState = useMemo(
     () => computeSelectAllState(visibleEditableIds, selectedEpcIds),
@@ -220,14 +324,13 @@ export const DisposalEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
     [visibleEditableIds, selectedEpcIds]
   );
 
-  const selectedIncludesValid = useMemo(
-    () =>
-      selectedVisibleIds.some((id) => {
-        const reval = revalByEpcId.get(id);
-        return !reval || reval.isStillValid;
-      }),
-    [selectedVisibleIds, revalByEpcId]
-  );
+  const selectedIncludesValid = useMemo(() => {
+    if (isInvalidSkuMode) return false;
+    return selectedVisibleIds.some((id) => {
+      const reval = revalByEpcId.get(id);
+      return !reval || reval.isStillValid;
+    });
+  }, [isInvalidSkuMode, selectedVisibleIds, revalByEpcId]);
 
   const handleSearchChange = (nextQuery: string) => {
     setManualSearchQuery(nextQuery);
@@ -266,17 +369,47 @@ export const DisposalEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
     }
   };
 
+  const handleRemoveRejectedEpc = (epcCode: string) => {
+    setRemoveError(null);
+    const res = removeRejectedEpcsFromActiveDraft([epcCode]);
+    if (!res.success) {
+      if (res.errorMessage) setRemoveError(res.errorMessage);
+      return;
+    }
+    setSelectedEpcIds((prev) => {
+      const next = new Set(prev);
+      next.delete(epcCode);
+      return next;
+    });
+    showFeedback('Đã xóa 1 EPC không hợp lệ.', true);
+  };
+
   const handleConfirmBulkDelete = () => {
     const targets = visibleEditableIds.filter((id) => selectedEpcIds.has(id));
     setBulkDeleteConfirmOpen(false);
     if (targets.length === 0) return;
+
+    setRemoveError(null);
+
+    if (isInvalidSkuMode) {
+      const res = removeRejectedEpcsFromActiveDraft(targets);
+      if (!res.success) {
+        setRemoveError(
+          res.errorMessage ??
+            'Không thể xóa các EPC không hợp lệ đã chọn. Dữ liệu cũ vẫn được giữ nguyên.'
+        );
+        return;
+      }
+      setSelectedEpcIds(new Set());
+      showFeedback(`Đã xóa ${res.removedCount} EPC không hợp lệ.`, true);
+      return;
+    }
 
     const removedInvalidCount = targets.filter((id) => {
       const reval = revalByEpcId.get(id);
       return Boolean(reval && !reval.isStillValid);
     }).length;
 
-    setRemoveError(null);
     const sig = computeCanonicalSelectionSignature(targets);
     const res = removeEpcsFromActiveDraft(targets, {
       expectedSelectionSignature: sig,
@@ -309,6 +442,20 @@ export const DisposalEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
     onNavigate(P7_ROUTE_PATHS.DETAIL);
   };
 
+  const handleRequestReturnToList = () => {
+    const decision = evaluateReturnToListGuard({
+      isDraft,
+      isPersistedDraft: isDraft,
+      isDirty: false,
+      isReadOnly: !isDraft,
+    });
+    if (decision.mode === 'DIRECT') {
+      onNavigate(P7_ROUTE_PATHS.LIST);
+      return;
+    }
+    setReturnGuardMode(decision.mode);
+  };
+
   const isSearchActive = searchQuery.trim().length > 0;
 
   if (!activeDocument) {
@@ -329,10 +476,15 @@ export const DisposalEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
   }
 
   return (
-    <MobileAppShell screenId="P7-EPC-DETAIL" sourceNodeId="2885:754">
+    <MobileAppShell
+      screenId={isInvalidSkuMode ? 'P7-INVALID-EPC-DETAIL' : 'P7-EPC-DETAIL'}
+      sourceNodeId="2885:754"
+    >
       <AppHeader
-        title="Danh sách EPC"
-        subtitle={skuGroup?.skuCode}
+        title={isInvalidSkuMode ? 'Danh sách EPC không hợp lệ' : 'Danh sách EPC'}
+        subtitle={
+          isInvalidSkuMode ? invalidSkuGroup?.skuCode : skuGroup?.skuCode
+        }
         variant="submenu"
         onBack={handleClose}
         backAriaLabel="Quay lại chi tiết phiếu xuất hủy"
@@ -352,7 +504,186 @@ export const DisposalEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
           </div>
         )}
 
-        {!skuGroup ? (
+        {isInvalidSkuMode ? (
+          !invalidSkuGroup ? (
+            <div className="bg-white border border-dashed border-[#D1D5DC] rounded-[14px] px-[16px] py-[32px] text-center">
+              <p className="text-[15px] font-semibold text-[#008236]">
+                Đã xóa hết EPC không hợp lệ cho SKU này
+              </p>
+              <p className="mt-[6px] text-[13px] text-[#6A7282]">
+                Nhấn “Đóng” để quay lại chi tiết phiếu xuất hủy.
+              </p>
+            </div>
+          ) : (
+            <>
+              {/* Invalid SKU Summary Card */}
+              <section className="bg-white border border-[#FFC9C9] rounded-[14px] p-[16px]">
+                <div className="flex items-center justify-between gap-[8px]">
+                  <h2 className="text-[16px] font-bold text-[#101828] break-all">
+                    {invalidSkuGroup.skuCode}
+                  </h2>
+                  <span className="inline-flex items-center px-[8px] py-[2px] rounded-[6px] text-[12px] font-semibold shrink-0 bg-[#FFE2E2] text-[#C10007]">
+                    Không hợp lệ
+                  </span>
+                </div>
+                <p className="mt-[6px] text-[13px] text-[#4A5565] leading-[18px]">
+                  {invalidSkuGroup.productName}
+                </p>
+                <p className="mt-[8px] text-[14px] font-semibold text-[#C10007] tabular-nums">
+                  {invalidSkuGroup.epcCount} EPC lỗi
+                </p>
+              </section>
+
+              {/* Invalid EPCs of this SKU */}
+              <section className="space-y-[10px]">
+                <h3 className="text-[15px] font-semibold text-[#101828] tabular-nums">
+                  Danh sách EPC không hợp lệ ({invalidSkuGroup.epcCount})
+                </h3>
+
+                {invalidSkuGroup.items.length > 0 && (
+                  <EpcListSearchBar
+                    value={searchQuery}
+                    onChange={handleSearchChange}
+                    searchMode={searchMode}
+                    onQrScanResult={handleQrSearchResult}
+                    qrCandidates={qrCandidates}
+                    qrContextLabel={invalidSkuGroup.skuCode}
+                    onQrScannerOpenChange={setQrModalOpen}
+                    openQrTrigger={qrOpenToken}
+                    visibleCount={filteredInvalidRows.length}
+                    totalCount={invalidSkuGroup.items.length}
+                    onOpenSortFilter={() => setSortFilterSheetOpen(true)}
+                    activeSortFilterCount={activeSortFilterCount}
+                    sortFilterActiveLabel={formatActiveEpcSortLabel(sortKey)}
+                    onResetSortFilter={resetSortAndFilters}
+                  />
+                )}
+
+                {visibleEditableIds.length > 0 && (
+                  <EpcBulkSelectionBar
+                    variant="invalid"
+                    selectAllState={selectAllState}
+                    selectedCount={selectedVisibleCount}
+                    visibleCount={visibleEditableIds.length}
+                    onToggleSelectAll={() =>
+                      setSelectedEpcIds((prev) =>
+                        toggleSelectAllVisibleIds(visibleEditableIds, prev)
+                      )
+                    }
+                    onDeleteSelected={() => setBulkDeleteConfirmOpen(true)}
+                    hideInlineDeleteButton
+                  />
+                )}
+
+                {filteredInvalidRows.length === 0 ? (
+                  <EpcSearchEmptyState
+                    onClearSearch={() => {
+                      handleClearSearch();
+                      resetSortAndFilters();
+                    }}
+                    onRescanQr={requestOpenQrScanner}
+                  />
+                ) : (
+                  <div className="space-y-[10px]">
+                    {filteredInvalidRows.map(({ item, sequenceLabel }) => {
+                      const isSelected = selectedEpcIds.has(item.epcCode);
+                      return (
+                        <div
+                          key={item.epcCode}
+                          className={`bg-white rounded-[10px] p-[12px] border transition-colors ${
+                            isSelected
+                              ? 'border-[#155DFC] bg-[#F8FAFF]'
+                              : 'border-[#FFC9C9]'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-[8px]">
+                            <div className="min-w-0 flex-1 flex items-start gap-[6px]">
+                              <div className="shrink-0 -ml-[6px] -mt-[6px]">
+                                <EpcSelectionCheckbox
+                                  checked={isSelected}
+                                  onChange={() =>
+                                    setSelectedEpcIds((prev) =>
+                                      toggleSingleEpcSelection(
+                                        item.epcCode,
+                                        prev
+                                      )
+                                    )
+                                  }
+                                  ariaLabel={`Chọn EPC không hợp lệ ${item.epcCode}`}
+                                />
+                              </div>
+
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-[6px] min-w-0">
+                                  <EpcSequenceBadge
+                                    sequenceLabel={sequenceLabel}
+                                    tone="danger"
+                                  />
+                                  <p className="text-[14px] font-semibold text-[#101828] break-all min-w-0 flex-1">
+                                    {item.epcCode}
+                                  </p>
+                                </div>
+
+                                {(() => {
+                                  const statusMeta = resolveInvalidEpcStatusMeta(
+                                    dataset,
+                                    item.epcCode,
+                                    {
+                                      observedLifecycle: item.observedLifecycle,
+                                      observedWarehouseId:
+                                        item.observedWarehouseId,
+                                      observedWarehouseName:
+                                        item.observedWarehouseName,
+                                    }
+                                  );
+                                  return (
+                                    <InvalidEpcStatusContextRow
+                                      statusLabel={statusMeta.statusLabel}
+                                      contextLabel={statusMeta.contextLabel}
+                                    />
+                                  );
+                                })()}
+
+                                <p className="mt-[6px] text-[12px] font-medium text-[#C10007] flex items-start gap-[4px] break-words">
+                                  <AlertTriangle
+                                    size={14}
+                                    className="shrink-0 mt-[1px]"
+                                    aria-hidden="true"
+                                  />
+                                  <span>
+                                    Lý do:{' '}
+                                    {item.validationReason ?? 'EPC không hợp lệ'}
+                                  </span>
+                                </p>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-[4px] shrink-0">
+                              <EpcCopyButton
+                                epcCode={item.epcCode}
+                                onCopied={showFeedback}
+                              />
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleRemoveRejectedEpc(item.epcCode)
+                                }
+                                aria-label={`Xóa EPC không hợp lệ ${item.epcCode}`}
+                                className="w-[38px] h-[38px] rounded-[10px] flex items-center justify-center text-[#E7000B] hover:bg-[#FEF2F2] active:bg-[#FFE2E2] shrink-0 transition-colors cursor-pointer"
+                              >
+                                <Trash2 size={17} aria-hidden="true" />
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+            </>
+          )
+        ) : !skuGroup ? (
           <div className="bg-white border border-dashed border-[#D1D5DC] rounded-[14px] px-[16px] py-[32px] text-center">
             <p className="text-[15px] font-semibold text-[#101828]">
               Không còn EPC nào cho SKU này
@@ -624,9 +955,17 @@ export const DisposalEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
             icon: <X size={17} aria-hidden="true" />,
             onClick: handleClose,
           },
+          createReturnToListFabAction(handleRequestReturnToList, {
+            id: 'p7-epc-detail-return-to-list',
+          }),
         ]}
         selectionBadgeCount={isDraft ? selectedVisibleCount : 0}
-        hidden={bulkDeleteConfirmOpen || qrModalOpen || sortFilterSheetOpen}
+        hidden={
+          bulkDeleteConfirmOpen ||
+          qrModalOpen ||
+          sortFilterSheetOpen ||
+          returnGuardMode !== null
+        }
       />
 
       <EpcSortFilterSheet
@@ -658,6 +997,15 @@ export const DisposalEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
             onConfirm={handleConfirmBulkDelete}
           />
         ))}
+
+      <ReturnToListGuardDialog
+        mode={returnGuardMode}
+        onStay={() => setReturnGuardMode(null)}
+        onConfirmReturn={() => {
+          setReturnGuardMode(null);
+          onNavigate(P7_ROUTE_PATHS.LIST);
+        }}
+      />
     </MobileAppShell>
   );
 };

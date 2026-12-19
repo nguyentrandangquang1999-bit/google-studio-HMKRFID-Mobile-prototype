@@ -399,12 +399,21 @@ export const ReceivingToastBanner: React.FC<{
 
 export const PackingListFilterSheet: React.FC<{
   open: boolean;
+  title?: string;
   filters: PackingListFilters;
   suppliers: Array<{ id: string; name: string }>;
   onApply: (next: PackingListFilters) => void;
   onReset: () => void;
   onClose: () => void;
-}> = ({ open, filters, suppliers, onApply, onReset, onClose }) => {
+}> = ({
+  open,
+  title = 'Bộ lọc Phiếu đóng gói',
+  filters,
+  suppliers,
+  onApply,
+  onReset,
+  onClose,
+}) => {
   const [local, setLocal] = React.useState<PackingListFilters>(filters);
 
   React.useEffect(() => {
@@ -418,12 +427,12 @@ export const PackingListFilterSheet: React.FC<{
       className="fixed inset-0 z-50 flex items-end justify-center bg-black/45"
       role="dialog"
       aria-modal="true"
-      aria-label="Bộ lọc Phiếu đóng gói"
+      aria-label={title}
     >
       <div className="w-full max-w-[440px] rounded-t-[16px] bg-white p-[18px] space-y-[14px] shadow-2xl">
         <div className="flex items-center justify-between">
           <h3 className="text-[16px] font-semibold text-[#101828]">
-            Bộ lọc Phiếu đóng gói
+            {title}
           </h3>
           <button
             type="button"

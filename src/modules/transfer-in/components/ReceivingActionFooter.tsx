@@ -4,6 +4,7 @@ import {
   FloatingActionItem,
   GlobalFloatingActionMenu,
 } from '../../../components/shared/GlobalFloatingActionMenu';
+import { createReturnToListFabAction } from '../../../components/shared/ReturnToListControls';
 
 export interface ReceivingActionFooterProps {
   canComplete: boolean;
@@ -14,12 +15,14 @@ export interface ReceivingActionFooterProps {
   /** Phase 07 R2.5: Only persisted receiving drafts may show "Hủy phiếu" inside FAB */
   canCancelDraft?: boolean;
   onCancelDraft?: () => void;
+  /** Phase 08 Refinement #09: Global Return-to-List navigation action */
+  onReturnToList?: () => void;
   /** Hide FAB while confirmation/loading/error dialogs are open. */
   hidden?: boolean;
 }
 
 /**
- * Phase 07 R2.4 & R2.5 — P2 RFID Receiving Action Menu (GlobalFloatingActionMenu).
+ * Phase 07 R2.4 & R2.5 + Phase 08 Refinement #09 — P2 RFID Receiving Action Menu (GlobalFloatingActionMenu).
  */
 export const ReceivingActionFooter: React.FC<ReceivingActionFooterProps> = ({
   canComplete,
@@ -29,6 +32,7 @@ export const ReceivingActionFooter: React.FC<ReceivingActionFooterProps> = ({
   onComplete,
   canCancelDraft = false,
   onCancelDraft,
+  onReturnToList,
   hidden = false,
 }) => {
   const actions: FloatingActionItem[] = [
@@ -62,6 +66,15 @@ export const ReceivingActionFooter: React.FC<ReceivingActionFooterProps> = ({
       variant: 'destructive',
       disabled: isBusy,
     });
+  }
+
+  if (onReturnToList) {
+    actions.push(
+      createReturnToListFabAction(onReturnToList, {
+        id: 'p2-return-to-list',
+        disabled: isBusy,
+      })
+    );
   }
 
   return (

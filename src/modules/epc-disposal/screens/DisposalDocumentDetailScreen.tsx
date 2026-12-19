@@ -1,10 +1,12 @@
 import {
   AlertTriangle,
-  ArrowLeft,
   CheckCircle2,
   ChevronDown,
+  ChevronRight,
   ChevronUp,
   Info,
+  Radio,
+  Trash2,
   XCircle,
 } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
@@ -14,19 +16,38 @@ import {
   CompactSaveIndicator,
   DraftRecoveryDialog,
 } from '../../../components/shared/DraftRecoveryControls';
-import { DraftCancellationConfirmationDialog } from '../../../components/shared/EpcListStandardControls';
+import {
+  DraftCancellationConfirmationDialog,
+  EpcInlineFeedbackToast,
+  EpcListSearchBar,
+  EpcSelectionCheckbox,
+  EpcSequenceBadge,
+  useEpcFeedbackToast,
+} from '../../../components/shared/EpcListStandardControls';
 import {
   SkuListSearchFilterBar,
   SkuSortFilterSheet,
   useScopedSkuPresentation,
 } from '../../../components/shared/EpcSortFilterControls';
 import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
+import {
+  BulkInvalidEpcRemovalDialog,
+  InvalidSkuBulkSelectionBar,
+} from '../../../components/shared/InvalidSkuBulkRemovalControls';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import {
+  createReturnToListFabAction,
+  ReturnToListGuardDialog,
+} from '../../../components/shared/ReturnToListControls';
 import { CANCELLATION_NON_COMPLETION_DISCLAIMER } from '../../../domain/models/documentCancellation';
 import {
   DisposalReasonCode,
   EpcDisposalStatus,
 } from '../../../domain/models/epcDisposal';
+import {
+  evaluateReturnToListGuard,
+  ReturnToListDecisionMode,
+} from '../../../services/navigation/returnToListPolicy';
 import {
   buildPresentationScopeKey,
   processSkuListPresentation,
@@ -34,6 +55,12 @@ import {
   SkuFilterTag,
   SkuSortKey,
 } from '../../../services/utils/epcSortFilterUtils';
+import { formatEpcSequenceNumber } from '../../../services/utils/epcListUtils';
+import {
+  formatInvalidSkuRemovalSuccessToast,
+  InvalidSkuGroupDescriptor,
+  useInvalidSkuBulkSelection,
+} from '../../../services/utils/invalidSkuBulkRemovalUtils';
 import { DisposalConfirmationDialog } from '../components/DisposalConfirmationDialog';
 import { DisposalGroupedSkuCard } from '../components/DisposalGroupedSkuCard';
 import { DisposalLoadingDialog } from '../components/DisposalLoadingDialog';
@@ -44,8 +71,10 @@ import { P7_ROUTE_PATHS } from '../p7Routes';
 import { evaluateDisposalCompletionEligibility } from '../services/disposalCompletionService';
 import { resolveWarehouseName } from '../services/disposalEpcValidator';
 import {
+  DisposalInvalidSkuGroup,
   getDocumentUniqueEpcCount,
   groupDisposalLinesBySku,
+  groupRejectedDisposalEpcsBySku,
 } from '../services/disposalSelectors';
 import { useEpcDisposal } from '../state/EpcDisposalContext';
 
@@ -67,7 +96,12 @@ export const DisposalDocumentDetailScreen: React.FC<
     dataset,
     activeDocument,
     setSelectedSkuId,
+    setSelectedSkuMode,
+    detailResultTab: draftResultTab,
+    setDetailResultTab: setDraftResultTab,
+    setScannerMode,
     updateActiveDraftReason,
+    removeRejectedEpcsFromActiveDraft,
     completeActiveDisposal,
     cancelActiveDisposalDraft,
     simulateNextCompletionFailure,
@@ -83,12 +117,17 @@ export const DisposalDocumentDetailScreen: React.FC<
   } = useEpcDisposal();
 
   const [modalPhase, setModalPhase] = useState<CompletionModalPhase>('NONE');
+  const [rejectedSearchQuery, setRejectedSearchQuery] = useState('');
   const [cancelDraftDialogOpen, setCancelDraftDialogOpen] = useState(false);
   const [completedCodeForSuccess, setCompletedCodeForSuccess] = useState('');
   const [completionErrorMessage, setCompletionErrorMessage] = useState('');
   const [draftActionError, setDraftActionError] = useState<string | null>(null);
   const [qaPanelOpen, setQaPanelOpen] = useState(false);
   const [skuFilterSheetOpen, setSkuFilterSheetOpen] = useState(false);
+  const [returnGuardMode, setReturnGuardMode] =
+    useState<ReturnToListDecisionMode | null>(null);
+  const { toast: inlineToast, showFeedback: showInlineFeedback } =
+    useEpcFeedbackToast();
 
   const skuScopeKey = buildPresentationScopeKey({
     moduleId: 'P7_DETAIL_SKU',
@@ -178,6 +217,76 @@ export const DisposalDocumentDetailScreen: React.FC<
   ];
   const skuFilterTags: SkuFilterTag[] = isDraft ? ['HAS_INVALID'] : [];
 
+  const rejectedScannedEpcs = useMemo(
+    () => (isDraft ? (activeDocument?.rejectedScannedEpcs ?? []) : []),
+    [isDraft, activeDocument?.rejectedScannedEpcs]
+  );
+
+  const invalidSkuGroups = useMemo(
+    () => groupRejectedDisposalEpcsBySku(rejectedScannedEpcs),
+    [rejectedScannedEpcs]
+  );
+
+  const filteredInvalidSkuGroups = useMemo(() => {
+    const indexed = invalidSkuGroups.map((group, idx) => ({
+      group,
+      sequenceLabel: formatEpcSequenceNumber(idx + 1),
+    }));
+    const q = rejectedSearchQuery.trim().toLowerCase();
+    if (!q) return indexed;
+    return indexed.filter(
+      ({ group }) =>
+        group.skuCode.toLowerCase().includes(q) ||
+        group.productName.toLowerCase().includes(q) ||
+        group.primaryReasonSummary.toLowerCase().includes(q) ||
+        group.items.some(
+          (item) =>
+            item.epcCode.toLowerCase().includes(q) ||
+            (item.validationReason ?? '').toLowerCase().includes(q)
+        )
+    );
+  }, [invalidSkuGroups, rejectedSearchQuery]);
+
+  const acceptedValidCountBySkuId = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const line of activeDocument?.acceptedEpcLines ?? []) {
+      map.set(line.skuId, (map.get(line.skuId) ?? 0) + 1);
+    }
+    return map;
+  }, [activeDocument?.acceptedEpcLines]);
+
+  const p7InvalidSkuDescriptor = useMemo<
+    InvalidSkuGroupDescriptor<DisposalInvalidSkuGroup>
+  >(
+    () => ({
+      getGroupId: (g) => g.skuKey,
+      isUnknownGroup: (g) => g.isUnidentifiedSku || !g.skuId,
+      getInvalidEpcCount: (g) => g.epcCount,
+      getRetainedValidEpcCount: (g) =>
+        g.skuId ? (acceptedValidCountBySkuId.get(g.skuId) ?? 0) : 0,
+      getTargetInvalidIds: (g) => g.items.map((i) => i.epcCode),
+      isPreservedExpectedGroup: () => false,
+    }),
+    [acceptedValidCountBySkuId]
+  );
+
+  const visibleInvalidGroupsOnly = useMemo(
+    () => filteredInvalidSkuGroups.map(({ group }) => group),
+    [filteredInvalidSkuGroups]
+  );
+
+  const invalidBulkSelection = useInvalidSkuBulkSelection({
+    allInvalidGroups: invalidSkuGroups,
+    visibleInvalidGroups:
+      isDraft && draftResultTab === 'INVALID' ? visibleInvalidGroupsOnly : [],
+    descriptor: p7InvalidSkuDescriptor,
+    resetKey: `${activeDocument?.id ?? 'NONE'}::${draftResultTab}::${rejectedSearchQuery}`,
+  });
+
+  useEffect(() => {
+    setRejectedSearchQuery('');
+  }, [activeDocument?.id]);
+
   const creatingWarehouseName = useMemo(() => {
     if (!activeDocument) return activeWarehouse.name;
     return (
@@ -188,6 +297,21 @@ export const DisposalDocumentDetailScreen: React.FC<
 
   const handleBackToList = () => {
     onNavigate(P7_ROUTE_PATHS.LIST);
+  };
+
+  const handleRequestReturnToList = () => {
+    const decision = evaluateReturnToListGuard({
+      isDraft,
+      isPersistedDraft: isDraft,
+      isDirty: hasUnsavedCustomReason,
+      isReadOnly: !isDraft,
+    });
+    if (decision.mode === 'DIRECT') {
+      setHasUnsavedCustomReason(false);
+      onNavigate(P7_ROUTE_PATHS.LIST);
+      return;
+    }
+    setReturnGuardMode(decision.mode);
   };
 
   if (!activeDocument) {
@@ -246,7 +370,14 @@ export const DisposalDocumentDetailScreen: React.FC<
   };
 
   const handleOpenSkuDetail = (skuId: string) => {
+    setSelectedSkuMode('VALID');
     setSelectedSkuId(skuId);
+    onNavigate(P7_ROUTE_PATHS.EPC_DETAIL);
+  };
+
+  const handleOpenInvalidSkuDetail = (skuKey: string) => {
+    setSelectedSkuMode('INVALID');
+    setSelectedSkuId(skuKey);
     onNavigate(P7_ROUTE_PATHS.EPC_DETAIL);
   };
 
@@ -320,7 +451,7 @@ export const DisposalDocumentDetailScreen: React.FC<
 
       <main
         className={`flex-1 bg-[#F9FAFB] px-[16px] pt-[14px] space-y-[14px] ${
-          isDraft ? 'pb-[112px]' : 'pb-[32px]'
+          isDraft ? 'pb-[112px]' : 'pb-[104px]'
         }`}
       >
         {/* Phase 07 R2.6 (Góp ý #8): Compact inline Save Indicator for DRAFT */}
@@ -364,6 +495,26 @@ export const DisposalDocumentDetailScreen: React.FC<
           sourceNodeId={sourceNodeId}
         />
 
+        {/* DRAFT Cumulative Global Scan Action (REQ-2 & REQ-3) */}
+        {isDraft && (
+          <section className="rounded-[12px] border border-[#E5E7EB] bg-white p-[14px] space-y-[8px]">
+            <button
+              type="button"
+              onClick={() => {
+                setScannerMode('APPEND_ACTIVE_DRAFT');
+                onNavigate(P7_ROUTE_PATHS.SCANNER);
+              }}
+              className="w-full min-h-[46px] px-[16px] rounded-[10px] bg-[#00A63E] hover:bg-[#008236] text-white text-[14.5px] font-semibold flex items-center justify-center gap-[8px] transition-colors cursor-pointer"
+            >
+              <Radio size={18} aria-hidden="true" />
+              <span>Quét chung (Global Scan)</span>
+            </button>
+            <p className="text-[12px] leading-[16px] text-[#6A7282] text-center">
+              Quét tất cả EPC, hệ thống sẽ nhóm theo SKU sau
+            </p>
+          </section>
+        )}
+
         {/* CANCELLED Frozen Non-Completion Disclaimer (R2.5) */}
         {isCancelled && (
           <div
@@ -376,6 +527,28 @@ export const DisposalDocumentDetailScreen: React.FC<
                 CANCELLATION_NON_COMPLETION_DISCLAIMER}{' '}
               Các EPC trong phiếu không bị xuất hủy và tồn kho không thay đổi.
             </span>
+          </div>
+        )}
+
+        {/* DRAFT Rejected Invalid EPCs Blocking Warning (Req 1) */}
+        {isDraft && rejectedScannedEpcs.length > 0 && (
+          <div
+            role="alert"
+            className="rounded-[10px] bg-[#FEF2F2] border border-[#FFC9C9] p-[12px] flex items-start gap-[8px]"
+          >
+            <AlertTriangle
+              size={16}
+              className="shrink-0 mt-[1px] text-[#C10007]"
+              aria-hidden="true"
+            />
+            <p className="text-[12.5px] leading-[18px] font-medium text-[#9F0712]">
+              Còn{' '}
+              <strong className="font-bold">
+                {rejectedScannedEpcs.length} EPC không hợp lệ
+              </strong>{' '}
+              ({invalidSkuGroups.length} SKU). Vui lòng xóa toàn bộ SKU/EPC không
+              hợp lệ trước khi Hoàn thành phiếu xuất hủy.
+            </p>
           </div>
         )}
 
@@ -437,63 +610,242 @@ export const DisposalDocumentDetailScreen: React.FC<
             </div>
           )}
 
-        {/* Grouped SKU List */}
-        <section className="space-y-[10px]">
-          <h2 className="text-[16px] font-semibold text-[#101828] tabular-nums">
-            Danh sách SKU ({skuGroups.length})
-          </h2>
+        <EpcInlineFeedbackToast toast={inlineToast} />
 
-          {skuGroups.length > 0 && (
-            <SkuListSearchFilterBar
-              value={skuSearchQuery}
-              onChange={setSkuSearchQuery}
-              totalCount={skuGroups.length}
-              visibleCount={visibleSkuGroups.length}
-              activeSortFilterCount={skuActiveFilterCount}
-              activeSortKey={skuSortKey}
-              onOpenSortFilter={() => setSkuFilterSheetOpen(true)}
-              onResetSortFilter={resetSkuSortAndFilters}
-            />
-          )}
+        {/* Post-Record Classification Tabs (DRAFT ONLY: Hợp lệ vs Không hợp lệ) */}
+        {isDraft && (
+          <div
+            role="tablist"
+            aria-label="Phân loại EPC sau ghi nhận"
+            className="grid grid-cols-2 gap-[6px] p-[4px] rounded-[12px] bg-[#E5E7EB]/80"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={draftResultTab === 'VALID'}
+              onClick={() => setDraftResultTab('VALID')}
+              className={`h-[38px] rounded-[9px] text-[13px] font-semibold transition-colors cursor-pointer tabular-nums ${
+                draftResultTab === 'VALID'
+                  ? 'bg-white text-[#008236] shadow-xs'
+                  : 'text-[#4A5565]'
+              }`}
+            >
+              Hợp lệ ({totalEpcCount})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={draftResultTab === 'INVALID'}
+              onClick={() => setDraftResultTab('INVALID')}
+              className={`h-[38px] rounded-[9px] text-[13px] font-semibold transition-colors cursor-pointer tabular-nums ${
+                draftResultTab === 'INVALID'
+                  ? 'bg-white text-[#C10007] shadow-xs'
+                  : 'text-[#4A5565]'
+              }`}
+            >
+              Không hợp lệ ({rejectedScannedEpcs.length})
+            </button>
+          </div>
+        )}
 
-          {skuGroups.length === 0 ? (
-            <div className="bg-white border border-dashed border-[#D1D5DC] rounded-[12px] px-[16px] py-[28px] text-center">
-              <p className="text-[14px] font-semibold text-[#101828]">
-                Phiếu tạm hiện không còn EPC nào
-              </p>
-              <p className="mt-[4px] text-[13px] text-[#6A7282]">
-                Không thể hoàn thành phiếu xuất hủy khi danh sách EPC trống.
-              </p>
+        {/* Grouped SKU List (Hợp lệ tab on DRAFT, or full list on COMPLETED / CANCELLED) */}
+        {(!isDraft || draftResultTab === 'VALID') && (
+          <section className="space-y-[10px]">
+            <h2 className="text-[16px] font-semibold text-[#101828] tabular-nums">
+              Danh sách SKU ({skuGroups.length})
+            </h2>
+
+            {skuGroups.length > 0 && (
+              <SkuListSearchFilterBar
+                value={skuSearchQuery}
+                onChange={setSkuSearchQuery}
+                totalCount={skuGroups.length}
+                visibleCount={visibleSkuGroups.length}
+                activeSortFilterCount={skuActiveFilterCount}
+                activeSortKey={skuSortKey}
+                onOpenSortFilter={() => setSkuFilterSheetOpen(true)}
+                onResetSortFilter={resetSkuSortAndFilters}
+              />
+            )}
+
+            {skuGroups.length === 0 ? (
+              <div className="bg-white border border-dashed border-[#D1D5DC] rounded-[12px] px-[16px] py-[28px] text-center">
+                <p className="text-[14px] font-semibold text-[#101828]">
+                  Phiếu tạm hiện không còn EPC nào
+                </p>
+                <p className="mt-[4px] text-[13px] text-[#6A7282]">
+                  Không thể hoàn thành phiếu xuất hủy khi danh sách EPC trống.
+                </p>
+              </div>
+            ) : visibleSkuGroups.length === 0 ? (
+              <div className="bg-white border border-dashed border-[#D1D5DC] rounded-[12px] px-[16px] py-[24px] text-center space-y-[10px]">
+                <p className="text-[13px] text-[#6A7282]">
+                  Không tìm thấy SKU phù hợp với từ khóa hoặc bộ lọc hiện tại.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearSkuSearch();
+                    resetSkuSortAndFilters();
+                  }}
+                  className="h-[36px] px-[14px] rounded-[8px] border border-[#155DFC] text-[#155DFC] text-[12px] font-semibold cursor-pointer"
+                >
+                  Xóa tìm kiếm &amp; bộ lọc
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-[10px]">
+                {visibleSkuGroups.map((group, idx) => (
+                  <DisposalGroupedSkuCard
+                    key={group.skuId}
+                    group={group}
+                    isDraft={isDraft}
+                    sequenceLabel={formatEpcSequenceNumber(idx + 1)}
+                    onSelect={() => handleOpenSkuDetail(group.skuId)}
+                  />
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* Post-Record Invalid SKU List (DRAFT ONLY -> Không hợp lệ tab: grouped by SKU with bulk SKU deletion & drill-down) */}
+        {isDraft && draftResultTab === 'INVALID' && (
+          <section className="space-y-[10px]">
+            <div className="flex items-center justify-between gap-[8px]">
+              <h2 className="text-[16px] font-semibold text-[#101828] tabular-nums">
+                Danh sách SKU không hợp lệ ({invalidSkuGroups.length})
+              </h2>
+              {rejectedScannedEpcs.length > 0 && (
+                <span className="text-[12px] font-semibold text-[#C10007] tabular-nums">
+                  {rejectedScannedEpcs.length} EPC lỗi
+                </span>
+              )}
             </div>
-          ) : visibleSkuGroups.length === 0 ? (
-            <div className="bg-white border border-dashed border-[#D1D5DC] rounded-[12px] px-[16px] py-[24px] text-center space-y-[10px]">
-              <p className="text-[13px] text-[#6A7282]">
-                Không tìm thấy SKU phù hợp với từ khóa hoặc bộ lọc hiện tại.
-              </p>
-              <button
-                type="button"
-                onClick={() => {
-                  clearSkuSearch();
-                  resetSkuSortAndFilters();
-                }}
-                className="h-[36px] px-[14px] rounded-[8px] border border-[#155DFC] text-[#155DFC] text-[12px] font-semibold cursor-pointer"
-              >
-                Xóa tìm kiếm &amp; bộ lọc
-              </button>
-            </div>
-          ) : (
-            <div className="space-y-[10px]">
-              {visibleSkuGroups.map((group) => (
-                <DisposalGroupedSkuCard
-                  key={group.skuId}
-                  group={group}
-                  isDraft={isDraft}
-                  onSelect={() => handleOpenSkuDetail(group.skuId)}
-                />
-              ))}
-            </div>
-          )}
-        </section>
+
+            {invalidSkuGroups.length > 0 && (
+              <EpcListSearchBar
+                value={rejectedSearchQuery}
+                onChange={setRejectedSearchQuery}
+                enableQrSearch={false}
+                totalCount={invalidSkuGroups.length}
+                visibleCount={filteredInvalidSkuGroups.length}
+                placeholder="Tìm kiếm SKU hoặc mã EPC không hợp lệ..."
+                ariaLabel="Tìm kiếm SKU không hợp lệ"
+              />
+            )}
+
+            {/* Refinement #16: Canonical SKU-Level Bulk Invalid EPC Selection Toolbar */}
+            {filteredInvalidSkuGroups.length > 0 && (
+              <InvalidSkuBulkSelectionBar
+                visibleCount={filteredInvalidSkuGroups.length}
+                selectAllState={invalidBulkSelection.selectAllState}
+                impact={invalidBulkSelection.impact}
+                onToggleSelectAll={invalidBulkSelection.toggleSelectAllVisible}
+                onRequestBulkRemove={invalidBulkSelection.requestOpenDialog}
+                disabled={modalPhase === 'LOADING'}
+              />
+            )}
+
+            {invalidSkuGroups.length === 0 ? (
+              <div className="bg-white border border-dashed border-[#D1D5DC] rounded-[12px] px-[16px] py-[28px] text-center">
+                <p className="text-[14px] font-semibold text-[#008236]">
+                  Không có SKU/EPC không hợp lệ
+                </p>
+                <p className="mt-[4px] text-[13px] text-[#6A7282]">
+                  Tất cả EPC không hợp lệ đã được xử lý sạch. Bạn có thể Hoàn thành phiếu xuất hủy.
+                </p>
+              </div>
+            ) : filteredInvalidSkuGroups.length === 0 ? (
+              <div className="bg-white border border-dashed border-[#D1D5DC] rounded-[12px] px-[16px] py-[24px] text-center space-y-[10px]">
+                <p className="text-[13px] text-[#6A7282]">
+                  Không tìm thấy SKU không hợp lệ khớp với từ khóa.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setRejectedSearchQuery('')}
+                  className="h-[36px] px-[14px] rounded-[8px] border border-[#155DFC] text-[#155DFC] text-[12px] font-semibold cursor-pointer"
+                >
+                  Xóa tìm kiếm
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-[10px]">
+                {filteredInvalidSkuGroups.map(({ group, sequenceLabel }) => {
+                  const isSelected = invalidBulkSelection.isSelected(
+                    group.skuKey
+                  );
+                  const retainedValidCount = group.skuId
+                    ? (acceptedValidCountBySkuId.get(group.skuId) ?? 0)
+                    : 0;
+                  return (
+                    <div
+                      key={group.skuKey}
+                      className={`rounded-[12px] border p-[14px] transition-colors flex items-start gap-[6px] ${
+                        isSelected
+                          ? 'bg-[#FFF5F5] border-[#155DFC]'
+                          : 'bg-white border-[#FFC9C9]'
+                      }`}
+                    >
+                      <div className="shrink-0 -mt-[4px]">
+                        <EpcSelectionCheckbox
+                          checked={isSelected}
+                          onChange={() =>
+                            invalidBulkSelection.toggleGroup(group.skuKey)
+                          }
+                          ariaLabel={`Chọn SKU ${group.skuCode}`}
+                        />
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => handleOpenInvalidSkuDetail(group.skuKey)}
+                        className="min-w-0 flex-1 text-left cursor-pointer"
+                      >
+                        <div className="flex items-start justify-between gap-[8px]">
+                          <div className="flex items-center gap-[6px] min-w-0">
+                            <EpcSequenceBadge
+                              sequenceLabel={sequenceLabel}
+                              tone="danger"
+                            />
+                            <span className="text-[15px] font-bold text-[#101828] leading-[20px] break-all min-w-0 flex-1">
+                              {group.skuCode}
+                            </span>
+                          </div>
+                          <ChevronRight
+                            size={18}
+                            data-sku-card-chevron="upper-right"
+                            className="text-[#99A1AF] shrink-0 mt-[1px]"
+                            aria-hidden="true"
+                          />
+                        </div>
+
+                        <p className="mt-[4px] text-[13px] text-[#4A5565] leading-[18px] break-words">
+                          {group.productName}
+                        </p>
+
+                        <div className="mt-[8px] flex flex-wrap items-center gap-x-[12px] gap-y-[4px]">
+                          <span className="text-[13px] font-bold text-[#C10007] tabular-nums">
+                            {group.epcCount} EPC lỗi
+                          </span>
+                          {retainedValidCount > 0 && (
+                            <span className="text-[12.5px] font-semibold text-[#008236] tabular-nums">
+                              Hợp lệ giữ nguyên: {retainedValidCount} EPC
+                            </span>
+                          )}
+                        </div>
+
+                        <p className="mt-[4px] text-[12px] text-[#9F0712] leading-[17px] break-words">
+                          Lý do: {group.primaryReasonSummary}
+                        </p>
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        )}
 
         {/* Subtle collapsible Prototype Failure-Simulation Toggle (Demo 21) — DRAFT ONLY */}
         {isDraft && (
@@ -531,6 +883,7 @@ export const DisposalDocumentDetailScreen: React.FC<
         {isDraft &&
           !eligibility.allowed &&
           eligibility.reason &&
+          rejectedScannedEpcs.length === 0 &&
           !eligibility.revalidation?.hasBlockingInvalidLines &&
           !(eligibility.inventoryPlan && !eligibility.inventoryPlan.valid) && (
             <div
@@ -543,7 +896,7 @@ export const DisposalDocumentDetailScreen: React.FC<
           )}
       </main>
 
-      {/* Global Floating Action Menu — DRAFT: Hoàn thành + Hủy phiếu; CANCELLED: Quay lại ONLY */}
+      {/* Global Floating Action Menu — DRAFT: Hoàn thành + Hủy phiếu + Về danh sách */}
       {isDraft && (
         <GlobalFloatingActionMenu
           actions={[
@@ -565,26 +918,39 @@ export const DisposalDocumentDetailScreen: React.FC<
               icon: <XCircle size={17} aria-hidden="true" />,
               onClick: () => setCancelDraftDialogOpen(true),
             },
+            createReturnToListFabAction(handleRequestReturnToList, {
+              id: 'p7-draft-return-to-list',
+            }),
           ]}
           hidden={
             modalPhase !== 'NONE' ||
             cancelDraftDialogOpen ||
+            invalidBulkSelection.dialogOpen ||
             skuFilterSheetOpen ||
-            Boolean(pendingRecovery)
+            Boolean(pendingRecovery) ||
+            returnGuardMode !== null
           }
+        />
+      )}
+
+      {isCompleted && (
+        <GlobalFloatingActionMenu
+          actions={[
+            createReturnToListFabAction(handleBackToList, {
+              id: 'p7-completed-return-to-list',
+            }),
+          ]}
+          hidden={modalPhase !== 'NONE' || skuFilterSheetOpen}
+          ariaLabel="Thao tác phiếu xuất hủy đã hoàn thành"
         />
       )}
 
       {isCancelled && (
         <GlobalFloatingActionMenu
           actions={[
-            {
-              id: 'cancelled-disposal-back',
-              label: 'Quay lại',
-              tone: 'dark',
-              icon: <ArrowLeft size={17} aria-hidden="true" />,
-              onClick: handleBackToList,
-            },
+            createReturnToListFabAction(handleBackToList, {
+              id: 'p7-cancelled-return-to-list',
+            }),
           ]}
           hidden={skuFilterSheetOpen}
           ariaLabel="Thao tác phiếu xuất hủy đã hủy"
@@ -600,6 +966,32 @@ export const DisposalDocumentDetailScreen: React.FC<
         appliedFilters={skuFilters}
         onApply={applySkuSortAndFilters}
       />
+
+      {/* Refinement #16: Canonical SKU-Level Bulk Invalid EPC Removal Confirmation Modal */}
+      {isDraft && (
+        <BulkInvalidEpcRemovalDialog
+          open={invalidBulkSelection.dialogOpen}
+          impact={invalidBulkSelection.impact}
+          isSubmitting={invalidBulkSelection.isSubmitting}
+          onCancel={invalidBulkSelection.closeDialog}
+          onConfirm={() => {
+            void invalidBulkSelection.confirmRemoval((currentImpact) => {
+              const res = removeRejectedEpcsFromActiveDraft(
+                currentImpact.targetInvalidIds
+              );
+              if (res.success) {
+                showInlineFeedback(
+                  'success',
+                  formatInvalidSkuRemovalSuccessToast(
+                    res.removedCount,
+                    currentImpact.retainedValidEpcCount
+                  )
+                );
+              }
+            });
+          }}
+        />
+      )}
 
       {/* R2.5 Draft Disposal Cancellation Confirmation Dialog */}
       {isDraft && (
@@ -699,6 +1091,17 @@ export const DisposalDocumentDetailScreen: React.FC<
           onCloseKeepRecovery={dismissRecoveryDialog}
         />
       )}
+
+      <ReturnToListGuardDialog
+        mode={returnGuardMode}
+        canSaveDraft={false}
+        onStay={() => setReturnGuardMode(null)}
+        onConfirmReturn={() => {
+          setReturnGuardMode(null);
+          setHasUnsavedCustomReason(false);
+          onNavigate(P7_ROUTE_PATHS.LIST);
+        }}
+      />
     </MobileAppShell>
   );
 };

@@ -38,6 +38,8 @@ import {
   CompleteDisposalResult,
 } from '../services/disposalCompletionService';
 import {
+  appendScanToDisposalDraft,
+  AppendDisposalScanResult,
   BulkRemoveDisposalDraftResult,
   cancelDisposalDraft,
   CancelDisposalDraftResult,
@@ -46,6 +48,7 @@ import {
   P7CancellationWorkingPayload,
   removeEpcFromDisposalDraft,
   removeEpcsFromDisposalDraft,
+  removeRejectedEpcsFromDisposalDraft,
   updateDisposalDraftReason,
   UpdateDisposalDraftResult,
 } from '../services/disposalDraftService';
@@ -78,11 +81,20 @@ interface EpcDisposalContextValue {
   openDisposalDocument: (disposalId: string) => EpcDisposalDocument | null;
   selectedSkuId: string | null;
   setSelectedSkuId: (skuId: string | null) => void;
+  selectedSkuMode: 'VALID' | 'INVALID';
+  setSelectedSkuMode: (mode: 'VALID' | 'INVALID') => void;
+  detailResultTab: 'VALID' | 'INVALID';
+  setDetailResultTab: (tab: 'VALID' | 'INVALID') => void;
+  scannerMode: 'CREATE_NEW' | 'APPEND_ACTIVE_DRAFT';
+  setScannerMode: (mode: 'CREATE_NEW' | 'APPEND_ACTIVE_DRAFT') => void;
   recordScanIntoNewDraft: (params: {
     rawScannedCodes: string[];
     expectedValidEpcIds?: string[];
     recordingRequestId?: string;
   }) => CreateDisposalDraftResult;
+  appendScanToActiveDraft: (params: {
+    rawScannedCodes: string[];
+  }) => AppendDisposalScanResult;
   updateActiveDraftReason: (
     reasonCode: DisposalReasonCode | null,
     customReason?: string | null
@@ -94,6 +106,9 @@ interface EpcDisposalContextValue {
       expectedSelectionSignature?: string;
       strictSelectionValidation?: boolean;
     }
+  ) => BulkRemoveDisposalDraftResult;
+  removeRejectedEpcsFromActiveDraft: (
+    epcCodes: string[]
   ) => BulkRemoveDisposalDraftResult;
   completeActiveDisposal: (params?: {
     reviewedStateSignature?: string;
@@ -166,6 +181,15 @@ export const EpcDisposalProvider: React.FC<{ children: React.ReactNode }> = ({
     });
   const [activeDocumentId, setActiveDocumentId] = useState<string | null>(null);
   const [selectedSkuId, setSelectedSkuId] = useState<string | null>(null);
+  const [selectedSkuMode, setSelectedSkuMode] = useState<'VALID' | 'INVALID'>(
+    'VALID'
+  );
+  const [detailResultTab, setDetailResultTab] = useState<'VALID' | 'INVALID'>(
+    'VALID'
+  );
+  const [scannerMode, setScannerMode] = useState<
+    'CREATE_NEW' | 'APPEND_ACTIVE_DRAFT'
+  >('CREATE_NEW');
   const [simulateNextCompletionFailure, setSimulateNextCompletionFailure] =
     useState(false);
 
@@ -214,6 +238,8 @@ export const EpcDisposalProvider: React.FC<{ children: React.ReactNode }> = ({
       setCreateReasonDraft({ reasonCode: null, savedCustomReason: null });
       setActiveDocumentId(null);
       setSelectedSkuId(null);
+      setSelectedSkuMode('VALID');
+      setDetailResultTab('VALID');
       pendingScanRef.current = false;
       unsavedCustomReasonRef.current = false;
       setHasPendingScanAttemptState(false);
@@ -319,6 +345,8 @@ export const EpcDisposalProvider: React.FC<{ children: React.ReactNode }> = ({
       if (!latest) return null;
       setActiveDocumentId(latest.id);
       setSelectedSkuId(null);
+      setSelectedSkuMode('VALID');
+      setDetailResultTab('VALID');
       unsavedCustomReasonRef.current = false;
       setHasUnsavedCustomReasonState(false);
       setRecoverySavedAt(null);
@@ -371,6 +399,7 @@ export const EpcDisposalProvider: React.FC<{ children: React.ReactNode }> = ({
         reasonCode: createReasonDraft.reasonCode,
         customReason: createReasonDraft.savedCustomReason,
         recordingRequestId: params.recordingRequestId,
+        allowInvalidOnlyDraft: true,
         actorId: activeActor.actorId,
         actorName: activeActor.actorName,
         actor: activeActor,
@@ -383,11 +412,50 @@ export const EpcDisposalProvider: React.FC<{ children: React.ReactNode }> = ({
         setHasUnsavedCustomReasonState(false);
         setActiveDocumentId(res.document.id);
         setSelectedSkuId(null);
+        setSelectedSkuMode('VALID');
+        setDetailResultTab(
+          (res.document.rejectedScannedEpcs?.length ?? 0) > 0 &&
+            res.document.acceptedEpcLines.length === 0
+            ? 'INVALID'
+            : 'VALID'
+        );
         setCreateReasonDraft({ reasonCode: null, savedCustomReason: null });
       }
       return res;
     },
     [activeWarehouse, createReasonDraft, activeActor]
+  );
+
+  const appendScanToActiveDraft = useCallback(
+    (params: { rawScannedCodes: string[] }): AppendDisposalScanResult => {
+      if (!activeWarehouse || !activeDocumentId) {
+        return {
+          success: false,
+          addedValidCount: 0,
+          addedInvalidCount: 0,
+          errorCode: 'NOT_FOUND',
+          errorMessage: 'Không tìm thấy phiếu xuất hủy tạm đang mở để cộng dồn.',
+        };
+      }
+      const res = appendScanToDisposalDraft(mockDomainRepository, {
+        disposalId: activeDocumentId,
+        activeWarehouseId: activeWarehouse.id,
+        rawScannedCodes: params.rawScannedCodes,
+        actor: activeActor,
+      });
+      if (res.success && res.document) {
+        pendingScanRef.current = false;
+        setHasPendingScanAttemptState(false);
+        setSelectedSkuId(null);
+        if (res.addedInvalidCount > 0) {
+          setDetailResultTab('INVALID');
+        } else if (res.addedValidCount > 0) {
+          setDetailResultTab('VALID');
+        }
+      }
+      return res;
+    },
+    [activeWarehouse, activeDocumentId, activeActor]
   );
 
   const updateActiveDraftReason = useCallback(
@@ -469,6 +537,40 @@ export const EpcDisposalProvider: React.FC<{ children: React.ReactNode }> = ({
       });
     },
     [activeWarehouse, activeDocumentId, activeActor]
+  );
+
+  const removeRejectedEpcsFromActiveDraft = useCallback(
+    (epcCodes: string[]): BulkRemoveDisposalDraftResult => {
+      if (!activeWarehouse || !activeDocumentId) {
+        return {
+          success: false,
+          removedCount: 0,
+          errorMessage: 'Không tìm thấy phiếu xuất hủy đang mở.',
+        };
+      }
+      const hadRejected =
+        (activeDocument?.rejectedScannedEpcs?.length ?? 0) > 0;
+      const res = removeRejectedEpcsFromDisposalDraft(mockDomainRepository, {
+        disposalId: activeDocumentId,
+        activeWarehouseId: activeWarehouse.id,
+        epcCodes,
+        actor: activeActor,
+      });
+      if (
+        res.success &&
+        hadRejected &&
+        (res.document?.rejectedScannedEpcs?.length ?? 0) === 0
+      ) {
+        setDetailResultTab('VALID');
+      }
+      return res;
+    },
+    [
+      activeWarehouse,
+      activeDocumentId,
+      activeActor,
+      activeDocument?.rejectedScannedEpcs?.length,
+    ]
   );
 
   const completeActiveDisposal = useCallback(
@@ -657,10 +759,18 @@ export const EpcDisposalProvider: React.FC<{ children: React.ReactNode }> = ({
       openDisposalDocument,
       selectedSkuId,
       setSelectedSkuId,
+      selectedSkuMode,
+      setSelectedSkuMode,
+      detailResultTab,
+      setDetailResultTab,
+      scannerMode,
+      setScannerMode,
       recordScanIntoNewDraft,
+      appendScanToActiveDraft,
       updateActiveDraftReason,
       removeEpcFromActiveDraft,
       removeEpcsFromActiveDraft,
+      removeRejectedEpcsFromActiveDraft,
       completeActiveDisposal,
       cancelActiveDisposalDraft,
       simulateNextCompletionFailure,
@@ -696,10 +806,15 @@ export const EpcDisposalProvider: React.FC<{ children: React.ReactNode }> = ({
       activeDocument,
       openDisposalDocument,
       selectedSkuId,
+      selectedSkuMode,
+      detailResultTab,
+      scannerMode,
       recordScanIntoNewDraft,
+      appendScanToActiveDraft,
       updateActiveDraftReason,
       removeEpcFromActiveDraft,
       removeEpcsFromActiveDraft,
+      removeRejectedEpcsFromActiveDraft,
       completeActiveDisposal,
       cancelActiveDisposalDraft,
       simulateNextCompletionFailure,

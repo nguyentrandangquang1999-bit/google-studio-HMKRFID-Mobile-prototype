@@ -2144,7 +2144,11 @@ test(
       version: string;
       scripts: Record<string, string>;
     };
-    assert(pkg.version === '2.0.6', `Expected package.json version 2.0.6, got ${pkg.version}`);
+    const [maj, min, pat] = pkg.version.split('.').map(Number);
+    assert(
+      maj > 2 || (maj === 2 && (min > 0 || pat >= 6)),
+      `Expected package.json version >= 2.0.6, got ${pkg.version}`
+    );
     assert(Boolean(pkg.scripts['test:r26']), 'Missing test:r26 script in package.json');
 
     // Authority & Traceability checks

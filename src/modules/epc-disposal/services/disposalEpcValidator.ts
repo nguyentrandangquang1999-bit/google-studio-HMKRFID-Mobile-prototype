@@ -5,7 +5,11 @@
  * Strictly read-only: never mutates EPC Master, SKU Master, Location, or Inventory records.
  */
 
-import { isEpcBatchDocument } from '../../../domain/models/epcBatch';
+import {
+  BatchTagReceiptState,
+  EpcBatchStatus,
+  isEpcBatchDocument,
+} from '../../../domain/models/epcBatch';
 import {
   DisposalAcceptedEpcLine,
   DisposalDraftRevalidationSummary,
@@ -45,14 +49,23 @@ export function getDisposalLifecycleLabel(
     case 'SOLD':
       return 'Đã bán';
     case 'RETURNED':
-      return 'Hàng trả';
+      return 'Đã trả hàng';
     case 'IN_TRANSACTION':
       return 'Đang trong giao dịch';
     case 'IN_TRANSIT':
       return 'Đang điều chuyển';
     case 'CANCELLED_OPERATIONAL':
     case 'DISPOSED':
-      return 'Đã xuất hủy';
+      return 'Hủy (Tác nghiệp)';
+    case 'CREATED':
+      return 'Đã tạo';
+    case 'CANCELLED_BY_BATCH':
+      return 'Hủy (Lô)';
+    case 'RECEIPT_CONFIRMED':
+      return 'Xác nhận nhận';
+    case 'SENT_TO_SUPPLIER':
+    case 'RETURNED_TO_SUPPLIER':
+      return 'Gửi NCC';
     default:
       return lifecycleState ?? 'Không xác định';
   }
@@ -94,14 +107,24 @@ function resolveObservedWarehouseForDisplay(
 function findUnmappedSupplierBatchForCode(
   dataset: SharedDomainDataset,
   normalizedCode: string
-): { batchCode: string } | null {
+): {
+  batchCode: string;
+  batchStatus: EpcBatchStatus;
+  receiptState: BatchTagReceiptState;
+  warehouseId: string;
+} | null {
   for (const rawBatch of dataset.epcBatches ?? []) {
     if (!isEpcBatchDocument(rawBatch)) continue;
-    const matched = rawBatch.expectedEpcMemberships.some(
+    const matched = rawBatch.expectedEpcMemberships.find(
       (m) => normalizeCode(m.canonicalEpcCode) === normalizedCode
     );
     if (matched) {
-      return { batchCode: rawBatch.documentCode };
+      return {
+        batchCode: rawBatch.documentCode,
+        batchStatus: rawBatch.status,
+        receiptState: matched.receiptState,
+        warehouseId: rawBatch.warehouseId,
+      };
     }
   }
   return null;
@@ -110,6 +133,7 @@ function findUnmappedSupplierBatchForCode(
 /**
  * Classifies one raw EPC code against live SharedDomainDataset under the FRS APP-M4-F3
  * P7 Eligibility Policy (Phase 07 R2.0 — CONFLICT-09):
+ * - Valid ONLY when belonging to current working warehouse AND lifecycle is ACTIVE or LOST.
  * - NO Auto-Fix in P7.
  * - Foreign-warehouse ACTIVE and foreign-warehouse LOST EPCs are strictly rejected.
  * - Co-occurring foreign warehouse + invalid lifecycle surfaces BOTH reasons.
@@ -129,20 +153,62 @@ export function validateEpcForDisposal(
   if (!epc) {
     const supplierBatch = findUnmappedSupplierBatchForCode(dataset, normalized);
     if (supplierBatch) {
+      const observedWhName = resolveWarehouseName(
+        dataset,
+        supplierBatch.warehouseId
+      );
+      let observedLifecycle: string = supplierBatch.receiptState;
+      let statusReason: string;
+
+      switch (supplierBatch.receiptState) {
+        case BatchTagReceiptState.CANCELLED_BY_BATCH:
+          observedLifecycle = 'CANCELLED_BY_BATCH';
+          statusReason = `Trạng thái Hủy (Lô) thuộc ${supplierBatch.batchCode} — không được phép xuất hủy`;
+          break;
+        case BatchTagReceiptState.RECEIPT_CONFIRMED:
+          observedLifecycle = 'RECEIPT_CONFIRMED';
+          statusReason = `Trạng thái Xác nhận nhận thuộc ${supplierBatch.batchCode} — tem lô chưa gắn sản phẩm`;
+          break;
+        case BatchTagReceiptState.CANCELLED_OPERATIONAL:
+          observedLifecycle = 'CANCELLED_OPERATIONAL';
+          statusReason = `Trạng thái Hủy (Tác nghiệp) thuộc ${supplierBatch.batchCode} — không được phép xuất hủy`;
+          break;
+        case BatchTagReceiptState.CREATED:
+          if (supplierBatch.batchStatus === EpcBatchStatus.SENT_TO_SUPPLIER) {
+            observedLifecycle = 'SENT_TO_SUPPLIER';
+            statusReason = `Trạng thái Gửi NCC thuộc ${supplierBatch.batchCode} — không được phép xuất hủy`;
+          } else {
+            observedLifecycle = 'CREATED';
+            statusReason = `Trạng thái Đã tạo thuộc ${supplierBatch.batchCode} — tem lô chưa gắn sản phẩm`;
+          }
+          break;
+        default:
+          statusReason = `EPC là tem nhà cung cấp (${getDisposalLifecycleLabel(supplierBatch.receiptState)}) thuộc ${supplierBatch.batchCode} chưa gắn sản phẩm`;
+          break;
+      }
+
+      const isForeignBatchWh =
+        Boolean(supplierBatch.warehouseId) &&
+        supplierBatch.warehouseId !== activeWarehouseId;
+      const validationReason =
+        isForeignBatchWh && observedWhName
+          ? `EPC thuộc ${observedWhName} (sai kho hiện tại) và ${statusReason}`
+          : statusReason;
+
       return {
         epcId: null,
         epcCode: trimmed,
         skuId: null,
         skuCode: null,
         productName: null,
-        observedWarehouseId: null,
-        observedWarehouseName: null,
+        observedWarehouseId: supplierBatch.warehouseId,
+        observedWarehouseName: observedWhName,
         observedLocationId: null,
         observedLocationName: null,
-        observedLifecycle: null,
+        observedLifecycle,
         validationOutcome: P7EpcValidationOutcome.INVALID_UNMAPPED_SUPPLIER_TAG,
         isValid: false,
-        validationReason: `EPC là tem nhà cung cấp thuộc ${supplierBatch.batchCode} chưa gắn sản phẩm`,
+        validationReason,
         capturedAt,
       };
     }
@@ -258,7 +324,7 @@ export function validateEpcForDisposal(
       validationOutcome: P7EpcValidationOutcome.INVALID_RETURNED,
       isValid: false,
       validationReason: withDualForeignReason(
-        'EPC đang ở trạng thái Hàng trả (tồn kho tạm)'
+        'EPC đang ở trạng thái Đã trả hàng (tồn kho tạm)'
       ),
     };
   }

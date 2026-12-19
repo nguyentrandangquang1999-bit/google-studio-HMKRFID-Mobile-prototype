@@ -312,16 +312,18 @@ test(
         fabSource.includes('aria-label={open ?') &&
         fabSource.includes('selectionBadgeCount') &&
         fabSource.includes('disabledReason') &&
-        fabSource.includes('Nhấn để xem các thao tác.'),
-      'GlobalFloatingActionMenu missing required HMK Blue 54px FAB / MoreHorizontal / aria-label / tooltip / disabledReason spec'
+        fabSource.includes('useAdaptiveFloatingMenu'),
+      'GlobalFloatingActionMenu missing required HMK Blue 54px FAB / MoreHorizontal / aria-label / disabledReason / adaptive hook spec'
     );
     assert(
       !/import[^;]*\bPlus\b|<Plus\b/.test(fabSource),
       'GlobalFloatingActionMenu must NOT import or render Plus (+) icon for the FAB trigger'
     );
     assert(
-      fabSource.includes('const [open, setOpen] = useState(false)'),
-      'GlobalFloatingActionMenu must default to COLLAPSED (false)'
+      !fabSource.includes('bg-black/') &&
+        !fabSource.includes('global-fab-backdrop') &&
+        fabSource.includes('data-adaptive-fab="true"'),
+      'GlobalFloatingActionMenu must operate as Adaptive Floating Action Menu without a darkened backdrop (Phase 08 Refinement #03 REQ-03)'
     );
 
     const qrModalSource = readSource(
@@ -421,13 +423,25 @@ test(
       );
     }
 
-    // Verify all EpcBulkSelectionBar instances hide inline delete so FAB menu is sole bulk-delete trigger
+    // Verify all EpcBulkSelectionBar instances (direct + R2.7 shared RawScanningEpcListSection)
+    // hide inline delete so FAB menu is sole bulk-delete trigger
     const bulkBarFiles = allModuleTsx.filter((rel) =>
       readSource(rel).includes('<EpcBulkSelectionBar')
     );
+    const rawScannerFiles = allModuleTsx.filter((rel) =>
+      readSource(rel).includes('<RawScanningEpcListSection')
+    );
+    const sharedRawSrc = readSource(
+      'src/components/shared/RawScanningEpcListSection.tsx'
+    );
     assert(
-      bulkBarFiles.length >= 10,
-      `Expected >= 10 screens using EpcBulkSelectionBar, got ${bulkBarFiles.length}`
+      sharedRawSrc.includes('<EpcBulkSelectionBar') &&
+        sharedRawSrc.includes('hideInlineDeleteButton'),
+      'RawScanningEpcListSection.tsx must render EpcBulkSelectionBar with hideInlineDeleteButton'
+    );
+    assert(
+      bulkBarFiles.length + rawScannerFiles.length >= 10,
+      `Expected >= 10 screens using EpcBulkSelectionBar (direct or via RawScanningEpcListSection), got ${bulkBarFiles.length + rawScannerFiles.length}`
     );
     for (const rel of bulkBarFiles) {
       const src = readSource(rel);

@@ -2,7 +2,9 @@ import { Package, Radio, Warehouse as WarehouseIcon } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import { createReturnToListFabAction } from '../../../components/shared/ReturnToListControls';
 import { TransferGoodsType } from '../../../domain/models/transfer';
 import { mockDomainRepository } from '../../../services/repositories/mockRepository';
 import { P1_ROUTE_PATHS } from '../p1Routes';
@@ -215,7 +217,7 @@ export const TransferCreateSetupScreen: React.FC<ModuleRouteRendererProps> = ({
         </div>
 
         {/* Bottom Primary CTA */}
-        <div className="pt-[8px] pb-[8px]">
+        <div className="pt-[8px] pb-[92px]">
           <button
             type="submit"
             disabled={!destinationWarehouseId}
@@ -225,6 +227,16 @@ export const TransferCreateSetupScreen: React.FC<ModuleRouteRendererProps> = ({
           </button>
         </div>
       </form>
+
+      <GlobalFloatingActionMenu
+        actions={[
+          createReturnToListFabAction(
+            () => onNavigate(P1_ROUTE_PATHS.LIST),
+            { id: 'p1-setup-return-to-list' }
+          ),
+        ]}
+        ariaLabel="Điều hướng danh sách phiếu chuyển hàng"
+      />
     </MobileAppShell>
   );
 };

@@ -1,14 +1,22 @@
 import { CheckCircle2, FileX2, Lock, Plus, Search, Trash2, X } from 'lucide-react';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import {
+  GlobalListFilterBar,
+  GlobalListStatusTag,
+} from '../../../components/shared/GlobalListFilterBar';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import { useAdaptiveFloatingMenu } from '../../../components/shared/useAdaptiveFloatingMenu';
 import { EpcDisposalDocument } from '../../../domain/models/epcDisposal';
 import { AppCapability } from '../../../domain/models/permissions';
 import { useActorPermission } from '../../../state/auth/ActorPermissionContext';
 import { DisposalDocumentCard } from '../components/DisposalDocumentCard';
+import { DisposalFilterSheet } from '../components/DisposalFilterSheet';
 import { P7_ROUTE_PATHS } from '../p7Routes';
 import {
+  DEFAULT_DISPOSAL_LIST_FILTERS,
+  DisposalListAdvancedFilters,
   DisposalListStatusTab,
   filterDisposalDocumentsWithCounts,
 } from '../services/disposalSelectors';
@@ -16,8 +24,9 @@ import { useEpcDisposal } from '../state/EpcDisposalContext';
 
 /**
  * P7 Disposal Document List Screen — Source 2885:390 (02/06 REMASTERED).
+ * Standardized to Global Search & Filter Standard (Phase 08 Refinement #11 REQ-03).
  * - Title: "Danh sách Phiếu Xuất huỷ"
- * - Search bar: "Tìm theo mã phiếu..." (46px, 10px radius; NO filter button, NO status tabs)
+ * - Search Bar + Lọc button + rounded Status Filter Tags (Tất cả / Tạm / Hoàn thành / Đã hủy)
  * - Strictly scoped to activeWarehouseId
  * - Empty states + Speed-dial FAB ("Tạo phiếu xuất huỷ") that opens Create Setup without creating a draft.
  */
@@ -38,12 +47,24 @@ export const EpcDisposalListScreen: React.FC<ModuleRouteRendererProps> = ({
     clearToast,
   } = useEpcDisposal();
 
+  const [advancedFilters, setAdvancedFilters] =
+    useState<DisposalListAdvancedFilters>(DEFAULT_DISPOSAL_LIST_FILTERS);
+  const [filterSheetOpen, setFilterSheetOpen] = useState(false);
+
   const { checkPermission } = useActorPermission();
   const disposalPerm = checkPermission(
     AppCapability.DISPOSE_EPC,
     activeWarehouse.id
   );
-  const [fabOpen, setFabOpen] = useState(false);
+  const fabContainerRef = useRef<HTMLDivElement | null>(null);
+  const {
+    open: fabOpen,
+    toggleMenu: toggleFabMenu,
+    collapseMenu: collapseFabMenu,
+  } = useAdaptiveFloatingMenu({
+    hidden: !disposalPerm.allowed || filterSheetOpen,
+    menuContainerRef: fabContainerRef,
+  });
 
   useEffect(() => {
     if (!toastMessage) return;
@@ -64,28 +85,36 @@ export const EpcDisposalListScreen: React.FC<ModuleRouteRendererProps> = ({
         activeWarehouseId: activeWarehouse.id,
         searchQuery: listSearchQuery,
         statusTab: listStatusTab,
+        filters: advancedFilters,
       }),
-    [disposalDocuments, activeWarehouse.id, listSearchQuery, listStatusTab]
+    [
+      disposalDocuments,
+      activeWarehouse.id,
+      listSearchQuery,
+      listStatusTab,
+      advancedFilters,
+    ]
   );
   const filteredDocs = filteredResult.items;
 
-  const statusTabs: Array<{
-    key: DisposalListStatusTab;
-    label: string;
-    count: number;
-  }> = [
-    { key: 'ALL', label: 'Tất cả', count: filteredResult.allCount },
-    { key: 'DRAFT', label: 'Tạm', count: filteredResult.draftCount },
+  const statusTags: GlobalListStatusTag[] = [
+    { id: 'ALL', label: 'Tất cả', count: filteredResult.allCount },
+    { id: 'DRAFT', label: 'Tạm', count: filteredResult.draftCount },
     {
-      key: 'COMPLETED',
+      id: 'COMPLETED',
       label: 'Hoàn thành',
       count: filteredResult.completedCount,
     },
-    { key: 'CANCELLED', label: 'Đã hủy', count: filteredResult.cancelledCount },
+    {
+      id: 'CANCELLED',
+      label: 'Đã hủy',
+      count: filteredResult.cancelledCount,
+      tone: 'danger',
+    },
   ];
 
   const handleOpenCreate = () => {
-    setFabOpen(false);
+    collapseFabMenu();
     if (!disposalPerm.allowed) return;
     resetCreateSetup();
     onNavigate(P7_ROUTE_PATHS.CREATE);
@@ -98,6 +127,10 @@ export const EpcDisposalListScreen: React.FC<ModuleRouteRendererProps> = ({
   };
 
   const hasSearchQuery = listSearchQuery.trim().length > 0;
+  const hasAnyActiveFilter =
+    hasSearchQuery ||
+    listStatusTab !== 'ALL' ||
+    filteredResult.activeFilterCount > 0;
 
   return (
     <MobileAppShell screenId="P7-DISPOSAL-LIST" sourceNodeId="2885:390">
@@ -109,72 +142,23 @@ export const EpcDisposalListScreen: React.FC<ModuleRouteRendererProps> = ({
         sourceReference="2885:390"
       />
 
-      {/* Search bar + R2.5 Status Tabs (Tất cả / Tạm / Hoàn thành / Đã hủy) */}
-      <div className="bg-white border-b border-[#E5E7EB]">
-        <div className="px-[16px] pt-[12px] pb-[10px]">
-          <div className="relative">
-            <Search
-              size={18}
-              className="pointer-events-none absolute left-[14px] top-1/2 -translate-y-1/2 text-[#99A1AF]"
-              aria-hidden="true"
-            />
-            <input
-              type="text"
-              value={listSearchQuery}
-              onChange={(e) => setListSearchQuery(e.target.value)}
-              placeholder="Tìm theo mã phiếu..."
-              aria-label="Tìm theo mã phiếu"
-              className="w-full h-[46px] pl-[42px] pr-[38px] rounded-[10px] bg-white border border-[#D1D5DC] text-[14px] text-[#101828] placeholder:text-[#99A1AF] focus:outline-none focus:ring-2 focus:ring-[#155DFC]/30 focus:border-[#155DFC]"
-            />
-            {hasSearchQuery && (
-              <button
-                type="button"
-                onClick={() => setListSearchQuery('')}
-                aria-label="Xóa từ khóa tìm kiếm"
-                className="absolute right-[8px] top-1/2 -translate-y-1/2 w-[30px] h-[30px] rounded-full flex items-center justify-center text-[#6A7282] hover:bg-[#F3F4F6] cursor-pointer"
-              >
-                <X size={16} aria-hidden="true" />
-              </button>
-            )}
-          </div>
-        </div>
-
-        <div
-          role="tablist"
-          aria-label="Lọc trạng thái phiếu xuất hủy"
-          className="flex items-center overflow-x-auto px-[8px] gap-[4px]"
-        >
-          {statusTabs.map((tab) => {
-            const isActive = listStatusTab === tab.key;
-            return (
-              <button
-                key={tab.key}
-                type="button"
-                role="tab"
-                aria-selected={isActive}
-                onClick={() => setListStatusTab(tab.key)}
-                className={`relative shrink-0 flex-1 py-[9px] px-[8px] text-[13px] font-medium flex items-center justify-center gap-[4px] whitespace-nowrap transition-colors cursor-pointer ${
-                  isActive
-                    ? 'text-[#155DFC] font-semibold'
-                    : 'text-[#6A7282] hover:text-[#101828]'
-                }`}
-              >
-                <span>{tab.label}</span>
-                <span className="tabular-nums">({tab.count})</span>
-                {isActive && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute bottom-0 left-[6px] right-[6px] h-[2px] bg-[#155DFC] rounded-full"
-                  />
-                )}
-              </button>
-            );
-          })}
-        </div>
-      </div>
+      {/* Global Search, Filter Button & Rounded Status Filter Tags (REQ-03) */}
+      <GlobalListFilterBar
+        searchQuery={listSearchQuery}
+        onSearchChange={setListSearchQuery}
+        searchPlaceholder="Tìm theo mã phiếu..."
+        searchAriaLabel="Tìm theo mã phiếu"
+        onOpenFilter={() => setFilterSheetOpen(true)}
+        filterAriaLabel="Mở bộ lọc Phiếu Xuất huỷ"
+        activeFilterCount={filteredResult.activeFilterCount}
+        statusTags={statusTags}
+        activeStatusId={listStatusTab}
+        onStatusChange={(id) => setListStatusTab(id as DisposalListStatusTab)}
+        statusAriaLabel="Lọc trạng thái phiếu xuất hủy"
+      />
 
       {/* Main Content */}
-      <main className="flex-1 px-[16px] pt-[14px] pb-[104px] bg-[#F9FAFB]">
+      <main className="flex-1 px-[16px] pt-[14px] pb-[132px] bg-[#F9FAFB]">
         {!disposalPerm.allowed && disposalPerm.message && (
           <div
             role="alert"
@@ -228,14 +212,15 @@ export const EpcDisposalListScreen: React.FC<ModuleRouteRendererProps> = ({
             <p className="mt-[4px] text-[13px] text-[#6A7282]">
               {hasSearchQuery
                 ? `Không có phiếu nào khớp với “${listSearchQuery.trim()}” tại ${activeWarehouse.name}.`
-                : `Chưa có phiếu xuất hủy nào thuộc tab này tại ${activeWarehouse.name}.`}
+                : `Chưa có phiếu xuất hủy nào khớp bộ lọc tại ${activeWarehouse.name}.`}
             </p>
-            {(hasSearchQuery || listStatusTab !== 'ALL') && (
+            {hasAnyActiveFilter && (
               <button
                 type="button"
                 onClick={() => {
                   setListSearchQuery('');
                   setListStatusTab('ALL');
+                  setAdvancedFilters(DEFAULT_DISPOSAL_LIST_FILTERS);
                 }}
                 className="mt-[14px] h-[40px] px-[16px] rounded-[10px] bg-white border border-[#D1D5DC] text-[13px] font-semibold text-[#364153] hover:bg-[#F3F4F6] cursor-pointer"
               >
@@ -256,46 +241,55 @@ export const EpcDisposalListScreen: React.FC<ModuleRouteRendererProps> = ({
         )}
       </main>
 
-      {/* Speed-dial FAB overlay */}
-      {fabOpen && (
+      {/* Adaptive Speed-Dial FAB (default expanded, scroll-aware, zero darkened backdrop) */}
+      {disposalPerm.allowed && !filterSheetOpen && (
         <div
-          className="fixed inset-0 z-30 bg-black/25"
-          onClick={() => setFabOpen(false)}
-          aria-hidden="true"
-        />
-      )}
-
-      {/* Speed-dial FAB */}
-      {disposalPerm.allowed && (
-        <div className="fixed bottom-[24px] right-[16px] sm:right-[max(16px,calc(50%-210px))] z-40 flex flex-col items-end gap-[12px]">
+          ref={fabContainerRef}
+          data-adaptive-fab="true"
+          data-fab-state={fabOpen ? 'expanded' : 'collapsed'}
+          className="fixed bottom-[max(20px,env(safe-area-inset-bottom))] left-1/2 -translate-x-1/2 w-full max-w-[440px] px-[16px] pointer-events-none z-40 flex flex-col items-end gap-[10px]"
+        >
           {fabOpen && (
             <button
               type="button"
               onClick={handleOpenCreate}
-              className="flex items-center gap-[10px] bg-white border border-[#E5E7EB] shadow-lg rounded-[12px] pl-[16px] pr-[14px] h-[48px] text-[14px] font-semibold text-[#101828] hover:bg-[#F9FAFB] active:scale-[0.98] transition-transform cursor-pointer"
+              className="pointer-events-auto flex items-center gap-[10px] bg-white border border-[#D1D5DC] shadow-[0_8px_20px_rgba(16,24,40,0.16)] rounded-full pl-[16px] pr-[12px] h-[44px] text-[14px] font-semibold text-[#101828] hover:bg-[#F9FAFB] active:scale-[0.98] transition-all cursor-pointer"
             >
               <span>Tạo phiếu xuất huỷ</span>
-              <span className="w-[32px] h-[32px] rounded-full bg-[#EFF6FF] text-[#155DFC] flex items-center justify-center">
-                <Trash2 size={16} aria-hidden="true" />
+              <span className="w-[28px] h-[28px] rounded-full bg-[#EFF6FF] text-[#155DFC] flex items-center justify-center">
+                <Trash2 size={15} aria-hidden="true" />
               </span>
             </button>
           )}
 
           <button
             type="button"
-            onClick={() => setFabOpen((prev) => !prev)}
+            onClick={toggleFabMenu}
             aria-label={fabOpen ? 'Đóng menu tạo mới' : 'Mở menu tạo phiếu xuất hủy'}
             aria-expanded={fabOpen}
-            className={`w-[56px] h-[56px] rounded-full shadow-lg flex items-center justify-center text-white transition-all cursor-pointer ${
+            className={`pointer-events-auto w-[56px] h-[56px] rounded-full shadow-lg flex items-center justify-center text-white transition-all duration-200 active:scale-95 cursor-pointer ${
               fabOpen
-                ? 'bg-[#101828] rotate-45'
+                ? 'bg-[#101828] hover:bg-[#1E2939]'
                 : 'bg-[#155DFC] hover:bg-[#1447E6]'
             }`}
           >
-            <Plus size={26} strokeWidth={2.2} aria-hidden="true" />
+            {fabOpen ? (
+              <X size={24} strokeWidth={2.2} aria-hidden="true" />
+            ) : (
+              <Plus size={26} strokeWidth={2.2} aria-hidden="true" />
+            )}
           </button>
         </div>
       )}
+
+      {/* Standardized P7 Filter Bottom Sheet */}
+      <DisposalFilterSheet
+        open={filterSheetOpen}
+        filters={advancedFilters}
+        onApply={setAdvancedFilters}
+        onReset={() => setAdvancedFilters(DEFAULT_DISPOSAL_LIST_FILTERS)}
+        onClose={() => setFilterSheetOpen(false)}
+      />
     </MobileAppShell>
   );
 };

@@ -1,12 +1,17 @@
 import { X } from 'lucide-react';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  buildWarehouseScopeLocationId,
   EMPTY_STOCKTAKE_FILTERS,
   StocktakeFilterCriteria,
   StocktakeStatus,
 } from '../../../domain/models/stocktake';
 import { SharedDomainDataset } from '../../../domain/models/types';
-import { getSelectableLeafBinsForWarehouse } from '../../location-transfer/services/locationHierarchyService';
+import {
+  getRoomsForWarehouse,
+  getSelectableLeafBinsForWarehouse,
+  getShelvesForRoom,
+} from '../../location-transfer/services/locationHierarchyService';
 import { validateStocktakeFilterDateRange } from '../services/stocktakeSelectors';
 
 interface StocktakeFilterSheetProps {
@@ -42,10 +47,38 @@ export const StocktakeFilterSheet: React.FC<StocktakeFilterSheetProps> = ({
     }
   }, [open, initialFilters]);
 
-  const selectableBins = useMemo(
-    () => getSelectableLeafBinsForWarehouse(dataset, activeWarehouseId),
-    [dataset, activeWarehouseId]
-  );
+  const selectableScopes = useMemo(() => {
+    const items: Array<{ id: string; label: string }> = [];
+    const activeWh = dataset.warehouses.find((w) => w.id === activeWarehouseId);
+    if (activeWh) {
+      items.push({
+        id: buildWarehouseScopeLocationId(activeWh.id),
+        label: `[Kho] ${activeWh.name}`,
+      });
+    }
+    const rooms = getRoomsForWarehouse(dataset, activeWarehouseId);
+    for (const room of rooms) {
+      items.push({
+        id: room.id,
+        label: `[Phòng] ${activeWh ? `${activeWh.name} > ` : ''}${room.name}`,
+      });
+      const shelves = getShelvesForRoom(dataset, activeWarehouseId, room.id);
+      for (const shelf of shelves) {
+        items.push({
+          id: shelf.id,
+          label: `[Kệ] ${activeWh ? `${activeWh.name} > ` : ''}${room.name} > ${shelf.name}`,
+        });
+      }
+    }
+    const bins = getSelectableLeafBinsForWarehouse(dataset, activeWarehouseId);
+    for (const { location, hierarchy } of bins) {
+      items.push({
+        id: location.id,
+        label: hierarchy.fullPath,
+      });
+    }
+    return items;
+  }, [dataset, activeWarehouseId]);
 
   if (!open) return null;
 
@@ -164,7 +197,7 @@ export const StocktakeFilterSheet: React.FC<StocktakeFilterSheetProps> = ({
 
           <label className="block space-y-[6px]">
             <span className="text-[13px] font-medium text-[#364153]">
-              Vị trí cần kiểm
+              Vị trí kiểm kê
             </span>
             <select
               value={draft.locationId}
@@ -174,9 +207,9 @@ export const StocktakeFilterSheet: React.FC<StocktakeFilterSheetProps> = ({
               className="w-full h-[44px] px-[12px] rounded-[10px] border border-[#D1D5DC] bg-white text-[14px] text-[#101828] focus:outline-none focus:border-[#155DFC]"
             >
               <option value="">Tất cả vị trí</option>
-              {selectableBins.map(({ location, hierarchy }) => (
-                <option key={location.id} value={location.id}>
-                  {hierarchy.fullPath}
+              {selectableScopes.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.label}
                 </option>
               ))}
             </select>

@@ -17,16 +17,18 @@ export interface LiveLocationGuardState {
 
 export interface PendingLocationCompletionSuccess {
   operationId: string;
+  documentCode?: string;
   movedCount: number;
   destinationLocationId: string;
   destinationLocationPath: string;
 }
 
 /**
- * Pure navigation guard for P3 routes (Section XXXIII):
+ * Pure navigation guard for P3 routes (Section XXXIII + Refinement #13 REQ-06/REQ-07):
  * - Leaving `/locations/transfer/epc-scanner` with unrecorded captures triggers `P3_PENDING_SCAN_ATTEMPT`.
  * - Navigating between `/locations/transfer/results` and `/locations/transfer/epc-detail` is seamless.
- * - Leaving `/locations/transfer/results` to Setup/Home/other modules while active uncompleted results exist triggers `P3_ACTIVE_RESULTS`.
+ * - Leaving `/locations/transfer/results` or `/locations/transfer/epc-detail` while active uncompleted results exist triggers `P3_ACTIVE_RESULTS`.
+ * - Navigating to `/locations/transfer` (LIST) after completion (`hasActiveResults === false`) or browsing `/locations/transfer/detail` (read-only DETAIL) is never blocked.
  */
 export function evaluateLocationNavigationGuard(params: {
   fromPath: string;

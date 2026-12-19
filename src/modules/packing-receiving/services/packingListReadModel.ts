@@ -190,7 +190,9 @@ export interface CommittedReceiptLineView {
   skuCode: string;
   productName: string;
   expectedQuantity: number;
+  priorReceivedBeforeReceipt: number;
   committedQuantity: number;
+  cumulativeAfterReceipt: number;
   excessQuantity: number;
   resultingCumulativeReceived: number;
   remainingQuantity: number;
@@ -202,20 +204,91 @@ export interface CommittedReceiptLineView {
   }>;
 }
 
+function isReceiptCompletedEarlier(
+  candidate: SupplierReceivingDocument,
+  target: SupplierReceivingDocument
+): boolean {
+  const candTs = candidate.completedAt ?? candidate.updatedAt ?? candidate.createdAt;
+  const targetTs = target.completedAt ?? target.updatedAt ?? target.createdAt;
+  if (candTs !== targetTs) {
+    return candTs < targetTs;
+  }
+  return candidate.id < target.id;
+}
+
 export function buildCommittedReceiptLineViews(
   receipt: SupplierReceivingDocument,
-  plSummary: PackingListSummary | null
+  plSummary: PackingListSummary | null,
+  allReceivingDocuments?: SupplierReceivingDocument[]
 ): CommittedReceiptLineView[] {
   const evidence = receipt.completionEvidence;
   if (!evidence) return [];
   const excessByLineId = new Map(
     evidence.excessLinesSummary.map((ex) => [ex.packingListLineId, ex])
   );
+  const snapshotByLineId = new Map(
+    (evidence.lineSnapshots ?? []).map((snap) => [snap.packingListLineId, snap])
+  );
+
+  // Precompute earlier completed receipts' quantities per PL line for legacy receipts without lineSnapshots
+  const earlierCompletedByLineId = new Map<string, number>();
+  const hasAllReceipts = Array.isArray(allReceivingDocuments);
+  if (hasAllReceipts) {
+    for (const doc of allReceivingDocuments) {
+      if (
+        doc.id === receipt.id ||
+        doc.packingListId !== receipt.packingListId ||
+        doc.warehouseId !== receipt.warehouseId ||
+        doc.status !== SupplierReceivingStatus.COMPLETED
+      ) {
+        continue;
+      }
+      if (!isReceiptCompletedEarlier(doc, receipt)) continue;
+      for (const rLine of doc.receiptLines) {
+        if (rLine.sessionQuantity > 0) {
+          earlierCompletedByLineId.set(
+            rLine.packingListLineId,
+            (earlierCompletedByLineId.get(rLine.packingListLineId) ?? 0) +
+              rLine.sessionQuantity
+          );
+        }
+      }
+    }
+  }
+
   return receipt.receiptLines
     .filter((l) => l.sessionQuantity > 0)
     .map((line) => {
       const plAcc = plSummary?.lineTotalsById.get(line.packingListLineId);
       const ex = excessByLineId.get(line.packingListLineId);
+      const snap = snapshotByLineId.get(line.packingListLineId);
+      const expectedQuantity =
+        snap?.expectedQuantity ?? plAcc?.expectedQuantity ?? 0;
+
+      let priorReceivedBeforeReceipt: number;
+      if (snap) {
+        priorReceivedBeforeReceipt = Math.max(0, snap.priorReceivedBeforeReceipt);
+      } else if (hasAllReceipts && plAcc) {
+        priorReceivedBeforeReceipt =
+          plAcc.historicalReceivedQuantity +
+          (earlierCompletedByLineId.get(line.packingListLineId) ?? 0);
+      } else if (ex && ex.remainingBeforeReceipt > 0 && expectedQuantity > 0) {
+        priorReceivedBeforeReceipt = Math.max(
+          0,
+          expectedQuantity - ex.remainingBeforeReceipt
+        );
+      } else {
+        priorReceivedBeforeReceipt = Math.max(
+          0,
+          (plAcc?.receivedQuantity ?? line.sessionQuantity) -
+            line.sessionQuantity
+        );
+      }
+
+      const cumulativeAfterReceipt = snap
+        ? Math.max(0, snap.resultingCumulativeReceived)
+        : priorReceivedBeforeReceipt + line.sessionQuantity;
+
       const committedEpcs = evidence.committedMappedEpcs
         .filter((e) => e.packingListLineId === line.packingListLineId)
         .map((e) => ({
@@ -229,11 +302,13 @@ export function buildCommittedReceiptLineViews(
         skuId: line.skuId,
         skuCode: line.skuCode,
         productName: line.productName,
-        expectedQuantity: plAcc?.expectedQuantity ?? 0,
+        expectedQuantity,
+        priorReceivedBeforeReceipt,
         committedQuantity: line.sessionQuantity,
-        excessQuantity: ex?.excessDelta ?? 0,
+        cumulativeAfterReceipt,
+        excessQuantity: ex?.excessDelta ?? snap?.excessDelta ?? 0,
         resultingCumulativeReceived:
-          plAcc?.receivedQuantity ?? line.sessionQuantity,
+          plAcc?.receivedQuantity ?? cumulativeAfterReceipt,
         remainingQuantity: plAcc?.remainingQuantity ?? 0,
         committedEpcs,
       };

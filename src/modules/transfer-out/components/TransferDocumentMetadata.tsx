@@ -3,7 +3,10 @@ import {
   TransferGoodsType,
   TransferStatus,
 } from '../../../domain/models/transfer';
-import { formatDateTimeVi } from '../services/transferSelectors';
+import {
+  formatDateTimeVi,
+  resolveTransferStatusMeta,
+} from '../services/transferSelectors';
 
 export interface TransferDocumentMetadataProps {
   status: TransferStatus;
@@ -34,8 +37,7 @@ export const TransferDocumentMetadata: React.FC<
   cancelledByName,
   cancelledAt,
 }) => {
-  const isDraft = status === TransferStatus.DRAFT;
-  const isCompleted = status === TransferStatus.COMPLETED;
+  const statusMeta = resolveTransferStatusMeta(status);
   const isCancelled = status === TransferStatus.CANCELLED;
   const isRfid = goodsType === TransferGoodsType.RFID;
 
@@ -44,23 +46,9 @@ export const TransferDocumentMetadata: React.FC<
       <div className="flex items-center justify-between gap-[8px]">
         <span className="text-[13px] text-[#6A7282]">Trạng thái</span>
         <span
-          className={
-            isCancelled
-              ? 'inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#FEE2E2] text-[#B91C1C] text-[12px] font-semibold'
-              : isDraft
-                ? 'inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#FEF9C2] text-[#A65F00] text-[12px] font-semibold'
-                : isCompleted
-                  ? 'inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#DCFCE7] text-[#008236] text-[12px] font-semibold'
-                  : 'inline-flex items-center px-[10px] py-[2px] rounded-full bg-[#DBEAFE] text-[#1447E6] text-[12px] font-semibold'
-          }
+          className={`inline-flex items-center px-[10px] py-[2px] rounded-full text-[12px] font-semibold ${statusMeta.badgeClass}`}
         >
-          {isCancelled
-            ? 'Đã hủy'
-            : isDraft
-              ? 'Tạm'
-              : isCompleted
-                ? 'Hoàn thành'
-                : 'Đang đi'}
+          {statusMeta.label}
         </span>
       </div>
 

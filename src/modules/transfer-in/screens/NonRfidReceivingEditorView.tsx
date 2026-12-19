@@ -6,7 +6,8 @@ import {
   Save,
   XCircle,
 } from 'lucide-react';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useMemo, useState } from 'react';
+import { AppRoutePath } from '../../../app/RouteRegistry';
 import { AppHeader } from '../../../components/shared/AppHeader';
 import {
   CompactSaveIndicator,
@@ -27,9 +28,18 @@ import {
 } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
 import {
+  createReturnToListFabAction,
+  ReturnToListGuardDialog,
+} from '../../../components/shared/ReturnToListControls';
+import {
   TransferDocument,
   TransferReceivingProgressStatus,
 } from '../../../domain/models/transfer';
+import {
+  evaluateReturnToListGuard,
+  resolveModuleReturnDestination,
+  ReturnToListGuardDecisionKind,
+} from '../../../services/navigation/returnToListPolicy';
 import {
   buildPresentationScopeKey,
   processSkuListPresentation,
@@ -48,12 +58,14 @@ import {
   computeNonRfidComparisons,
   getReceiptCodeForTransfer,
 } from '../services/receivingSelectors';
-import { validateNonRfidActualQuantityInput } from '../services/receivingValidation';
+import { executeReceivingPostSaveOrchestration } from '../services/receivingPostSaveOrchestrator';
+import { resolveNonRfidQuantityVisualState } from '../services/receivingValidation';
 import { buildP2CancellationReviewSignature } from '../services/transferInboundService';
 import { useReceivingWorkflow } from '../state/ReceivingWorkflowContext';
 
 export interface NonRfidReceivingEditorViewProps {
   transfer: TransferDocument;
+  onNavigate: (target: AppRoutePath) => void;
   onBack: () => void;
 }
 
@@ -62,11 +74,11 @@ export interface NonRfidReceivingEditorViewProps {
  * - Expected quantity is strictly read-only.
  * - Actual quantity supports match, explicit 0 / shortage, excess (amber non-blocking warning),
  *   and unset empty '' during Lưu tạm (blocks Hoàn thành Nhận until entered).
- * - GlobalFloatingActionMenu includes: Hoàn thành Nhận, Lưu tạm, and Hủy phiếu (persisted draft only).
+ * - GlobalFloatingActionMenu includes: Hoàn thành Nhận, Lưu tạm, Hủy phiếu (persisted draft only), and Về danh sách.
  */
 export const NonRfidReceivingEditorView: React.FC<
   NonRfidReceivingEditorViewProps
-> = ({ transfer, onBack }) => {
+> = ({ transfer, onNavigate, onBack }) => {
   const {
     dataset,
     workingReceipt,
@@ -77,10 +89,13 @@ export const NonRfidReceivingEditorView: React.FC<
     controlledFailureReason,
     setControlledFailureReason,
     saveNonRfidProgress,
+    discardWorkingReceipt,
     cancelReceivingDraft,
     completeNonRfid,
     showToast,
     toastMessage,
+    setLastPersistedNavigationTarget,
+    clearLastPersistedNavigationTarget,
     saveIndicatorState,
     pendingRecovery,
     restorePendingRecovery,
@@ -91,18 +106,14 @@ export const NonRfidReceivingEditorView: React.FC<
 
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [cancelDraftOpen, setCancelDraftOpen] = useState(false);
+  const [returnGuardKind, setReturnGuardKind] = useState<Exclude<
+    ReturnToListGuardDecisionKind,
+    'DIRECT_NAVIGATE'
+  > | null>(null);
+  const [returnSaveError, setReturnSaveError] = useState<string | null>(null);
   const [cancelReviewSignature, setCancelReviewSignature] = useState<string | null>(null);
   const [completingLoading, setCompletingLoading] = useState(false);
   const [failureReason, setFailureReason] = useState<string | null>(null);
-  const completingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (completingTimerRef.current) {
-        clearTimeout(completingTimerRef.current);
-      }
-    };
-  }, []);
 
   const sourceWarehouseName =
     dataset.warehouses.find((w) => w.id === transfer.sourceWarehouseId)?.name ??
@@ -128,28 +139,19 @@ export const NonRfidReceivingEditorView: React.FC<
         line.skuId in rawInputs
           ? rawInputs[line.skuId]
           : String(line.dispatchedQuantity);
-      const isEmptyUnset = rawValue.trim() === '';
-      const validation = validateNonRfidActualQuantityInput(rawValue);
-      const excessCount =
-        validation.valid &&
-        validation.parsedValue !== null &&
-        validation.parsedValue > line.dispatchedQuantity
-          ? validation.parsedValue - line.dispatchedQuantity
-          : 0;
-      const shortageCount =
-        validation.valid &&
-        validation.parsedValue !== null &&
-        validation.parsedValue < line.dispatchedQuantity
-          ? line.dispatchedQuantity - validation.parsedValue
-          : 0;
+      const visual = resolveNonRfidQuantityVisualState(
+        line.dispatchedQuantity,
+        rawValue
+      );
 
       return {
         line,
         rawValue,
-        isEmptyUnset,
-        validation,
-        excessCount,
-        shortageCount,
+        visualState: visual.state,
+        isEmptyUnset: visual.isEmptyUnset,
+        validation: visual.validation,
+        excessCount: visual.excessCount,
+        shortageCount: visual.shortageCount,
       };
     });
   }, [dispatchedLines, rawInputs]);
@@ -242,14 +244,33 @@ export const NonRfidReceivingEditorView: React.FC<
 
   const handleSaveDraft = () => {
     if (!canSaveDraft || completingLoading || isMutating) return;
-    const result = saveNonRfidProgress();
-    if (!result.success) {
+    const outcome = executeReceivingPostSaveOrchestration({
+      intent: 'SAVE_DRAFT_OPEN_DETAIL',
+      runPersistence: () => saveNonRfidProgress(),
+      navigate: (targetPath) => onNavigate(targetPath as AppRoutePath),
+      onPreserveNavigationTarget: (target) =>
+        setLastPersistedNavigationTarget(target),
+    });
+
+    if (outcome.phase === 'PERSISTENCE_FAILED') {
       setFailureReason(
-        result.errorMessage ?? 'Không thể lưu tạm phiếu nhận Không-RFID.'
+        outcome.mutation.errorMessage ??
+          'Không thể lưu tạm phiếu nhận Không-RFID.'
       );
       return;
     }
-    showToast(`Đã lưu tạm phiếu nhận ${getReceiptCodeForTransfer(transfer)}.`);
+
+    if (outcome.phase === 'PERSISTENCE_SUCCEEDED_NAVIGATION_FAILED') {
+      showToast(
+        `Phiếu nhận ${outcome.target.receiptCode} đã lưu tạm thành công. Không thể tự động chuyển màn hình.`
+      );
+      return;
+    }
+
+    clearLastPersistedNavigationTarget();
+    showToast(
+      `Đã lưu tạm phiếu nhận ${outcome.target.receiptCode}. Đang hiển thị chi tiết phiếu tạm.`
+    );
   };
 
   const handleOpenCancelDraft = () => {
@@ -300,16 +321,31 @@ export const NonRfidReceivingEditorView: React.FC<
     if (!canComplete || completingLoading || isMutating) return;
     setConfirmOpen(false);
     setCompletingLoading(true);
-    completingTimerRef.current = setTimeout(() => {
-      completingTimerRef.current = null;
-      const result = completeNonRfid();
-      setCompletingLoading(false);
-      if (!result.success) {
-        setFailureReason(
-          result.errorMessage ?? 'Không thể hoàn thành phiếu nhận.'
-        );
-      }
-    }, 350);
+    const outcome = executeReceivingPostSaveOrchestration({
+      intent: 'COMPLETE_RECEIPT_OPEN_DETAIL',
+      runPersistence: () => completeNonRfid(),
+      navigate: (targetPath) => onNavigate(targetPath as AppRoutePath),
+      onPreserveNavigationTarget: (target) =>
+        setLastPersistedNavigationTarget(target),
+    });
+    setCompletingLoading(false);
+
+    if (outcome.phase === 'PERSISTENCE_FAILED') {
+      setFailureReason(
+        outcome.mutation.errorMessage ?? 'Không thể hoàn thành phiếu nhận.'
+      );
+      return;
+    }
+
+    if (outcome.phase === 'PERSISTENCE_SUCCEEDED_NAVIGATION_FAILED') {
+      showToast(
+        `Hoàn thành phiếu nhận ${outcome.target.receiptCode} thành công. Không thể tự động chuyển màn hình.`
+      );
+      return;
+    }
+
+    clearLastPersistedNavigationTarget();
+    showToast(`Hoàn thành phiếu nhận ${outcome.target.receiptCode} thành công!`);
   };
 
   const fabActions: GlobalFloatingActionItem[] = [
@@ -347,6 +383,27 @@ export const NonRfidReceivingEditorView: React.FC<
           } satisfies GlobalFloatingActionItem,
         ]
       : []),
+    createReturnToListFabAction(
+      () => {
+        setReturnSaveError(null);
+        const decision = evaluateReturnToListGuard({
+          lifecycle: 'DRAFT',
+          isPersistedDraft: hasPersistedReceivingDraft,
+          isDirty: Boolean(workingReceipt?.isDirty),
+          canSaveDraft,
+        });
+        if (decision.kind === 'DIRECT_NAVIGATE') {
+          discardWorkingReceipt();
+          onNavigate(resolveModuleReturnDestination('P2'));
+          return;
+        }
+        setReturnGuardKind(decision.kind);
+      },
+      {
+        id: 'p2-nonrfid-return-to-list',
+        disabled: completingLoading || isMutating,
+      }
+    ),
   ];
 
   return (
@@ -367,6 +424,7 @@ export const NonRfidReceivingEditorView: React.FC<
         <ReceivingDetailMetadata
           status={transfer.status}
           goodsType={transfer.goodsType}
+          receiptProgressStatus={transfer.receipt?.progressStatus ?? null}
           createdByName={transfer.createdByName}
           createdAt={transfer.createdAt}
           receivedByName={transfer.receivedByName}
@@ -422,32 +480,37 @@ export const NonRfidReceivingEditorView: React.FC<
               ({
                 line,
                 rawValue,
+                visualState,
                 isEmptyUnset,
                 validation,
                 excessCount,
                 shortageCount,
               }) => {
-                const isInvalid = !validation.valid;
-                const isExcess = !isInvalid && excessCount > 0;
-                const isExplicitZeroOrShortage =
-                  !isInvalid && shortageCount > 0;
+                const isInvalid = visualState === 'INVALID';
+                const isExcess = visualState === 'EXCESS';
+                const isShortage = visualState === 'SHORTAGE';
 
                 const cardBorderClass = isInvalid
                   ? 'border-[#FFC9C9]'
                   : isExcess
                     ? 'border-[#F0B100]'
-                    : 'border-[#E5E7EB]';
+                    : isShortage
+                      ? 'border-[#C4B5FD]'
+                      : 'border-[#E5E7EB]';
 
                 const inputStyleClass = isInvalid
                   ? 'bg-[#FEF2F2] border-[#E7000B] text-[#C10007]'
                   : isExcess
                     ? 'bg-[#FEFCE8] border-[#F0B100] text-[#894B00]'
-                    : 'bg-white border-[#D1D5DC] text-[#101828] focus:border-[#155DFC]';
+                    : isShortage
+                      ? 'bg-[#F5F3FF] border-[#A855F7] text-[#7E22CE] focus:border-[#7E22CE]'
+                      : 'bg-white border-[#D1D5DC] text-[#101828] focus:border-[#155DFC]';
 
                 return (
                   <div
                     key={line.skuId}
                     data-non-rfid-sku-card={line.skuId}
+                    data-non-rfid-visual-state={visualState}
                     className={`bg-white border rounded-[10px] p-[16px] ${cardBorderClass}`}
                   >
                     <p className="text-[18px] font-semibold leading-[24px] text-[#101828] break-words">
@@ -495,14 +558,25 @@ export const NonRfidReceivingEditorView: React.FC<
                       </div>
                     </div>
 
-                    {/* Explicit 0 / Shortage info */}
-                    {isExplicitZeroOrShortage && (
-                      <p className="mt-[8px] text-[12px] text-[#4A5565]">
-                        Chênh lệch thiếu: -{shortageCount} sản phẩm
-                        {validation.parsedValue === 0
-                          ? ' (đã xác nhận thực nhận = 0)'
-                          : ''}
-                      </p>
+                    {/* Purple Receiving Shortage Semantic Block (Refinement #10 — REQ-05) */}
+                    {isShortage && (
+                      <div
+                        data-shortage-banner="true"
+                        className="mt-[12px] rounded-[8px] bg-[#F5F3FF] border border-[#DDD6FE] px-[12px] py-[10px] flex items-start gap-[8px]"
+                      >
+                        <AlertCircle
+                          size={16}
+                          className="text-[#7E22CE] shrink-0 mt-[2px]"
+                        />
+                        <p className="text-[12px] font-medium leading-[17px] text-[#7E22CE]">
+                          Nhận thiếu: {formatCountTwoDigits(shortageCount)} sản
+                          phẩm
+                          {validation.parsedValue === 0
+                            ? ' (đã xác nhận thực nhận = 0)'
+                            : ''}
+                          . Chênh lệch thiếu sẽ được ghi nhận
+                        </p>
+                      </div>
                     )}
 
                     {/* Over-receipt Amber Non-Blocking Warning (Node 2458:1134) */}
@@ -572,12 +646,13 @@ export const NonRfidReceivingEditorView: React.FC<
         <div className="h-[72px]" aria-hidden="true" />
       </main>
 
-      {/* R2.4 & R2.6 Global Floating Action Menu */}
+      {/* R2.4 & R2.6 + Refinement #09 Global Floating Action Menu */}
       <GlobalFloatingActionMenu
         actions={fabActions}
         hidden={
           confirmOpen ||
           cancelDraftOpen ||
+          Boolean(returnGuardKind) ||
           completingLoading ||
           failureReason !== null ||
           skuFilterSheetOpen ||
@@ -619,8 +694,64 @@ export const NonRfidReceivingEditorView: React.FC<
       <NonRfidReceiptConfirmDialog
         open={confirmOpen}
         comparisons={comparisonSummary.lines}
+        sourceWarehouseName={sourceWarehouseName}
+        destinationWarehouseName={destWarehouseName}
         onCancel={() => setConfirmOpen(false)}
         onConfirm={handleConfirmComplete}
+      />
+
+      <ReturnToListGuardDialog
+        open={Boolean(returnGuardKind)}
+        kind={returnGuardKind}
+        canSaveDraft={canSaveDraft}
+        documentCode={getReceiptCodeForTransfer(transfer)}
+        saveError={returnSaveError}
+        isSaving={isMutating}
+        onStay={() => {
+          setReturnSaveError(null);
+          setReturnGuardKind(null);
+        }}
+        onSaveAndReturn={() => {
+          setReturnSaveError(null);
+          const outcome = executeReceivingPostSaveOrchestration({
+            intent: 'SAVE_DRAFT_EXIT',
+            runPersistence: () => saveNonRfidProgress(),
+            navigate: (targetPath) => {
+              discardWorkingReceipt();
+              onNavigate(targetPath as AppRoutePath);
+            },
+            onPreserveNavigationTarget: (target) =>
+              setLastPersistedNavigationTarget(target),
+          });
+          if (outcome.phase === 'PERSISTENCE_FAILED') {
+            setReturnSaveError(
+              outcome.mutation.errorMessage ??
+                'Không thể lưu tạm phiếu nhận Không-RFID. Vui lòng thử lại.'
+            );
+            return;
+          }
+          setReturnGuardKind(null);
+          if (outcome.phase === 'PERSISTENCE_SUCCEEDED_NAVIGATION_FAILED') {
+            showToast(
+              `Đã lưu tạm phiếu nhận ${outcome.target.receiptCode}, nhưng chưa thể quay về danh sách.`
+            );
+            return;
+          }
+          clearLastPersistedNavigationTarget();
+          showToast(`Đã lưu tạm phiếu nhận ${outcome.target.receiptCode}.`);
+        }}
+        onDiscardAndReturn={() => {
+          setReturnSaveError(null);
+          setReturnGuardKind(null);
+          discardWorkingReceipt();
+          onNavigate(resolveModuleReturnDestination('P2'));
+        }}
+        onConfirmCleanDraftReturn={() => {
+          setReturnSaveError(null);
+          setReturnGuardKind(null);
+          discardWorkingReceipt();
+          onNavigate(resolveModuleReturnDestination('P2'));
+        }}
       />
 
       <ReceivingLoadingDialog

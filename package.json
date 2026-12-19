@@ -1,7 +1,7 @@
 {
   "name": "react-example",
   "private": true,
-  "version": "2.0.6",
+  "version": "2.0.8",
   "type": "module",
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",
@@ -24,7 +24,20 @@
     "test:r23": "tsx src/tests/phase07R23P5StocktakeUx.test.ts",
     "test:r24": "tsx src/tests/phase07R24GlobalFabAndQrSearch.test.ts",
     "test:r25": "tsx src/tests/phase07R25ValidBulkRemoveAndCancel.test.ts",
-    "test:r26": "tsx src/tests/phase07R26PolishAndCancellationIntegrity.test.ts"
+    "test:r26": "tsx src/tests/phase07R26PolishAndCancellationIntegrity.test.ts",
+    "test:r27": "tsx src/tests/phase07R27GlobalRawScanningAndRemoval.test.ts",
+    "test:r271": "tsx src/tests/phase07R271GlobalScanningUiMicroPatch.test.ts",
+    "test:p10-entry": "tsx src/tests/p10EntryFlowRefinement.test.ts",
+    "test:r03": "tsx src/tests/phase08Refinement03.test.ts",
+    "test:r06": "tsx src/tests/phase08Refinement06P1.test.ts",
+    "test:r07": "tsx src/tests/phase08Refinement07P1.test.ts",
+    "test:r08": "tsx src/tests/phase08Refinement08P1.test.ts",
+    "test:r09": "tsx src/tests/phase08Refinement09Global.test.ts",
+    "test:r10": "tsx src/tests/phase08Refinement10.test.ts",
+    "test:r11": "tsx src/tests/phase08Refinement11.test.ts",
+    "test:r12": "tsx src/tests/phase08Refinement12.test.ts",
+    "test:r13": "tsx src/tests/phase08Refinement13.test.ts",
+    "test:r15": "tsx src/tests/phase08Refinement15.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

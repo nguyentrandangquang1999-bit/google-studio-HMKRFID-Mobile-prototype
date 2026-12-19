@@ -15,6 +15,7 @@ import {
   ArrowLeft,
   CheckCircle2,
   Radar,
+  Radio,
   Trash2,
   X,
 } from 'lucide-react';
@@ -42,11 +43,21 @@ import {
   GlobalFloatingActionItem,
   GlobalFloatingActionMenu,
 } from '../../../components/shared/GlobalFloatingActionMenu';
+import { InvalidEpcStatusContextRow } from '../../../components/shared/InvalidEpcStatusContextRow';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import {
+  createReturnToListFabAction,
+  ReturnToListGuardDialog,
+} from '../../../components/shared/ReturnToListControls';
 import {
   isPackingListDocument,
   SupplierReceivingStatus,
 } from '../../../domain/models/packingReceiving';
+import {
+  evaluateReturnToListGuard,
+  resolveModuleReturnDestination,
+  ReturnToListGuardDecisionKind,
+} from '../../../services/navigation/returnToListPolicy';
 import {
   computeSelectAllState,
   countSelectedVisibleIds,
@@ -61,6 +72,7 @@ import {
   getAvailableEpcSortOptions,
   processEpcListPresentation,
 } from '../../../services/utils/epcSortFilterUtils';
+import { resolveInvalidEpcStatusMeta } from '../../../services/utils/invalidEpcStatusUtils';
 import { P4_ROUTE_PATHS } from '../../epc-radar/p4Routes';
 import { useEpcRadar } from '../../epc-radar/state/EpcRadarContext';
 import { P10_ROUTE_PATHS } from '../p10Routes';
@@ -80,14 +92,19 @@ export const ReceivingEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
     dataset,
     receivingDocuments,
     workingReceipt,
+    workingReceiptDirty,
+    isWorkingReceiptPersistedDraft,
+    receiptEntryOrigin,
     activeReceiptLineId,
     unassignEpcCandidate,
     unassignEpcCandidates,
     resolveInvalidObservation,
     resolveInvalidObservations,
     restoreWorkingReceiptSnapshot,
+    saveCurrentDraft,
+    discardWorkingEdits,
+    showToast,
     epcDetailStrictEditMode,
-    setEpcDetailStrictEditMode,
     epcDetailUiState,
     setEpcDetailUiState,
   } = usePackingReceiving();
@@ -105,6 +122,13 @@ export const ReceivingEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
     useState(false);
   const [qrModalOpen, setQrModalOpen] = useState(false);
   const [sortFilterSheetOpen, setSortFilterSheetOpen] = useState(false);
+  const [returnGuardOpen, setReturnGuardOpen] = useState(false);
+  const [returnGuardKind, setReturnGuardKind] = useState<Exclude<
+    ReturnToListGuardDecisionKind,
+    'DIRECT_NAVIGATE'
+  > | null>(null);
+  const [returnCanSaveDraft, setReturnCanSaveDraft] = useState(false);
+  const [returnSaveError, setReturnSaveError] = useState<string | null>(null);
   const { toast, showFeedback } = useEpcFeedbackToast();
 
   const isCompleted =
@@ -200,9 +224,13 @@ export const ReceivingEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
 
   const committedLine = useMemo(() => {
     if (!workingReceipt || !isCompleted) return null;
-    const views = buildCommittedReceiptLineViews(workingReceipt, plSummary);
+    const views = buildCommittedReceiptLineViews(
+      workingReceipt,
+      plSummary,
+      receivingDocuments
+    );
     return views.find((cl) => cl.packingListLineId === activeReceiptLineId) ?? null;
-  }, [workingReceipt, isCompleted, plSummary, activeReceiptLineId]);
+  }, [workingReceipt, isCompleted, plSummary, receivingDocuments, activeReceiptLineId]);
 
   const staleMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -253,6 +281,32 @@ export const ReceivingEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
           ).filter((o) => !o.resolved),
     [isCompleted, isCancelled, frozenSkuLine, line]
   );
+
+  const prevLineUnresolvedRef = React.useRef<number>(unresolvedInvalids.length);
+  const trackedLineIdRef = React.useRef<string | null>(activeReceiptLineId);
+
+  useEffect(() => {
+    if (trackedLineIdRef.current !== activeReceiptLineId) {
+      trackedLineIdRef.current = activeReceiptLineId;
+      prevLineUnresolvedRef.current = unresolvedInvalids.length;
+      return;
+    }
+    if (
+      !isReadOnly &&
+      prevLineUnresolvedRef.current > 0 &&
+      unresolvedInvalids.length === 0 &&
+      activeTab === 'INVALID'
+    ) {
+      setEpcDetailUiState((prev) => ({ ...prev, activeTab: 'VALID' }));
+    }
+    prevLineUnresolvedRef.current = unresolvedInvalids.length;
+  }, [
+    activeReceiptLineId,
+    unresolvedInvalids.length,
+    activeTab,
+    isReadOnly,
+    setEpcDetailUiState,
+  ]);
 
   const validDescriptor = useMemo<
     EpcSortableDescriptor<(typeof allValidItems)[number]>
@@ -527,6 +581,71 @@ export const ReceivingEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
     onNavigate(P10_ROUTE_PATHS.RECEIPT_DETAIL);
   };
 
+  const returnDestination = resolveModuleReturnDestination('P10', {
+    p10Origin:
+      receiptEntryOrigin === 'PL_DETAIL'
+        ? 'PACKING_LISTS'
+        : 'RECEIVING_DOCUMENTS',
+  });
+
+  const handleRequestReturnToList = () => {
+    setReturnSaveError(null);
+    if (isReadOnly) {
+      onNavigate(returnDestination);
+      return;
+    }
+    const decision = evaluateReturnToListGuard({
+      lifecycle: isWorkingReceiptPersistedDraft ? 'DRAFT' : 'NEW_WORKING',
+      isDirty: workingReceiptDirty,
+      isPersistedDraft: isWorkingReceiptPersistedDraft,
+      canSaveDraft: true,
+    });
+    if (decision.kind === 'DIRECT_NAVIGATE') {
+      setEpcDetailUiState((prev) => ({ ...prev, strictEditSnapshot: null }));
+      if (!isWorkingReceiptPersistedDraft) {
+        discardWorkingEdits();
+      }
+      onNavigate(returnDestination);
+      return;
+    }
+    setReturnGuardKind(decision.kind);
+    setReturnCanSaveDraft(decision.canSaveDraft);
+    setReturnGuardOpen(true);
+  };
+
+  const handleSaveDraftAndReturn = () => {
+    setReturnSaveError(null);
+    const res = saveCurrentDraft();
+    if (!res.success) {
+      setReturnSaveError(
+        res.errorMessage ?? 'Không thể lưu tạm phiếu nhập. Vui lòng thử lại.'
+      );
+      return;
+    }
+    setReturnGuardOpen(false);
+    setEpcDetailUiState((prev) => ({ ...prev, strictEditSnapshot: null }));
+    showToast(
+      `Đã lưu tạm ${res.document?.documentCode ?? workingReceipt.documentCode}`,
+      'info'
+    );
+    onNavigate(returnDestination);
+  };
+
+  const handleDiscardAndReturn = () => {
+    setReturnGuardOpen(false);
+    setReturnSaveError(null);
+    setEpcDetailUiState((prev) => ({ ...prev, strictEditSnapshot: null }));
+    discardWorkingEdits();
+    onNavigate(returnDestination);
+  };
+
+  const handleCleanDraftReturn = () => {
+    setReturnGuardOpen(false);
+    setReturnSaveError(null);
+    setEpcDetailUiState((prev) => ({ ...prev, strictEditSnapshot: null }));
+    onNavigate(returnDestination);
+  };
+
   const currentTabTotal =
     isCompleted || activeTab === 'VALID'
       ? allValidItems.length
@@ -547,50 +666,77 @@ export const ReceivingEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
         sourceReference={sourceNodeId}
       />
 
-      <main className="flex-1 bg-[#F9FAFB] p-[16px] pb-[108px] space-y-[14px]">
+      <main className="flex-1 bg-[#F9FAFB] p-[16px] pb-[132px] space-y-[14px]">
         <EpcInlineFeedbackToast toast={toast} />
 
-        {/* Light-blue Selected SKU Context Panel */}
-        <section className="rounded-[12px] border border-[#BEDBFF] bg-[#EFF6FF] p-[14px] space-y-[8px]">
-          <div>
-            <p className="text-[15px] font-semibold text-[#101828]">{skuCode}</p>
-            <p className="text-[13px] text-[#364153] truncate">{productName}</p>
+        {/* Prominent Light-Blue Selected SKU Context Card (Phase 08 Refinement #03 — REQ-02) */}
+        <section
+          data-p10-sku-info-block="true"
+          className="rounded-[12px] border border-[#93C5FD] bg-[#EFF6FF] shadow-[0_1px_3px_rgba(21,93,252,0.08)] p-[16px]"
+        >
+          <div className="min-w-0">
+            <p className="text-[17px] leading-[22px] font-bold text-[#0F172A] tracking-[-0.01em] break-words">
+              {skuCode}
+            </p>
+            <p className="mt-[2px] text-[13.5px] leading-[19px] font-medium text-[#364153] break-words">
+              {productName}
+            </p>
           </div>
-          <div className="grid grid-cols-3 gap-[8px] pt-[6px] border-t border-[#BEDBFF]/80 text-[12px] text-center">
+          <div className="mt-[12px] pt-[12px] border-t border-[#BFDBFE] grid grid-cols-3 gap-[8px] text-center">
             <div>
-              <span className="text-[#1447E6] block">Dự kiến</span>
-              <span className="font-bold text-[#101828]">
+              <span className="text-[12px] leading-[16px] font-medium text-[#475569] block">
+                Dự kiến
+              </span>
+              <span className="mt-[2px] block text-[18px] leading-[24px] font-bold text-[#101828] tabular-nums">
                 {expectedQtyDisplay === null ? '—' : expectedQtyDisplay}
               </span>
             </div>
             <div>
-              <span className="text-[#1447E6] block">
+              <span className="text-[12px] leading-[16px] font-medium text-[#475569] block">
                 {isCancelled ? 'Lũy kế lúc hủy' : 'Đã nhận'}
               </span>
-              <span className="font-bold text-[#008236]">
+              <span className="mt-[2px] block text-[18px] leading-[24px] font-bold text-[#008236] tabular-nums">
                 {receivedQtyDisplay === null ? '—' : receivedQtyDisplay}
               </span>
             </div>
             <div>
-              <span className="text-[#1447E6] block">
+              <span className="text-[12px] leading-[16px] font-medium text-[#475569] block">
                 {isCancelled ? 'Còn lại lúc hủy' : 'Còn lại'}
               </span>
-              <span className="font-bold text-[#1447E6]">
+              <span
+                className={`mt-[2px] block text-[18px] leading-[24px] font-bold tabular-nums ${
+                  remainingQtyDisplay !== null && remainingQtyDisplay > 0
+                    ? 'text-[#EA580C]'
+                    : 'text-[#101828]'
+                }`}
+              >
                 {remainingQtyDisplay === null ? '—' : remainingQtyDisplay}
               </span>
             </div>
           </div>
           {isCancelled && expectedQtyDisplay === null && (
-            <p className="text-[11px] text-[#9A3412] pt-[2px]">
+            <p className="text-[11px] text-[#9A3412] pt-[8px]">
               Không có dữ liệu tại thời điểm hủy cho chỉ số lũy kế Packing List.
             </p>
           )}
           {isCancelled && (
-            <p className="text-[11px] text-[#4A5565] pt-[2px]">
+            <p className="text-[11px] text-[#4A5565] pt-[6px]">
               Danh sách EPC bên dưới là dữ liệu lịch sử đóng băng trước khi hủy (mở Radar sẽ dò tìm trạng thái trực tiếp hiện tại).
             </p>
           )}
         </section>
+
+        {/* Direct Cumulative Rescan Action in DRAFT mode */}
+        {!isReadOnly && (
+          <button
+            type="button"
+            onClick={() => onNavigate(P10_ROUTE_PATHS.RFID_SCANNER)}
+            className="w-full min-h-[42px] px-[14px] rounded-[10px] border border-[#155DFC] bg-white hover:bg-[#EFF6FF] text-[#155DFC] text-[13.5px] font-semibold flex items-center justify-center gap-[8px] transition-colors cursor-pointer"
+          >
+            <Radio size={16} aria-hidden="true" />
+            <span>Quét bổ sung EPC cho SKU này</span>
+          </button>
+        )}
 
         {/* RFID Excess Banner */}
         {hasRfidExcess && (
@@ -751,9 +897,14 @@ export const ReceivingEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
                                   {item.code}
                                 </p>
                               </div>
-                              <p className="mt-[3px] text-[11px] text-[#4A5565]">
-                                Nguồn lô: {item.batchCode}
-                              </p>
+                              {item.batchCode && (
+                                <p
+                                  data-p10-epc-batch-label="true"
+                                  className="mt-[3px] text-[11px] text-[#4A5565]"
+                                >
+                                  {item.batchCode}
+                                </p>
+                              )}
                               {item.staleReason && (
                                 <p className="mt-[3px] text-[11px] font-medium text-[#E7000B]">
                                   Xung đột hiện tại: {item.staleReason}
@@ -900,8 +1051,25 @@ export const ReceivingEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
                                   {obs.canonicalEpcCode}
                                 </p>
                               </div>
-                              <p className="mt-[2px] text-[12px] font-medium text-[#E7000B] break-words">
-                                Lý do: {obs.reason}
+                              {(() => {
+                                const statusMeta = resolveInvalidEpcStatusMeta(
+                                  dataset,
+                                  obs.canonicalEpcCode
+                                );
+                                return (
+                                  <InvalidEpcStatusContextRow
+                                    statusLabel={statusMeta.statusLabel}
+                                    contextLabel={statusMeta.contextLabel}
+                                  />
+                                );
+                              })()}
+                              <p className="mt-[6px] text-[12px] font-medium text-[#C10007] flex items-start gap-[4px] break-words">
+                                <AlertTriangle
+                                  size={14}
+                                  className="shrink-0 mt-[1px]"
+                                  aria-hidden="true"
+                                />
+                                <span>Lý do: {obs.reason}</span>
                               </p>
                             </div>
                           </div>
@@ -945,19 +1113,6 @@ export const ReceivingEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
           </div>
         )}
 
-        {/* Optional Footer Mode Toggle (DRAFT ONLY) */}
-        {!isReadOnly && !isUnscanned && (
-          <div className="pt-[6px]">
-            <label className="flex items-center gap-[8px] text-[11px] text-[#6A7282] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={epcDetailStrictEditMode}
-                onChange={(e) => setEpcDetailStrictEditMode(e.target.checked)}
-              />
-              <span>Chế độ xác nhận lưu thủ công (Lưu kết quả / Hủy)</span>
-            </label>
-          </div>
-        )}
       </main>
 
       {/* Global Floating Action Menu */}
@@ -972,6 +1127,9 @@ export const ReceivingEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
                   icon: <ArrowLeft size={17} aria-hidden="true" />,
                   onClick: () => onNavigate(P10_ROUTE_PATHS.RECEIPT_DETAIL),
                 },
+                createReturnToListFabAction(handleRequestReturnToList, {
+                  id: 'p10-epc-detail-return-to-list',
+                }),
               ]
             : epcDetailStrictEditMode
               ? [
@@ -1017,6 +1175,9 @@ export const ReceivingEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
                     icon: <X size={17} aria-hidden="true" />,
                     onClick: handleDiscardStrictEdits,
                   },
+                  createReturnToListFabAction(handleRequestReturnToList, {
+                    id: 'p10-epc-detail-return-to-list',
+                  }),
                 ]
               : [
                   {
@@ -1054,6 +1215,9 @@ export const ReceivingEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
                         } satisfies GlobalFloatingActionItem,
                       ]
                     : []),
+                  createReturnToListFabAction(handleRequestReturnToList, {
+                    id: 'p10-epc-detail-return-to-list',
+                  }),
                 ]
         }
         selectionBadgeCount={
@@ -1068,6 +1232,7 @@ export const ReceivingEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
         hidden={
           bulkDeleteConfirmOpen ||
           validBulkRemoveConfirmOpen ||
+          returnGuardOpen ||
           qrModalOpen ||
           sortFilterSheetOpen
         }
@@ -1104,6 +1269,21 @@ export const ReceivingEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
           />
         </>
       )}
+
+      <ReturnToListGuardDialog
+        open={returnGuardOpen}
+        kind={returnGuardKind}
+        canSaveDraft={returnCanSaveDraft}
+        documentCode={workingReceipt.documentCode}
+        saveError={returnSaveError}
+        onStay={() => {
+          setReturnGuardOpen(false);
+          setReturnSaveError(null);
+        }}
+        onSaveAndReturn={handleSaveDraftAndReturn}
+        onDiscardAndReturn={handleDiscardAndReturn}
+        onConfirmCleanDraftReturn={handleCleanDraftReturn}
+      />
     </MobileAppShell>
   );
 };

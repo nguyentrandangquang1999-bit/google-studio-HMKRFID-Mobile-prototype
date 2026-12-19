@@ -398,14 +398,26 @@ export const EpcBatchProvider: React.FC<{ children: React.ReactNode }> = ({
           errorMessage: 'Không tìm thấy lô EPC đang đối soát.',
         };
       }
-      return resolveBatchInvalidObservation(mockDomainRepository, {
+      const hadUnresolved =
+        (activeBatch?.recordedInvalidResults.some((obs) => !obs.resolved) ??
+          false);
+      const res = resolveBatchInvalidObservation(mockDomainRepository, {
         batchId: activeBatchId,
         activeWarehouseId: activeWarehouse.id,
         observationId,
         actor: activeActor,
       });
+      if (
+        res.success &&
+        hadUnresolved &&
+        res.batch &&
+        !res.batch.recordedInvalidResults.some((obs) => !obs.resolved)
+      ) {
+        setDetailInitialTab('VALID');
+      }
+      return res;
     },
-    [activeWarehouse, activeBatchId, activeActor]
+    [activeWarehouse, activeBatchId, activeActor, activeBatch]
   );
 
   const resolveActiveBatchInvalidObservations = useCallback(
@@ -418,14 +430,26 @@ export const EpcBatchProvider: React.FC<{ children: React.ReactNode }> = ({
           errorMessage: 'Không tìm thấy lô EPC đang đối soát.',
         };
       }
-      return resolveBatchInvalidObservations(mockDomainRepository, {
+      const hadUnresolved =
+        (activeBatch?.recordedInvalidResults.some((obs) => !obs.resolved) ??
+          false);
+      const res = resolveBatchInvalidObservations(mockDomainRepository, {
         batchId: activeBatchId,
         activeWarehouseId: activeWarehouse.id,
         observationIds,
         actor: activeActor,
       });
+      if (
+        res.success &&
+        hadUnresolved &&
+        res.batch &&
+        !res.batch.recordedInvalidResults.some((obs) => !obs.resolved)
+      ) {
+        setDetailInitialTab('VALID');
+      }
+      return res;
     },
-    [activeWarehouse, activeBatchId, activeActor]
+    [activeWarehouse, activeBatchId, activeActor, activeBatch]
   );
 
   const revokeActiveBatchConfirmedTags = useCallback(

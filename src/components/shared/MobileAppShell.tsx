@@ -18,11 +18,11 @@ export const MobileAppShell: React.FC<MobileAppShellProps> = ({
   screenId,
 }) => {
   return (
-    <div className="min-h-screen w-full bg-[var(--color-desktop-canvas-backdrop)] flex justify-center overflow-x-hidden">
+    <div className="min-h-[100dvh] w-full bg-[var(--color-desktop-canvas-backdrop)] flex justify-center overflow-x-hidden">
       <div
         data-screen-id={screenId}
         data-source-node-id={sourceNodeId}
-        className="w-full max-w-[440px] min-h-screen bg-[var(--color-app-background)] sm:border-x sm:border-[var(--color-border-default)] flex flex-col overflow-x-hidden"
+        className="w-full max-w-[440px] min-h-[100dvh] bg-[var(--color-app-background)] sm:border-x sm:border-[var(--color-border-default)] flex flex-col overflow-x-hidden"
       >
         {children}
       </div>

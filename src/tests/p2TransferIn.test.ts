@@ -455,8 +455,8 @@ runTest(
     assert.equal(grouping1.totalExpectedEpcCount, 3);
     assert.equal(grouping1.totalValidEpcCount, 1);
     assert.equal(grouping1.totalMissingEpcCount, 2);
-    assert.equal(grouping1.unscannedGroups.length, 2); // Both SKUs incomplete
-    assert.equal(grouping1.validGroups.length, 0);
+    assert.equal(grouping1.unscannedGroups.length, 1); // Only 0-scanned SKU remains in Chưa quét
+    assert.equal(grouping1.validGroups.length, 1); // Partially scanned SKU with 0 invalid EPCs is in Hợp lệ
 
     // Completion MUST be blocked while missing expected EPCs exist
     const blocked = completeRfidReceipt(repo, {
@@ -635,7 +635,7 @@ runTest(
     assert.equal(mixedGrouping.invalidGroups[0].invalidCount, 1);
     assert.equal(mixedGrouping.invalidGroups[0].missingCount, 1);
 
-    // Remove invalid EPC-009 -> SKU moves to UNSCANNED_OR_INCOMPLETE (missing EPC-002), valid EPC-0008 preserved
+    // Remove invalid EPC-009 -> SKU has validCount = 1 > 0 && invalidCount = 0, so it moves to validGroups ("Hợp lệ") while preserving missingCount = 1
     const afterRemoveInvalid = merged.recordedInvalidEpcs.filter(
       (e) => e.epcCode !== 'EPC-009'
     );
@@ -645,9 +645,10 @@ runTest(
       afterRemoveInvalid
     );
     assert.equal(groupingAfterRemove.invalidGroups.length, 0);
-    assert.equal(groupingAfterRemove.unscannedGroups.length, 1);
-    assert.equal(groupingAfterRemove.unscannedGroups[0].validCount, 1);
-    assert.equal(groupingAfterRemove.unscannedGroups[0].missingCount, 1);
+    assert.equal(groupingAfterRemove.unscannedGroups.length, 0);
+    assert.equal(groupingAfterRemove.validGroups.length, 1);
+    assert.equal(groupingAfterRemove.validGroups[0].validCount, 1);
+    assert.equal(groupingAfterRemove.validGroups[0].missingCount, 1);
 
     // Master EPC-009 in repository must remain completely untouched (SOLD)
     const masterSold = repo

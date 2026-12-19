@@ -61,6 +61,7 @@ import {
   allocateNextStocktakeCode,
   allocateNextStocktakeId,
   captureLocationExpectedSnapshot,
+  resolveEntryScopeLevel,
   validateSelectedStocktakeLocations,
 } from './stocktakeSnapshotService';
 
@@ -281,6 +282,8 @@ export function recordAndAnalyzeStocktakeLocation(
     warehouseId: string;
     locationId: string;
     rawEpcCodes: string[];
+    /** When true, accumulates incoming rawEpcCodes with any existing recorded EPCs on this location */
+    accumulateWithExisting?: boolean;
     isZeroCaptureConfirmed?: boolean;
     duplicateResolution?: StocktakeDuplicateResolution;
     operationScopeKey?: string;
@@ -355,10 +358,19 @@ export function recordAndAnalyzeStocktakeLocation(
     };
   }
 
-  // Deduplicate raw scanned codes preserving first-occurrence order
+  // Deduplicate raw scanned codes preserving first-occurrence order (accumulating prior location scan when requested)
+  const priorLocationCodes = params.accumulateWithExisting
+    ? targetLocationEntry.draftWorkingResult?.rawObservedEpcCodes ??
+      targetLocationEntry.confirmedResult?.rawObservedEpcCodes ??
+      []
+    : [];
+  const combinedSourceCodes = [
+    ...priorLocationCodes,
+    ...params.rawEpcCodes,
+  ];
   const uniqueCodes: string[] = [];
   const seenNormalized = new Set<string>();
-  for (const raw of params.rawEpcCodes) {
+  for (const raw of combinedSourceCodes) {
     const trimmed = raw.trim();
     if (!trimmed) continue;
     const norm = trimmed.toUpperCase();
@@ -509,12 +521,18 @@ export function recordAndAnalyzeStocktakeLocation(
       }
 
       // 2. Commit operational Auto-Fix for eligible EPCs (Cases 2, 3, 4, 5, 6) at Ghi nhận
+      // Only leaf BIN scopes pass targetLocationId so parent scopes (Kho/Phòng/Kệ) never assign non-leaf IDs to EPC.locationId
+      const isLeafBinScope =
+        resolveEntryScopeLevel(doc.selectedLocations[locIdx]) === 'BIN';
+      const autoFixTargetLocationId = isLeafBinScope
+        ? params.locationId
+        : undefined;
       const localApplied: AutoFixOperationRecord[] = [];
       const autoFixedByEpcId = new Map<string, AutoFixOperationRecord>();
 
       for (const code of effectiveCodes) {
         const check = classifyEpcForAutoFix(draft, code, params.warehouseId, {
-          targetLocationId: params.locationId,
+          targetLocationId: autoFixTargetLocationId,
         });
         if (!check.canAutoFix) continue;
 
@@ -523,7 +541,7 @@ export function recordAndAnalyzeStocktakeLocation(
           moduleId: 'P5',
           activeWarehouseId: params.warehouseId,
           epcCode: code,
-          targetLocationId: params.locationId,
+          targetLocationId: autoFixTargetLocationId,
           relatedDocumentId: doc.id,
           relatedDocumentCode: doc.documentCode,
           actorId: actor.id,
@@ -555,6 +573,13 @@ export function recordAndAnalyzeStocktakeLocation(
           autoFixedByEpcId,
         }
       );
+
+      // Immediately persist recorded scan result on the location entry at Ghi nhận (REQ-1 Auto-Save)
+      doc.selectedLocations[locIdx] = {
+        ...freshLocEntry,
+        draftWorkingResult: deepClone(computedAnalysis),
+        draftRecordedAt: now,
+      };
 
       doc.correctionIntents = reconcileDocumentAcrossLocations(
         draft,
@@ -591,6 +616,69 @@ export function recordAndAnalyzeStocktakeLocation(
     analysis: computedAnalysis,
     document: updatedDocument,
     appliedAutoFixes,
+    persistenceOutcome: commitRes.persistenceOutcome,
+  };
+}
+
+/**
+ * Keeps the auto-persisted `draftWorkingResult` on a DRAFT stocktake location synchronized
+ * whenever the user removes invalid or valid EPCs on StocktakeResultScreen before explicit confirmation.
+ */
+export function persistStocktakeDraftWorkingAnalysis(
+  repository: MockDomainRepository,
+  params: {
+    stocktakeId: string;
+    warehouseId: string;
+    locationId: string;
+    analysis: StocktakeLocationAnalysis | null;
+    actor?: StocktakeActorInput;
+  }
+): StocktakeMutationResult {
+  const perm = ensureActorHasCapability(
+    params.actor,
+    AppCapability.STOCKTAKE,
+    params.warehouseId
+  );
+  if (!perm.allowed) {
+    return {
+      success: false,
+      errorCode: perm.errorCode,
+      errorMessage: perm.message,
+    };
+  }
+
+  const now = new Date().toISOString();
+  let updatedDoc: StocktakeDocument | undefined;
+  const commitRes = repository.commitDomainUpdateWithResult(
+    (draft) => {
+      const idx = draft.stocktakeDocuments.findIndex(
+        (d) => d.id === params.stocktakeId && isStocktakeDocument(d)
+      );
+      if (idx === -1) return draft;
+      const doc = draft.stocktakeDocuments[idx] as StocktakeDocument;
+      if (doc.status !== StocktakeStatus.DRAFT || doc.warehouseId !== params.warehouseId) {
+        return draft;
+      }
+      const locIdx = doc.selectedLocations.findIndex(
+        (l) => l.locationId === params.locationId
+      );
+      if (locIdx === -1) return draft;
+      const existingLoc = doc.selectedLocations[locIdx];
+      doc.selectedLocations[locIdx] = {
+        ...existingLoc,
+        draftWorkingResult: params.analysis ? deepClone(params.analysis) : null,
+        draftRecordedAt: params.analysis ? now : null,
+      };
+      doc.updatedAt = now;
+      updatedDoc = deepClone(doc);
+      return draft;
+    },
+    { requireDurablePersistence: true }
+  );
+
+  return {
+    success: commitRes.committed,
+    document: updatedDoc,
     persistenceOutcome: commitRes.persistenceOutcome,
   };
 }
@@ -727,6 +815,8 @@ export function confirmStocktakeLocation(
         progressStatus: StocktakeLocationProgressStatus.CONFIRMED,
         confirmedResult: deepClone(revalidatedAnalysis),
         confirmedAt: now,
+        draftWorkingResult: null,
+        draftRecordedAt: null,
       };
 
       const reconciled = reconcileDocumentAcrossLocations(draft, doc);
@@ -951,11 +1041,12 @@ export function completeStocktakeDocument(
           const liveEpc = draft.epcs.find((e) => e.id === missingId);
           if (!liveEpc) continue;
 
+          const expectedSnapshotLoc = exp.locationIdAtSnapshot || null;
           const remainsActiveAtSnapshotLocation =
             liveEpc.lifecycleState === ProductEpcLifecycleState.ACTIVE &&
             !liveEpc.activeTransferId &&
             liveEpc.warehouseId === exp.warehouseIdAtSnapshot &&
-            liveEpc.locationId === exp.locationIdAtSnapshot;
+            (liveEpc.locationId ?? null) === expectedSnapshotLoc;
 
           if (!remainsActiveAtSnapshotLocation) {
             continue;
@@ -968,7 +1059,7 @@ export function completeStocktakeDocument(
               skuId: exp.skuId,
               inventoryType: InventoryType.ACTIVE_RFID,
               delta: 1,
-              locationId: exp.locationIdAtSnapshot,
+              locationId: expectedSnapshotLoc,
               allowWarehouseLevelFallback: true,
             },
             skuMap

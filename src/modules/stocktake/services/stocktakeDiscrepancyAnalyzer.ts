@@ -24,6 +24,10 @@ import {
   SharedDomainDataset,
   TrackingMode,
 } from '../../../domain/models/types';
+import {
+  isEpcLocationWithinStocktakeEntryScope,
+  resolveEntryScopeLevel,
+} from './stocktakeSnapshotService';
 
 export const UNKNOWN_SKU_KEY = '__UNKNOWN_SKU__';
 
@@ -114,6 +118,7 @@ export function validateStocktakeObservation(
   context: {
     documentWarehouseId: string;
     locationId: string;
+    locationEntry?: StocktakeLocationEntry;
     expectedByEpcId: Map<string, ExpectedSnapshotEpc>;
     autoFixedByEpcId?: Map<string, AutoFixOperationRecord>;
   }
@@ -292,11 +297,23 @@ export function validateStocktakeObservation(
 
   // Phase 07 R2.0: If operational Auto-Fix was committed durably at Ghi nhận for this EPC
   const autoFixedRecord = context.autoFixedByEpcId?.get(epc.id);
+  const scopeEntryForCheck: Pick<
+    StocktakeLocationEntry,
+    'locationId' | 'scopeLevel' | 'scopeLocationIds'
+  > = context.locationEntry ?? { locationId: context.locationId };
+  const isWithinTargetScope = isEpcLocationWithinStocktakeEntryScope(
+    dataset,
+    context.documentWarehouseId,
+    scopeEntryForCheck,
+    epc.warehouseId,
+    epc.locationId
+  );
   if (
     autoFixedRecord &&
     epc.lifecycleState === ProductEpcLifecycleState.ACTIVE &&
     epc.warehouseId === context.documentWarehouseId &&
-    epc.locationId === context.locationId
+    (isWithinTargetScope ||
+      resolveEntryScopeLevel(scopeEntryForCheck) !== 'BIN')
   ) {
     let outcome = StocktakeEpcValidationOutcome.VALID_EXCESS_WRONG_LOCATION;
     if (matchesExpectedSnapshot) {
@@ -376,7 +393,10 @@ export function validateStocktakeObservation(
       };
     }
 
-    if (epc.locationId === null) {
+    if (
+      epc.locationId === null &&
+      resolveEntryScopeLevel(scopeEntryForCheck) !== 'WAREHOUSE'
+    ) {
       return {
         ...base,
         outcome: StocktakeEpcValidationOutcome.VALID_EXPECTED,
@@ -388,7 +408,7 @@ export function validateStocktakeObservation(
       };
     }
 
-    if (epc.locationId !== context.locationId) {
+    if (!isWithinTargetScope) {
       const liveLocName = describeLiveLocation(dataset, epc.locationId);
       return {
         ...base,
@@ -569,8 +589,13 @@ export function revalidateLocationAnalysisAgainstCurrentDomain(
         const isCurrentConsistent =
           live.lifecycleState === 'ACTIVE' &&
           !live.activeTransferId &&
-          live.warehouseId === doc.warehouseId &&
-          live.locationId === locationEntry.locationId;
+          isEpcLocationWithinStocktakeEntryScope(
+            dataset,
+            doc.warehouseId,
+            locationEntry,
+            live.warehouseId,
+            live.locationId
+          );
 
         if (isCurrentConsistent) {
           obs.currentStateInconsistent = false;
@@ -587,8 +612,13 @@ export function revalidateLocationAnalysisAgainstCurrentDomain(
         const wasConsistentAtObservation =
           hasObservationBaseline &&
           obs.lifecycleStateAtObservation === 'ACTIVE' &&
-          obs.sourceWarehouseIdAtObservation === doc.warehouseId &&
-          obs.sourceLocationIdAtObservation === locationEntry.locationId;
+          isEpcLocationWithinStocktakeEntryScope(
+            dataset,
+            doc.warehouseId,
+            locationEntry,
+            obs.sourceWarehouseIdAtObservation,
+            obs.sourceLocationIdAtObservation
+          );
         const changedSinceObservation =
           hasObservationBaseline &&
           (live.warehouseId !== obs.sourceWarehouseIdAtObservation ||
@@ -726,7 +756,14 @@ export function revalidateLocationAnalysisAgainstCurrentDomain(
           obs.autoFixAppliedKind &&
           live.lifecycleState === ProductEpcLifecycleState.ACTIVE &&
           live.warehouseId === doc.warehouseId &&
-          live.locationId === locationEntry.locationId
+          (isEpcLocationWithinStocktakeEntryScope(
+            dataset,
+            doc.warehouseId,
+            locationEntry,
+            live.warehouseId,
+            live.locationId
+          ) ||
+            resolveEntryScopeLevel(locationEntry) !== 'BIN')
         ) {
           // Phase 07 R2.0: Operational Auto-Fix was durably committed at Ghi nhận for this location.
           if (obs.autoFixAppliedKind === 'ACTIVE_WRONG_WAREHOUSE') {
@@ -765,7 +802,15 @@ export function revalidateLocationAnalysisAgainstCurrentDomain(
           summaryText = `Phát hiện EPC ${obs.epcCode} chưa gán vị trí — dự kiến gán vào ${locationEntry.binName}, chưa cập nhật tồn kho.`;
           obs.currentStateInconsistent = false;
           obs.currentStateWarning = null;
-        } else if (live.locationId === locationEntry.locationId) {
+        } else if (
+          isEpcLocationWithinStocktakeEntryScope(
+            dataset,
+            doc.warehouseId,
+            locationEntry,
+            live.warehouseId,
+            live.locationId
+          )
+        ) {
           // EPC was legitimately moved into this bin AFTER snapshot was captured
           intentType = StocktakeCorrectionIntentType.STALE_SNAPSHOT_REVIEW;
           excessCategoryByEpcId.set(epcId, 'STALE_AT_LOC');
@@ -825,12 +870,13 @@ export function revalidateLocationAnalysisAgainstCurrentDomain(
     if (emittedIntentEpcIds.has(missingId)) continue;
 
     const liveEpc = currentEpcById.get(missingId) ?? null;
+    const expectedSnapshotLoc = exp.locationIdAtSnapshot || null;
     const remainsActiveAtOldLocation =
       Boolean(liveEpc) &&
       liveEpc!.lifecycleState === 'ACTIVE' &&
       !liveEpc!.activeTransferId &&
       liveEpc!.warehouseId === exp.warehouseIdAtSnapshot &&
-      liveEpc!.locationId === exp.locationIdAtSnapshot;
+      (liveEpc!.locationId ?? null) === expectedSnapshotLoc;
 
     emittedIntentEpcIds.add(missingId);
 
@@ -1023,6 +1069,7 @@ export function analyzeLocationObservation(
     validateStocktakeObservation(dataset, code, {
       documentWarehouseId: doc.warehouseId,
       locationId: locationEntry.locationId,
+      locationEntry,
       expectedByEpcId,
       autoFixedByEpcId: options?.autoFixedByEpcId,
     })

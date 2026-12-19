@@ -8,6 +8,8 @@
  */
 
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   MODULE_REGISTRY,
   ModuleImplementationStatus,
@@ -21,6 +23,10 @@ import {
   PHASE_05A_BASELINE,
   verifyFoundationInvariants,
 } from '../docs/implementationStatus';
+import {
+  BatchTagReceiptState,
+  EpcBatchStatus,
+} from '../domain/models/epcBatch';
 import {
   DISPOSAL_REASON_OPTIONS,
   DisposalReasonCode,
@@ -46,6 +52,7 @@ import {
   TransferStatus,
 } from '../domain/models/transfer';
 import { TrackingMode } from '../domain/models/types';
+import { resolveInvalidEpcStatusMeta } from '../services/utils/invalidEpcStatusUtils';
 import {
   P7_BUSINESS_RULE_REGISTER,
   P7_FIGMA_SOURCE_META,
@@ -67,15 +74,19 @@ import {
 import {
   createDisposalDraftFromScan as rawCreateDisposalDraftFromScan,
   removeEpcFromDisposalDraft as rawRemoveEpcFromDisposalDraft,
+  removeRejectedEpcsFromDisposalDraft as rawRemoveRejectedEpcsFromDisposalDraft,
   updateDisposalDraftReason as rawUpdateDisposalDraftReason,
 } from '../modules/epc-disposal/services/disposalDraftService';
 import {
+  getDisposalLifecycleLabel,
   revalidateDraftDisposalDocument,
   validateDisposalScanBatch,
   validateEpcForDisposal,
 } from '../modules/epc-disposal/services/disposalEpcValidator';
 import {
+  buildP7ContinuousScanProfiles,
   buildP7ScanScenarios,
+  P7ContinuousScanStream,
   P7ScanScenarioId,
 } from '../modules/epc-disposal/services/disposalFixtureProvider';
 import { evaluateDisposalNavigationGuard } from '../modules/epc-disposal/services/disposalNavigationGuard';
@@ -83,6 +94,8 @@ import {
   filterDisposalDocuments,
   formatDisposalTimestamp,
   groupDisposalLinesBySku,
+  groupRejectedDisposalEpcsBySku,
+  UNKNOWN_INVALID_SKU_KEY,
 } from '../modules/epc-disposal/services/disposalSelectors';
 import { evaluateRadarEligibility } from '../modules/epc-radar/services/radarEligibilityPolicy';
 import { DISCREPANCY_SUBMENU_ITEMS } from '../modules/foundation/menuRegistry';
@@ -784,6 +797,26 @@ runTest(
     assert.equal(reval.totalActiveDeductions, 2);
     assert.equal(reval.totalLostZeroDeductions, 2);
     assert.equal(reval.affectedForeignWarehouses.length, 0);
+
+    // Completion is blocked while invalid foreignB remains in rejectedScannedEpcs (User Req 1)
+    assert.equal(draft.rejectedScannedEpcs?.length, 1);
+    const blockedWithInvalid = completeDisposalDocument(repo, {
+      disposalId: draft.id,
+      activeWarehouseId: 'WH-A',
+      reviewedStateSignature: reval.stateSignature,
+    });
+    assert.equal(blockedWithInvalid.success, false);
+    assert.equal(blockedWithInvalid.errorCode, 'NOT_ELIGIBLE');
+
+    // Removing the invalid foreignB unlocks completion cleanly
+    const clearRejected = rawRemoveRejectedEpcsFromDisposalDraft(repo, {
+      disposalId: draft.id,
+      activeWarehouseId: 'WH-A',
+      epcCodes: [foreignB.epcCode],
+      actor: DEFAULT_DEMO_ACTOR,
+    });
+    assert.equal(clearRejected.success, true);
+    assert.equal(clearRejected.document?.rejectedScannedEpcs?.length, 0);
 
     const completed = completeDisposalDocument(repo, {
       disposalId: draft.id,
@@ -1984,6 +2017,544 @@ runTest(
     });
     assert.equal(okCommit.success, true);
     assert.equal(okCommit.document?.status, EpcDisposalStatus.COMPLETED);
+  }
+);
+
+// ============================================================================
+// P7 CONTINUOUS RAW SCANNING & POST-RECORD CLASSIFICATION TESTS
+// ============================================================================
+runTest(
+  'P7_CONTINUOUS_RAW_SCAN',
+  'P7-CONT-01_CONTINUOUS_STREAM_GENERATES_INDEFINITELY_UNTIL_STOPPED',
+  () => {
+    const { repo } = createSeededTestRepo();
+    const snap = repo.getSnapshot();
+    const beforeEpcsJson = JSON.stringify(snap.epcs);
+
+    const profiles = buildP7ContinuousScanProfiles(snap, 'WH-A');
+    assert.ok(profiles.length >= 3, 'Expected at least 3 continuous scan profiles');
+    const profile = profiles[0];
+    assert.ok(profile.seedCodes.length >= 10, 'Seed pool should include rich live dataset EPCs');
+
+    const stream = new P7ContinuousScanStream(
+      profile.seedCodes,
+      snap.epcs.map((e) => e.epcCode),
+      '777'
+    );
+
+    const seen = new Set<string>();
+    const emitted: string[] = [];
+    // Simulate 65 continuous ticks (well beyond finite dataset size)
+    for (let i = 0; i < 65; i += 1) {
+      const code = stream.nextCode(seen);
+      const norm = code.trim().toUpperCase();
+      assert.ok(norm.length > 0, 'Emitted EPC code must be non-empty');
+      assert.ok(!seen.has(norm), `Continuous stream emitted duplicate code ${code}`);
+      seen.add(norm);
+      emitted.push(code);
+    }
+
+    assert.equal(emitted.length, 65);
+    // Must contain both valid and invalid EPCs once classified AFTER Ghi nhận
+    const postRecordBatch = validateDisposalScanBatch(snap, emitted, 'WH-A');
+    assert.ok(postRecordBatch.validCount > 0, 'Expected valid EPCs in continuous stream');
+    assert.ok(postRecordBatch.invalidCount > 0, 'Expected invalid EPCs in continuous stream');
+    // Must NEVER mutate SharedDomainDataset.epcs
+    assert.equal(JSON.stringify(repo.getSnapshot().epcs), beforeEpcsJson);
+  }
+);
+
+runTest(
+  'P7_CONTINUOUS_RAW_SCAN',
+  'P7-CONT-02_POST_RECORD_CLASSIFICATION_PERSISTS_AND_DISMISSES_REJECTED_EPCS',
+  () => {
+    const { repo } = createSeededTestRepo();
+    const snap = repo.getSnapshot();
+    const activeWhA = snap.epcs.find(
+      (e) => e.lifecycleState === 'ACTIVE' && e.warehouseId === 'WH-A' && !e.activeTransferId
+    )!;
+    const soldEpc = snap.epcs.find((e) => e.lifecycleState === 'SOLD')!;
+
+    const draftRes = createDisposalDraftFromScan(repo, {
+      activeWarehouseId: 'WH-A',
+      rawScannedCodes: [activeWhA.epcCode, soldEpc.epcCode, 'EPC-RAW-777-0001'],
+      recordingRequestId: 'REQ-CONT-01',
+    });
+
+    assert.equal(draftRes.success, true);
+    assert.ok(draftRes.document);
+    assert.equal(draftRes.document.acceptedEpcLines.length, 1);
+    assert.equal(draftRes.document.rejectedScannedEpcs?.length, 2);
+
+    const dismissOne = rawRemoveRejectedEpcsFromDisposalDraft(repo, {
+      disposalId: draftRes.document.id,
+      activeWarehouseId: 'WH-A',
+      epcCodes: ['EPC-RAW-777-0001'],
+      actor: DEFAULT_DEMO_ACTOR,
+    });
+    assert.equal(dismissOne.success, true);
+    assert.equal(dismissOne.removedCount, 1);
+    assert.equal(dismissOne.document?.rejectedScannedEpcs?.length, 1);
+    assert.equal(dismissOne.document?.acceptedEpcLines.length, 1);
+  }
+);
+
+runTest(
+  'P7_CONTINUOUS_RAW_SCAN',
+  'P7-CONT-03_SCANNER_UI_STRICT_RAW_DISCIPLINE_AND_DETAIL_POST_RECORD_TABS',
+  () => {
+    const scannerSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/modules/epc-disposal/screens/DisposalScannerScreen.tsx'),
+      'utf8'
+    );
+    const detailSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/modules/epc-disposal/screens/DisposalDocumentDetailScreen.tsx'),
+      'utf8'
+    );
+
+    assert.ok(
+      scannerSrc.includes('P7ContinuousScanStream') &&
+        scannerSrc.includes('window.setInterval'),
+      'DisposalScannerScreen must use continuous interval generator'
+    );
+    assert.ok(
+      !scannerSrc.includes('validateDisposalScanBatch'),
+      'DisposalScannerScreen must NOT classify valid/invalid EPCs during raw scanning'
+    );
+    assert.ok(
+      !scannerSrc.includes('clearedInvalidBanner') &&
+        !scannerSrc.includes('batchValidation.validCount === 0'),
+      'DisposalScannerScreen must NOT leak invalid status or block Ghi nhận on validCount before recording'
+    );
+    assert.ok(
+      scannerSrc.includes('hideSkuMetadataLine'),
+      'DisposalScannerScreen must hide SKU metadata line during pure raw scanning'
+    );
+    assert.ok(
+      detailSrc.includes('Hợp lệ ({totalEpcCount})') &&
+        detailSrc.includes('Không hợp lệ ({rejectedScannedEpcs.length})'),
+      'DisposalDocumentDetailScreen must classify and display Hợp lệ and Không hợp lệ tabs after Ghi nhận'
+    );
+  }
+);
+
+// ============================================================================
+// P7 REFINEMENT TESTS (COMPLETION GUARD, INVALID SKU GROUPING, POPUP WORDING,
+// REASON GATE & LIFECYCLE COVERAGE)
+// ============================================================================
+runTest(
+  'P7_REFINEMENT',
+  'P7-REF-01_COMPLETION_DISABLED_UNTIL_ALL_INVALID_EPCS_REMOVED',
+  () => {
+    const { repo } = createSeededTestRepo();
+    const snap = repo.getSnapshot();
+    const activeWhA = snap.epcs.find(
+      (e) =>
+        e.lifecycleState === 'ACTIVE' &&
+        e.warehouseId === 'WH-A' &&
+        !e.activeTransferId
+    )!;
+    const soldEpc = snap.epcs.find((e) => e.lifecycleState === 'SOLD')!;
+    const foreignWhB = snap.epcs.find(
+      (e) =>
+        e.lifecycleState === 'ACTIVE' &&
+        e.warehouseId === 'WH-B' &&
+        !e.activeTransferId
+    )!;
+
+    const draft = createDisposalDraftFromScan(repo, {
+      activeWarehouseId: 'WH-A',
+      rawScannedCodes: [activeWhA.epcCode, soldEpc.epcCode, foreignWhB.epcCode],
+      reasonCode: DisposalReasonCode.DAMAGED,
+    }).document!;
+
+    assert.equal(draft.rejectedScannedEpcs?.length, 2);
+
+    const eligBlocked = evaluateDisposalCompletionEligibility(
+      repo.getSnapshot(),
+      draft,
+      'WH-A'
+    );
+    assert.equal(eligBlocked.allowed, false);
+    assert.ok(eligBlocked.reason?.includes('2 EPC không hợp lệ'));
+
+    // Removing only 1 invalid EPC still keeps completion disabled
+    const afterOneRemoved = rawRemoveRejectedEpcsFromDisposalDraft(repo, {
+      disposalId: draft.id,
+      activeWarehouseId: 'WH-A',
+      epcCodes: [soldEpc.epcCode],
+      actor: DEFAULT_DEMO_ACTOR,
+    }).document!;
+    assert.equal(afterOneRemoved.rejectedScannedEpcs?.length, 1);
+    const eligStillBlocked = evaluateDisposalCompletionEligibility(
+      repo.getSnapshot(),
+      afterOneRemoved,
+      'WH-A'
+    );
+    assert.equal(eligStillBlocked.allowed, false);
+
+    // Removing the last invalid EPC enables Hoàn thành
+    const afterAllRemoved = rawRemoveRejectedEpcsFromDisposalDraft(repo, {
+      disposalId: draft.id,
+      activeWarehouseId: 'WH-A',
+      epcCodes: [foreignWhB.epcCode],
+      actor: DEFAULT_DEMO_ACTOR,
+    }).document!;
+    assert.equal(afterAllRemoved.rejectedScannedEpcs?.length, 0);
+    const eligUnlocked = evaluateDisposalCompletionEligibility(
+      repo.getSnapshot(),
+      afterAllRemoved,
+      'WH-A'
+    );
+    assert.equal(eligUnlocked.allowed, true);
+  }
+);
+
+runTest(
+  'P7_REFINEMENT',
+  'P7-REF-02_INVALID_TAB_GROUPS_BY_SKU_WITH_BULK_DELETE_AND_DETAIL_DRILLDOWN',
+  () => {
+    const { repo } = createSeededTestRepo();
+    const snap = repo.getSnapshot();
+    const soldEpcs = snap.epcs.filter((e) => e.lifecycleState === 'SOLD');
+    const foreignWhB = snap.epcs.find(
+      (e) =>
+        e.lifecycleState === 'ACTIVE' &&
+        e.warehouseId === 'WH-B' &&
+        !e.activeTransferId
+    )!;
+
+    const batch = validateDisposalScanBatch(
+      snap,
+      [
+        ...soldEpcs.slice(0, 2).map((e) => e.epcCode),
+        foreignWhB.epcCode,
+        'EPC-UNKNOWN-7777',
+      ],
+      'WH-A'
+    );
+
+    const groups = groupRejectedDisposalEpcsBySku(batch.invalidItems);
+    assert.ok(groups.length >= 2, 'Expected grouped invalid SKU buckets');
+    const unknownBucket = groups.find(
+      (g) => g.skuKey === UNKNOWN_INVALID_SKU_KEY
+    );
+    assert.ok(unknownBucket, 'Unknown EPC should group into unidentified SKU bucket');
+    assert.equal(unknownBucket.skuCode, 'SKU chưa xác định');
+    assert.equal(unknownBucket.epcCount, 1);
+
+    const detailSrc = fs.readFileSync(
+      path.resolve(
+        process.cwd(),
+        'src/modules/epc-disposal/screens/DisposalDocumentDetailScreen.tsx'
+      ),
+      'utf8'
+    );
+    const epcDetailSrc = fs.readFileSync(
+      path.resolve(
+        process.cwd(),
+        'src/modules/epc-disposal/screens/DisposalEpcDetailScreen.tsx'
+      ),
+      'utf8'
+    );
+    assert.ok(
+      detailSrc.includes('groupRejectedDisposalEpcsBySku') &&
+        detailSrc.includes('handleOpenInvalidSkuDetail') &&
+        detailSrc.includes('BulkInvalidEpcRemovalDialog'),
+      'DisposalDocumentDetailScreen must group invalid EPCs by SKU with bulk invalid EPC deletion & drill-down'
+    );
+    assert.ok(
+      epcDetailSrc.includes("selectedSkuMode === 'INVALID'") &&
+        epcDetailSrc.includes('removeRejectedEpcsFromActiveDraft'),
+      'DisposalEpcDetailScreen must support INVALID SKU drill-down with single & bulk EPC deletion'
+    );
+  }
+);
+
+runTest(
+  'P7_REFINEMENT',
+  'P7-REF-03_RAW_SCAN_RECORDING_POPUP_WORDING_AND_CREATE_REASON_GATE',
+  () => {
+    const dialogSrc = fs.readFileSync(
+      path.resolve(
+        process.cwd(),
+        'src/modules/epc-disposal/components/ValidOnlyRecordingDialog.tsx'
+      ),
+      'utf8'
+    );
+    const createSrc = fs.readFileSync(
+      path.resolve(
+        process.cwd(),
+        'src/modules/epc-disposal/screens/DisposalCreateScreen.tsx'
+      ),
+      'utf8'
+    );
+
+    assert.ok(
+      !dialogSrc.includes('Hệ thống chỉ ghi nhận các EPC hợp lệ'),
+      'Raw scanning confirmation popup must NOT state "Hệ thống chỉ ghi nhận các EPC hợp lệ"'
+    );
+    assert.ok(
+      dialogSrc.includes('Ghi nhận EPC đã quét?') &&
+        dialogSrc.includes('bg-[#155DFC]'),
+      'Raw scanning confirmation popup must use neutral raw-scan title and HMK Primary Blue CTA'
+    );
+
+    assert.ok(
+      createSrc.includes('isValidDisposalReasonSelection') &&
+        createSrc.includes('disabled={!canStartScan}'),
+      'DisposalCreateScreen must disable Quét EPC until a valid Lý do is selected'
+    );
+  }
+);
+
+runTest(
+  'P7_REFINEMENT',
+  'P7-REF-04_SUPPLIER_BATCH_AND_LIFECYCLE_INVALID_RULES_ALIGNMENT',
+  () => {
+    const { repo } = createSeededTestRepo();
+    repo.commitDomainUpdateWithResult((working) => {
+      const rfidSku = working.skus.find((s) => s.trackingMode === TrackingMode.RFID)!;
+      working.epcs.push(
+        {
+          id: 'EPC-REF-RETURNED',
+          epcCode: 'EPC-RET-001',
+          skuId: rfidSku.id,
+          warehouseId: 'WH-A',
+          locationId: null,
+          lifecycleState: 'RETURNED',
+        },
+        {
+          id: 'EPC-REF-LOST-WHB',
+          epcCode: 'EPC-LOST-WHB-001',
+          skuId: rfidSku.id,
+          warehouseId: null,
+          locationId: null,
+          lifecycleState: 'LOST',
+          lastKnownSourceWarehouseId: 'WH-B',
+        }
+      );
+
+      working.epcBatches.push(
+        {
+          id: 'BATCH-REF-SENT',
+          documentCode: 'LO-REF-SENT',
+          documentType: 'EPC_BATCH',
+          warehouseId: 'WH-A',
+          status: EpcBatchStatus.SENT_TO_SUPPLIER,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          supplierId: 'SUP-1',
+          supplierCode: 'NCC-01',
+          supplierName: 'NCC Test',
+          receivedDate: null,
+          reconciliationStartedAt: null,
+          expectedEpcMemberships: [
+            {
+              tagId: 'TAG-SENT-1',
+              canonicalEpcCode: 'EPC-BATCH-SENT-001',
+              batchId: 'BATCH-REF-SENT',
+              receiptState: BatchTagReceiptState.CREATED,
+              originalReceiptState: BatchTagReceiptState.CREATED,
+              createdAt: new Date().toISOString(),
+              confirmedAt: null,
+              confirmedSessionId: null,
+              previousStateBeforeConfirmation: null,
+              cancelledByCompletionId: null,
+            },
+          ],
+          recordedValidResults: [],
+          recordedInvalidResults: [],
+          recordedSessionEvidence: [],
+          completionHistory: [],
+          completedAt: null,
+          finalCompletionEvidence: null,
+        } as any,
+        {
+          id: 'BATCH-REF-REC',
+          documentCode: 'LO-REF-REC',
+          documentType: 'EPC_BATCH',
+          warehouseId: 'WH-A',
+          status: EpcBatchStatus.RECONCILING,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          supplierId: 'SUP-1',
+          supplierCode: 'NCC-01',
+          supplierName: 'NCC Test',
+          receivedDate: null,
+          reconciliationStartedAt: new Date().toISOString(),
+          expectedEpcMemberships: [
+            {
+              tagId: 'TAG-CREATED-1',
+              canonicalEpcCode: 'EPC-BATCH-CREATED-001',
+              batchId: 'BATCH-REF-REC',
+              receiptState: BatchTagReceiptState.CREATED,
+              originalReceiptState: BatchTagReceiptState.CREATED,
+              createdAt: new Date().toISOString(),
+              confirmedAt: null,
+              confirmedSessionId: null,
+              previousStateBeforeConfirmation: null,
+              cancelledByCompletionId: null,
+            },
+            {
+              tagId: 'TAG-CXL-1',
+              canonicalEpcCode: 'EPC-BATCH-CXL-001',
+              batchId: 'BATCH-REF-REC',
+              receiptState: BatchTagReceiptState.CANCELLED_BY_BATCH,
+              originalReceiptState: BatchTagReceiptState.CREATED,
+              createdAt: new Date().toISOString(),
+              confirmedAt: null,
+              confirmedSessionId: null,
+              previousStateBeforeConfirmation: null,
+              cancelledByCompletionId: 'CMP-1',
+            },
+            {
+              tagId: 'TAG-CONF-1',
+              canonicalEpcCode: 'EPC-BATCH-CONF-001',
+              batchId: 'BATCH-REF-REC',
+              receiptState: BatchTagReceiptState.RECEIPT_CONFIRMED,
+              originalReceiptState: BatchTagReceiptState.CREATED,
+              createdAt: new Date().toISOString(),
+              confirmedAt: new Date().toISOString(),
+              confirmedSessionId: 'SES-1',
+              previousStateBeforeConfirmation: BatchTagReceiptState.CREATED,
+              cancelledByCompletionId: null,
+            },
+          ],
+          recordedValidResults: [],
+          recordedInvalidResults: [],
+          recordedSessionEvidence: [],
+          completionHistory: [],
+          completedAt: null,
+          finalCompletionEvidence: null,
+        } as any
+      );
+      return working;
+    });
+
+    const snap = repo.getSnapshot();
+
+    assert.equal(getDisposalLifecycleLabel('CANCELLED_OPERATIONAL'), 'Hủy (Tác nghiệp)');
+    assert.equal(getDisposalLifecycleLabel('RETURNED'), 'Đã trả hàng');
+    assert.equal(getDisposalLifecycleLabel('CREATED'), 'Đã tạo');
+    assert.equal(getDisposalLifecycleLabel('CANCELLED_BY_BATCH'), 'Hủy (Lô)');
+    assert.equal(getDisposalLifecycleLabel('RECEIPT_CONFIRMED'), 'Xác nhận nhận');
+    assert.equal(getDisposalLifecycleLabel('SENT_TO_SUPPLIER'), 'Gửi NCC');
+
+    const retRes = validateEpcForDisposal(snap, 'EPC-RET-001', 'WH-A');
+    assert.equal(retRes.isValid, false);
+    assert.ok(retRes.validationReason?.includes('Đã trả hàng'));
+
+    const foreignLostRes = validateEpcForDisposal(snap, 'EPC-LOST-WHB-001', 'WH-A');
+    assert.equal(foreignLostRes.isValid, false);
+    assert.equal(
+      foreignLostRes.validationOutcome,
+      P7EpcValidationOutcome.INVALID_FOREIGN_WAREHOUSE
+    );
+
+    const sentRes = validateEpcForDisposal(snap, 'EPC-BATCH-SENT-001', 'WH-A');
+    assert.equal(sentRes.isValid, false);
+    assert.equal(sentRes.observedLifecycle, 'SENT_TO_SUPPLIER');
+    assert.ok(sentRes.validationReason?.includes('Gửi NCC'));
+
+    const createdRes = validateEpcForDisposal(snap, 'EPC-BATCH-CREATED-001', 'WH-A');
+    assert.equal(createdRes.isValid, false);
+    assert.equal(createdRes.observedLifecycle, 'CREATED');
+    assert.ok(createdRes.validationReason?.includes('Đã tạo'));
+
+    const cxlBatchRes = validateEpcForDisposal(snap, 'EPC-BATCH-CXL-001', 'WH-A');
+    assert.equal(cxlBatchRes.isValid, false);
+    assert.equal(cxlBatchRes.observedLifecycle, 'CANCELLED_BY_BATCH');
+    assert.ok(cxlBatchRes.validationReason?.includes('Hủy (Lô)'));
+
+    const confRes = validateEpcForDisposal(snap, 'EPC-BATCH-CONF-001', 'WH-A');
+    assert.equal(confRes.isValid, false);
+    assert.equal(confRes.observedLifecycle, 'RECEIPT_CONFIRMED');
+    assert.ok(confRes.validationReason?.includes('Xác nhận nhận'));
+  }
+);
+
+runTest(
+  'P7_REFINEMENT',
+  'P7-REF-05_INVALID_TAB_WORDING_AND_CROSS_MODULE_STATUS_PLUS_REASON_STANDARD',
+  () => {
+    const detailSrc = fs.readFileSync(
+      path.resolve(
+        process.cwd(),
+        'src/modules/epc-disposal/screens/DisposalDocumentDetailScreen.tsx'
+      ),
+      'utf8'
+    );
+    const epcDetailSrc = fs.readFileSync(
+      path.resolve(
+        process.cwd(),
+        'src/modules/epc-disposal/screens/DisposalEpcDetailScreen.tsx'
+      ),
+      'utf8'
+    );
+
+    // #1: Hide "Xem chi tiết" text on Invalid SKU cards in P7
+    assert.ok(
+      !detailSrc.includes('Xem chi tiết'),
+      'DisposalDocumentDetailScreen must hide "Xem chi tiết" text on Invalid SKU cards'
+    );
+
+    // #2: Wording "X EPC không hợp lệ" -> "X EPC lỗi" on Invalid SKU cards in P7
+    assert.ok(
+      detailSrc.includes('{group.epcCount} EPC lỗi') &&
+        !detailSrc.includes('{group.epcCount} EPC không hợp lệ'),
+      'DisposalDocumentDetailScreen Invalid SKU cards must display "{group.epcCount} EPC lỗi"'
+    );
+
+    // #3: Wording "X EPC không hợp lệ" -> "X EPC lỗi" on Invalid SKU summary card in P7 EPC Detail
+    assert.ok(
+      epcDetailSrc.includes('{invalidSkuGroup.epcCount} EPC lỗi') &&
+        !epcDetailSrc.includes('{invalidSkuGroup.epcCount} EPC không hợp lệ'),
+      'DisposalEpcDetailScreen Invalid SKU summary card must display "{invalidSkuGroup.epcCount} EPC lỗi"'
+    );
+
+    // #3.1: Shared status + context resolver covers Product EPC, Supplier Batch EPC, and Unknown EPC
+    const { repo } = createSeededTestRepo();
+    const snap = repo.getSnapshot();
+    const foreignActive = snap.epcs.find(
+      (e) => e.lifecycleState === 'ACTIVE' && e.warehouseId === 'WH-B'
+    )!;
+    const soldEpc = snap.epcs.find((e) => e.lifecycleState === 'SOLD')!;
+
+    const metaForeign = resolveInvalidEpcStatusMeta(snap, foreignActive.epcCode);
+    assert.equal(metaForeign.statusLabel, 'Active');
+    assert.equal(metaForeign.contextLabel, 'Kho B');
+
+    const metaSold = resolveInvalidEpcStatusMeta(snap, soldEpc.epcCode);
+    assert.equal(metaSold.statusLabel, 'Đã bán');
+    assert.ok(metaSold.contextLabel);
+
+    const metaUnknown = resolveInvalidEpcStatusMeta(
+      snap,
+      'EPC-TOTALLY-UNREGISTERED-999'
+    );
+    assert.equal(metaUnknown.statusLabel, 'Không tồn tại');
+    assert.equal(metaUnknown.contextLabel, null);
+
+    // #3.1: Static verification across all applicable Invalid EPC surfaces (P1, P2, P3, P5, P7, P8/P9, P10)
+    const crossModuleInvalidSurfaces = [
+      'src/modules/transfer-out/screens/TransferEpcDetailScreen.tsx',
+      'src/modules/transfer-in/screens/ReceivingEpcDetailScreen.tsx',
+      'src/modules/location-transfer/screens/LocationEpcDetailScreen.tsx',
+      'src/modules/stocktake/screens/StocktakeEpcDetailScreen.tsx',
+      'src/modules/epc-disposal/screens/DisposalEpcDetailScreen.tsx',
+      'src/modules/epc-batch/components/EpcBatchTagCard.tsx',
+      'src/modules/epc-batch/screens/EpcBatchDetailScreen.tsx',
+      'src/modules/packing-receiving/screens/ReceivingEpcDetailScreen.tsx',
+    ];
+    for (const relPath of crossModuleInvalidSurfaces) {
+      const src = fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf8');
+      assert.ok(
+        src.includes('InvalidEpcStatusContextRow') ||
+          src.includes('resolveInvalidEpcStatusMeta'),
+        `${relPath} must wire current EPC status + context display alongside rejection reason`
+      );
+    }
   }
 );
 

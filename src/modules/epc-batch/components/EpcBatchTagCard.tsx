@@ -1,10 +1,11 @@
-import { CheckCircle2, Lock, Trash2 } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Lock, Trash2 } from 'lucide-react';
 import React from 'react';
 import {
   EpcCopyButton,
   EpcSelectionCheckbox,
   EpcSequenceBadge,
 } from '../../../components/shared/EpcListStandardControls';
+import { InvalidEpcStatusContextRow } from '../../../components/shared/InvalidEpcStatusContextRow';
 import {
   BatchTagReceiptState,
   formatReceiptTransitionLabel,
@@ -41,11 +42,14 @@ export type EpcBatchTagCardProps =
       selectionDisabled?: boolean;
       lockedReason?: string;
       onToggleSelect?: () => void;
+      onDelete?: () => void;
     })
   | (EpcBatchCardCommonUxProps & {
       variant: 'INVALID_SCANNING';
       epcCode: string;
       reason: string;
+      currentStatusLabel?: string;
+      currentContextLabel?: string | null;
       selectable?: boolean;
       selected?: boolean;
       onToggleSelect?: () => void;
@@ -55,6 +59,8 @@ export type EpcBatchTagCardProps =
       variant: 'INVALID_RECORDED';
       epcCode: string;
       reason: string;
+      currentStatusLabel?: string;
+      currentContextLabel?: string | null;
       selectable?: boolean;
       selected?: boolean;
       onToggleSelect?: () => void;
@@ -91,9 +97,6 @@ export const EpcBatchTagCard: React.FC<EpcBatchTagCardProps> = (props) => {
           </p>
         </div>
         <div className="flex items-center gap-[4px] shrink-0">
-          <span className="inline-flex items-center px-[8px] py-[4px] rounded-[6px] bg-[#F3F4F6] text-[#364153] text-[11px] font-semibold whitespace-nowrap">
-            Chưa quét
-          </span>
           <EpcCopyButton
             epcCode={props.epcCode}
             onCopied={props.onCopyFeedback}
@@ -156,9 +159,6 @@ export const EpcBatchTagCard: React.FC<EpcBatchTagCardProps> = (props) => {
           </div>
         </div>
         <div className="flex items-center gap-[4px] shrink-0">
-          <span className="inline-flex items-center px-[8px] py-[4px] rounded-[6px] bg-[#DCFCE7] text-[#008236] text-[11px] font-semibold whitespace-nowrap">
-            Hợp lệ
-          </span>
           <EpcCopyButton
             epcCode={props.epcCode}
             onCopied={props.onCopyFeedback}
@@ -221,13 +221,20 @@ export const EpcBatchTagCard: React.FC<EpcBatchTagCardProps> = (props) => {
           </div>
         </div>
         <div className="flex items-center gap-[4px] shrink-0">
-          <span className="inline-flex items-center px-[8px] py-[4px] rounded-[6px] bg-[#DCFCE7] text-[#008236] text-[11px] font-semibold whitespace-nowrap">
-            Hợp lệ
-          </span>
           <EpcCopyButton
             epcCode={props.epcCode}
             onCopied={props.onCopyFeedback}
           />
+          {!isLocked && props.onDelete && (
+            <button
+              type="button"
+              onClick={props.onDelete}
+              aria-label={`Hủy xác nhận EPC hợp lệ ${props.epcCode}`}
+              className="w-[36px] h-[36px] rounded-[8px] flex items-center justify-center text-[#D4183D] hover:bg-[#FEF2F2] active:bg-[#FFE2E2] transition-colors cursor-pointer"
+            >
+              <Trash2 size={16} aria-hidden="true" />
+            </button>
+          )}
         </div>
       </div>
     );
@@ -262,15 +269,23 @@ export const EpcBatchTagCard: React.FC<EpcBatchTagCardProps> = (props) => {
                 {props.epcCode}
               </p>
             </div>
-            <p className="mt-[2px] text-[12px] text-[#C10007] break-words">
-              Lý do: {props.reason}
+            {props.currentStatusLabel && (
+              <InvalidEpcStatusContextRow
+                statusLabel={props.currentStatusLabel}
+                contextLabel={props.currentContextLabel}
+              />
+            )}
+            <p className="mt-[6px] text-[12px] font-medium text-[#C10007] flex items-start gap-[4px] break-words">
+              <AlertTriangle
+                size={14}
+                className="shrink-0 mt-[1px]"
+                aria-hidden="true"
+              />
+              <span>Lý do: {props.reason}</span>
             </p>
           </div>
         </div>
         <div className="flex items-center gap-[4px] shrink-0">
-          <span className="inline-flex items-center px-[8px] py-[4px] rounded-[6px] bg-[#D4183D] text-white text-[11px] font-semibold whitespace-nowrap">
-            Lỗi
-          </span>
           <EpcCopyButton
             epcCode={props.epcCode}
             onCopied={props.onCopyFeedback}
@@ -319,15 +334,23 @@ export const EpcBatchTagCard: React.FC<EpcBatchTagCardProps> = (props) => {
                 {props.epcCode}
               </p>
             </div>
-            <p className="mt-[2px] text-[12px] text-[#C10007] break-words">
-              Lý do: {props.reason}
+            {props.currentStatusLabel && (
+              <InvalidEpcStatusContextRow
+                statusLabel={props.currentStatusLabel}
+                contextLabel={props.currentContextLabel}
+              />
+            )}
+            <p className="mt-[6px] text-[12px] font-medium text-[#C10007] flex items-start gap-[4px] break-words">
+              <AlertTriangle
+                size={14}
+                className="shrink-0 mt-[1px]"
+                aria-hidden="true"
+              />
+              <span>Lý do: {props.reason}</span>
             </p>
           </div>
         </div>
         <div className="flex items-center gap-[4px] shrink-0">
-          <span className="inline-flex items-center px-[8px] py-[4px] rounded-[6px] bg-[#D4183D] text-white text-[11px] font-semibold whitespace-nowrap">
-            Lỗi
-          </span>
           <EpcCopyButton
             epcCode={props.epcCode}
             onCopied={props.onCopyFeedback}
@@ -367,9 +390,6 @@ export const EpcBatchTagCard: React.FC<EpcBatchTagCardProps> = (props) => {
         </div>
       </div>
       <div className="flex items-center gap-[4px] shrink-0">
-        <span className="inline-flex items-center px-[8px] py-[4px] rounded-[6px] bg-[#DCFCE7] text-[#008236] text-[11px] font-semibold whitespace-nowrap">
-          Hợp lệ
-        </span>
         <EpcCopyButton
           epcCode={props.epcCode}
           onCopied={props.onCopyFeedback}

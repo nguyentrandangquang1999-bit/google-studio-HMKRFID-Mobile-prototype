@@ -403,6 +403,67 @@ export const PHASE_07_R2_6_BASELINE: PhaseBaselineDefinition =
   );
 
 /**
+ * Authoritative Current Baseline: PHASE_07_R2_7 (HMK RFID Mobile App v2.0.7).
+ * Builds directly on Phase 07 R2.6 (v2.0.6) with strictly bounded global scanning refinements:
+ * - GÓP Ý #9.1: Unified Raw Scanning List (HUMAN_BA_GLOBAL_RAW_SCANNING_UI_V1.0) across all 8 applicable
+ *   scanning screens (P1, P2, P3, P5, P7, P8/P9 RFID, P8/P9 QR, P10), modeled after P3 LocationRfidScannerScreen,
+ *   while preserving canonical Result Tabs on all Stage B post-scan Result/Detail/Summary screens.
+ * - GÓP Ý #9.2: Single & Bulk EPC Removal During Scanning (HUMAN_BA_SCANNER_SINGLE_BULK_REMOVAL_V1.0)
+ *   with mandatory confirmation dialogs, active-scan auto-pause, session-level removed EPC suppression +
+ *   deliberate re-scan, P8/P9 atomic real-time revocation safeguards, and Draft Recovery suppression alignment.
+ * Preserves 100% of FRS rules, R2.0–R2.6 safeguards, Notice 1626:14, zero <footer>, and P6 DISABLED_CANCELLED.
+ * Runtime browser verification status: NOT_RUN.
+ */
+export const PHASE_07_R2_7_BASELINE: PhaseBaselineDefinition =
+  createPhaseBaseline(
+    'PHASE_07_R2_7',
+    'Phase 07 R2.7 — Global Raw Scanning UI Standardization & Single/Bulk EPC Removal During Scanning — v2.0.7',
+    {
+      P1: ModuleImplementationStatus.IMPLEMENTED,
+      P2: ModuleImplementationStatus.IMPLEMENTED,
+      P3: ModuleImplementationStatus.IMPLEMENTED,
+      P4: ModuleImplementationStatus.IMPLEMENTED,
+      P5: ModuleImplementationStatus.IMPLEMENTED,
+      P7: ModuleImplementationStatus.IMPLEMENTED,
+      P8: ModuleImplementationStatus.IMPLEMENTED,
+      P9: ModuleImplementationStatus.IMPLEMENTED,
+      P10: ModuleImplementationStatus.IMPLEMENTED,
+    }
+  );
+
+/**
+ * Authoritative Current Baseline: PHASE_07_R2_7_1 (HMK RFID Mobile App v2.0.8).
+ * Targeted UI/UX Micro-Patch on Phase 07 R2.7 (v2.0.7):
+ * - FINDING 01: Full-Height Raw EPC List across all 8 applicable Scanning Screens (removes hardcoded
+ *   max-h-[380px] nested scroll container, legacy sticky-footer pb-[106..152px] padding, and 72px bottom
+ *   spacers; applies flex-1 flex-col min-h-0 + min-h-[100dvh] with internal FAB scroll clearance).
+ * - FINDING 02: Pure Raw EPC Row Presentation during Scanning (only Checkbox, neutral Sequence Number,
+ *   raw EPC Code, SKU Code or "SKU chưa xác định", Copy icon, and Trash/on-tap Lock icon; removes all
+ *   validation badges, error reasons, lifecycle subtitles, colored sequence numbers, validation-specific
+ *   scanner filters, and valid/invalid scanner captions while preserving 100% of underlying business
+ *   validation, P8/P9 real-time confirmation & revocation, P10 blocking invalid guard + contextual blocker
+ *   dialog compliant with Notice 1626:14, and Stage B Result Screens).
+ * Preserves 100% of FRS rules, R2.0–R2.7 safeguards, Notice 1626:14, zero <footer>, and P6 DISABLED_CANCELLED.
+ * Runtime browser verification status: NOT_RUN.
+ */
+export const PHASE_07_R2_7_1_BASELINE: PhaseBaselineDefinition =
+  createPhaseBaseline(
+    'PHASE_07_R2_7_1',
+    'Phase 07 R2.7.1 — Global Scanning UI Micro-Patch (Full-Height Raw List & Pure Raw EPC Rows) — v2.0.8',
+    {
+      P1: ModuleImplementationStatus.IMPLEMENTED,
+      P2: ModuleImplementationStatus.IMPLEMENTED,
+      P3: ModuleImplementationStatus.IMPLEMENTED,
+      P4: ModuleImplementationStatus.IMPLEMENTED,
+      P5: ModuleImplementationStatus.IMPLEMENTED,
+      P7: ModuleImplementationStatus.IMPLEMENTED,
+      P8: ModuleImplementationStatus.IMPLEMENTED,
+      P9: ModuleImplementationStatus.IMPLEMENTED,
+      P10: ModuleImplementationStatus.IMPLEMENTED,
+    }
+  );
+
+/**
  * A. Permanent Foundation Invariants (Finding F06).
  * Must remain true across Phase 01 and all future incremental phases (P1–P10).
  * Uses isolated in-memory test instances so actual user persisted data is never mutated.

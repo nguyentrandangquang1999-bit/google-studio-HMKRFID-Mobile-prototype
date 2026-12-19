@@ -34,8 +34,9 @@ export const PackingListStatusBadge: React.FC<{
 
 export const SupplierReceivingStatusBadge: React.FC<{
   status: SupplierReceivingStatus;
-}> = ({ status }) => {
-  const label = getSupplierReceivingStatusLabel(status);
+  labelOverride?: string;
+}> = ({ status, labelOverride }) => {
+  const label = labelOverride ?? getSupplierReceivingStatusLabel(status);
   const styleClass =
     status === SupplierReceivingStatus.COMPLETED
       ? 'bg-[#DCFCE7] text-[#008236] border-[#B9F8CF]'

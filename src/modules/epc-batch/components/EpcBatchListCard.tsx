@@ -22,9 +22,16 @@ export const EpcBatchListCard: React.FC<EpcBatchListCardProps> = ({
   onSelect,
 }) => {
   const counters = calculateBatchPersistedCounters(batch);
-  const displayDate = batch.receivedDate
-    ? formatBatchDisplayDate(batch.receivedDate)
-    : formatBatchDisplayDate(batch.createdAt);
+  const supplierDisplay =
+    batch.supplierName?.trim() || batch.supplierCode?.trim() || '—';
+  const createdDateDisplay = formatBatchDisplayDate(batch.createdAt);
+
+  const confirmedValueClass =
+    batch.status === EpcBatchStatus.COMPLETED
+      ? 'font-semibold text-[#008236]'
+      : batch.status === EpcBatchStatus.RECONCILING
+        ? 'font-semibold text-[#155DFC]'
+        : 'font-semibold text-[#101828]';
 
   return (
     <button
@@ -46,47 +53,32 @@ export const EpcBatchListCard: React.FC<EpcBatchListCardProps> = ({
         </span>
       </div>
 
-      {/* Row 2: Supplier & Date metadata */}
-      <p className="mt-[6px] text-[13px] text-[#4A5565] truncate tabular-nums">
-        NCC: {batch.supplierCode} • Ngày: {displayDate}
+      {/* Row 2: Supplier full-width independent line (no truncation) */}
+      <p className="mt-[8px] text-[13px] leading-[18px] text-[#4A5565] break-words [overflow-wrap:anywhere]">
+        <span className="text-[#6A7282]">NCC:</span>{' '}
+        <span className="font-medium text-[#101828]">{supplierDisplay}</span>
       </p>
 
-      {/* Row 3+: Status-specific quantitative summary */}
-      <div className="mt-[12px] pt-[10px] border-t border-[#F3F4F6] text-[13px] tabular-nums">
-        {batch.status === EpcBatchStatus.SENT_TO_SUPPLIER && (
-          <div className="flex items-center justify-between gap-[8px]">
-            <span className="text-[#6A7282]">Dự kiến:</span>
-            <span className="font-semibold text-[#101828]">
-              {counters.expectedCount} EPC
-            </span>
-          </div>
-        )}
+      {/* Row 3: Created Date independent line */}
+      <p className="mt-[4px] text-[13px] leading-[18px] text-[#4A5565] tabular-nums">
+        <span className="text-[#6A7282]">Ngày tạo:</span>{' '}
+        <span className="font-medium text-[#364153]">{createdDateDisplay}</span>
+      </p>
 
-        {batch.status === EpcBatchStatus.RECONCILING && (
-          <div className="flex items-center justify-between gap-[8px]">
-            <span className="text-[#6A7282]">Đã xác nhận/Dự kiến:</span>
-            <span className="font-bold text-[#155DFC]">
-              {counters.confirmedCount} / {counters.expectedCount}
-            </span>
-          </div>
-        )}
-
-        {batch.status === EpcBatchStatus.COMPLETED && (
-          <div className="space-y-[4px]">
-            <div className="flex items-center justify-between gap-[8px]">
-              <span className="text-[#6A7282]">Đã xác nhận:</span>
-              <span className="font-semibold text-[#008236]">
-                {counters.confirmedCount} EPC
-              </span>
-            </div>
-            <div className="flex items-center justify-between gap-[8px]">
-              <span className="text-[#6A7282]">Dự kiến:</span>
-              <span className="font-semibold text-[#101828]">
-                {counters.expectedCount} EPC
-              </span>
-            </div>
-          </div>
-        )}
+      {/* Row 4+: Unified two-row quantitative summary across all batch statuses */}
+      <div className="mt-[12px] pt-[10px] border-t border-[#F3F4F6] space-y-[4px] text-[13px] tabular-nums">
+        <div className="flex items-center justify-between gap-[8px]">
+          <span className="text-[#6A7282]">Đã xác nhận:</span>
+          <span className={confirmedValueClass}>
+            {counters.confirmedCount} EPC
+          </span>
+        </div>
+        <div className="flex items-center justify-between gap-[8px]">
+          <span className="text-[#6A7282]">Dự kiến:</span>
+          <span className="font-semibold text-[#101828]">
+            {counters.expectedCount} EPC
+          </span>
+        </div>
       </div>
     </button>
   );

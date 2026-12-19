@@ -1,5 +1,9 @@
-import { Info } from 'lucide-react';
+import { ChevronRight, Info } from 'lucide-react';
 import React from 'react';
+import {
+  EpcSelectionCheckbox,
+  EpcSequenceBadge,
+} from '../../../components/shared/EpcListStandardControls';
 import { StocktakeSkuAnalysisGroup } from '../../../domain/models/stocktake';
 
 interface StocktakeGroupedSkuCardProps {
@@ -10,6 +14,10 @@ interface StocktakeGroupedSkuCardProps {
    */
   variant: 'SCAN_RESULT' | 'SUMMARY';
   onSelect: (group: StocktakeSkuAnalysisGroup) => void;
+  sequenceLabel?: string;
+  selectable?: boolean;
+  selected?: boolean;
+  onToggleSelect?: () => void;
 }
 
 /**
@@ -20,6 +28,10 @@ export const StocktakeGroupedSkuCard: React.FC<StocktakeGroupedSkuCardProps> = (
   group,
   variant,
   onSelect,
+  sequenceLabel,
+  selectable = false,
+  selected = false,
+  onToggleSelect,
 }) => {
   const expectedCount = group.expectedEpcs.length;
   const validCount = group.validObservedEpcs.length;
@@ -79,28 +91,48 @@ export const StocktakeGroupedSkuCard: React.FC<StocktakeGroupedSkuCardProps> = (
     group.unassignedLocationExcessCount > 0 ||
     group.foundLostExcessCount > 0;
 
-  return (
-    <button
-      type="button"
-      onClick={() => onSelect(group)}
-      data-source-node-id={sourceNodeId}
-      className={`w-full text-left rounded-[16px] border p-[16px] transition-colors cursor-pointer hover:brightness-[0.99] active:brightness-[0.97] ${cardClasses}`}
-    >
-      {/* Top Row: SKU Code + Semantic Badge */}
+  const sequenceTone =
+    group.discrepancyKind === 'INVALID'
+      ? 'danger'
+      : group.discrepancyKind === 'UNSCANNED'
+        ? 'neutral'
+        : 'success';
+
+  const cardInner = (
+    <>
+      {/* Top Row: STT + SKU Code + Semantic Badge + Upper-Right Arrow */}
       <div className="flex items-start justify-between gap-[10px]">
         <div className="min-w-0">
-          <p className="text-[16px] font-semibold leading-[22px] text-[#171717] truncate">
-            {group.skuCode}
-          </p>
+          <div className="flex items-center gap-[6px] min-w-0">
+            {sequenceLabel && (
+              <EpcSequenceBadge
+                sequenceLabel={sequenceLabel}
+                tone={sequenceTone}
+              />
+            )}
+            <p className="text-[16px] font-semibold leading-[22px] text-[#171717] truncate min-w-0">
+              {group.skuCode}
+            </p>
+          </div>
           <p className="mt-[2px] text-[13px] leading-[18px] text-[#525252] truncate">
             {group.productName}
           </p>
         </div>
-        <span
-          className={`shrink-0 inline-flex items-center px-[10px] py-[4px] rounded-[8px] text-[12px] font-semibold whitespace-nowrap ${badgeClasses}`}
-        >
-          {badgeLabel}
-        </span>
+        <div className="flex items-center gap-[6px] shrink-0 mt-[1px]">
+          {!(selectable && group.discrepancyKind === 'INVALID') && (
+            <span
+              className={`shrink-0 inline-flex items-center px-[10px] py-[4px] rounded-[8px] text-[12px] font-semibold whitespace-nowrap ${badgeClasses}`}
+            >
+              {badgeLabel}
+            </span>
+          )}
+          <ChevronRight
+            size={18}
+            data-sku-card-chevron="upper-right"
+            className="text-[#99A1AF] shrink-0"
+            aria-hidden="true"
+          />
+        </div>
       </div>
 
       {/* Quantity Rows */}
@@ -330,6 +362,45 @@ export const StocktakeGroupedSkuCard: React.FC<StocktakeGroupedSkuCardProps> = (
             </span>
           </div>
         )}
+    </>
+  );
+
+  if (selectable && onToggleSelect) {
+    return (
+      <div
+        data-source-node-id={sourceNodeId}
+        className={`w-full rounded-[16px] border p-[16px] transition-colors flex items-start gap-[8px] ${
+          selected
+            ? 'bg-[#FFF5F5] border-[#155DFC]'
+            : cardClasses
+        }`}
+      >
+        <div className="shrink-0 -mt-[4px]">
+          <EpcSelectionCheckbox
+            checked={selected}
+            onChange={onToggleSelect}
+            ariaLabel={`Chọn SKU ${group.skuCode}`}
+          />
+        </div>
+        <button
+          type="button"
+          onClick={() => onSelect(group)}
+          className="min-w-0 flex-1 text-left cursor-pointer"
+        >
+          {cardInner}
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={() => onSelect(group)}
+      data-source-node-id={sourceNodeId}
+      className={`w-full text-left rounded-[16px] border p-[16px] transition-colors cursor-pointer hover:brightness-[0.99] active:brightness-[0.97] ${cardClasses}`}
+    >
+      {cardInner}
     </button>
   );
 };

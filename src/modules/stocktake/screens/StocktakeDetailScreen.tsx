@@ -17,14 +17,24 @@ import {
 import { DraftCancellationConfirmationDialog } from '../../../components/shared/EpcListStandardControls';
 import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import {
+  createReturnToListFabAction,
+  ReturnToListGuardDialog,
+} from '../../../components/shared/ReturnToListControls';
 import { CANCELLATION_NON_COMPLETION_DISCLAIMER } from '../../../domain/models/documentCancellation';
+import {
+  evaluateReturnToListGuard,
+  ReturnToListDecisionMode,
+} from '../../../services/navigation/returnToListPolicy';
 import {
   isStocktakeFinalized,
   StocktakeLocationProgressStatus,
   StocktakeSkuAnalysisGroup,
   StocktakeStatus,
 } from '../../../domain/models/stocktake';
+import { formatInvalidSkuRemovalSuccessToast } from '../../../services/utils/invalidSkuBulkRemovalUtils';
 import { TransferConfirmationDialog } from '../../transfer-out/components/TransferConfirmationDialog';
+import { StocktakeQuantitySummaryCard } from '../components/StocktakeQuantitySummaryCard';
 import { StocktakeResultTabsPanel } from '../components/StocktakeResultTabsPanel';
 import { P5_ROUTE_PATHS } from '../p5Routes';
 import {
@@ -32,6 +42,10 @@ import {
   reconcileDocumentAcrossLocations,
 } from '../services/stocktakeReconciliationService';
 import { formatStocktakeDateTime } from '../services/stocktakeSelectors';
+import {
+  getStocktakeScopeLevelLabel,
+  resolveEntryScopeLevel,
+} from '../services/stocktakeSnapshotService';
 import { buildLocationResultReadModel } from '../services/stocktakeSkuReadModel';
 import { useStocktake } from '../state/StocktakeContext';
 
@@ -56,6 +70,7 @@ export const StocktakeDetailScreen: React.FC<ModuleRouteRendererProps> = ({
     detailResultTab,
     setDetailResultTab,
     selectLocationForScan,
+    removeWorkingInvalidEpcs,
     completeActiveDocument,
     cancelActiveDraftStocktake,
     openEpcDetail,
@@ -72,6 +87,9 @@ export const StocktakeDetailScreen: React.FC<ModuleRouteRendererProps> = ({
   const [showPostObservationReviewDialog, setShowPostObservationReviewDialog] =
     useState(false);
   const [showCancelDraftDialog, setShowCancelDraftDialog] = useState(false);
+  const [returnGuardMode, setReturnGuardMode] =
+    useState<ReturnToListDecisionMode | null>(null);
+  const [invalidBulkModalOpen, setInvalidBulkModalOpen] = useState(false);
 
   const displayLocations = useMemo(() => {
     if (!activeDocument) return [];
@@ -278,7 +296,9 @@ export const StocktakeDetailScreen: React.FC<ModuleRouteRendererProps> = ({
           {/* Frozen Locations (Strictly Read-Only — NO Scan button) */}
           <section className="space-y-[10px]">
             <h2 className="text-[15px] font-semibold leading-[22px] text-[#101828] tabular-nums">
-              Vị trí đã chọn ({displayLocations.length})
+              {displayLocations.length > 1
+                ? `Vị trí đã chọn (${displayLocations.length})`
+                : 'Vị trí kiểm kê'}
             </h2>
             <div className="space-y-[10px]">
               {displayLocations.map((loc) => {
@@ -287,12 +307,15 @@ export const StocktakeDetailScreen: React.FC<ModuleRouteRendererProps> = ({
                   StocktakeLocationProgressStatus.CONFIRMED;
                 const isViewed =
                   effectiveViewedLocation?.locationId === loc.locationId;
+                const scopeLabel = getStocktakeScopeLevelLabel(
+                  resolveEntryScopeLevel(loc)
+                );
                 return (
                   <button
                     key={loc.locationId}
                     type="button"
                     onClick={() => handleSelectFrozenLocation(loc.locationId)}
-                    className={`w-full text-left rounded-[14px] border bg-white p-[14px] space-y-[8px] transition-colors cursor-pointer ${
+                    className={`w-full text-left rounded-[14px] border bg-white p-[14px] space-y-[6px] transition-colors cursor-pointer ${
                       isViewed
                         ? 'border-[#155DFC] ring-1 ring-[#155DFC]/15'
                         : 'border-[#E5E7EB]'
@@ -300,11 +323,14 @@ export const StocktakeDetailScreen: React.FC<ModuleRouteRendererProps> = ({
                   >
                     <div className="flex items-start justify-between gap-[10px]">
                       <div className="min-w-0 flex-1">
-                        <p className="text-[15px] font-bold leading-[21px] text-[#101828] truncate">
+                        <p className="text-[11px] font-medium text-[#6A7282]">
+                          Cấp {scopeLabel}
+                        </p>
+                        <p className="mt-[2px] text-[15px] font-bold leading-[21px] text-[#101828] break-words">
                           {loc.binName}
                         </p>
                         <p className="mt-[2px] text-[12px] leading-[17px] text-[#6A7282] break-words">
-                          {loc.parentLocationPath}
+                          {loc.locationPathSnapshot}
                         </p>
                       </div>
                       {isConfirmed ? (
@@ -317,20 +343,23 @@ export const StocktakeDetailScreen: React.FC<ModuleRouteRendererProps> = ({
                         </span>
                       )}
                     </div>
-                    <div className="flex items-center justify-between text-[12px] text-[#6A7282] tabular-nums">
-                      <span>Snapshot dự kiến: {loc.expectedEpcs.length} EPC</span>
-                      {isConfirmed && (
-                        <span className="text-[#008236] font-medium">
-                          Đã ghi nhận:{' '}
-                          {loc.confirmedResult?.acceptedEpcIds.length ?? 0} EPC
-                        </span>
-                      )}
-                    </div>
                   </button>
                 );
               })}
             </div>
           </section>
+
+          {/* REQ-06: Unified Stocktake Quantity Summary Block */}
+          {viewedLocationReadModel && (
+            <StocktakeQuantitySummaryCard
+              expectedCount={viewedLocationReadModel.expectedEpcCount}
+              recordedCount={
+                effectiveViewedLocation?.confirmedResult?.acceptedEpcIds
+                  .length ?? 0
+              }
+              isScanned={viewedLocationReadModel.isScanned}
+            />
+          )}
 
           {/* Frozen 3-Tab SKU Result Panel (Read-Only) */}
           {viewedLocationReadModel && (
@@ -357,21 +386,19 @@ export const StocktakeDetailScreen: React.FC<ModuleRouteRendererProps> = ({
               expectedEpcCount={viewedLocationReadModel.expectedEpcCount}
               isLocationScanned={viewedLocationReadModel.isScanned}
               onSelectSkuGroup={handleOpenFrozenSku}
+              hideLocationContext={displayLocations.length <= 1}
+              hideHeaderExpectedCount
             />
           )}
           <div className="h-[72px]" aria-hidden="true" />
         </main>
 
-        {/* Read-Only Global Floating Action Menu — Quay lại ONLY */}
+        {/* Read-Only Global Floating Action Menu — Về danh sách ONLY */}
         <GlobalFloatingActionMenu
           actions={[
-            {
-              id: 'p5-cancelled-back',
-              label: 'Quay lại',
-              icon: <ArrowLeft className="w-[17px] h-[17px]" />,
-              onClick: () => onNavigate(P5_ROUTE_PATHS.LIST),
-              variant: 'dark',
-            },
+            createReturnToListFabAction(() => onNavigate(P5_ROUTE_PATHS.LIST), {
+              id: 'p5-cancelled-return-to-list',
+            }),
           ]}
           ariaLabel="Thao tác phiếu kiểm kê đã hủy"
         />
@@ -492,6 +519,20 @@ export const StocktakeDetailScreen: React.FC<ModuleRouteRendererProps> = ({
     executeCompleteDocument();
   };
 
+  const handleRequestReturnToList = () => {
+    const decision = evaluateReturnToListGuard({
+      isDraft: true,
+      isPersistedDraft: true,
+      isDirty: false,
+      isReadOnly: false,
+    });
+    if (decision.mode === 'DIRECT') {
+      onNavigate(P5_ROUTE_PATHS.LIST);
+      return;
+    }
+    setReturnGuardMode(decision.mode);
+  };
+
   return (
     <MobileAppShell screenId="P5-STOCKTAKE-DETAIL" sourceNodeId={sourceNodeId}>
       <AppHeader
@@ -533,8 +574,9 @@ export const StocktakeDetailScreen: React.FC<ModuleRouteRendererProps> = ({
             aria-hidden="true"
           />
           <p className="text-[13px] leading-[19px]">
-            Chỉ khi tất cả vị trí &lsquo;Đã quét&rsquo; mới được Hoàn thành
-            Phiếu
+            {activeDocument.selectedLocations.length <= 1
+              ? 'Cần quét và xác nhận kết quả vị trí kiểm kê trước khi Hoàn thành Phiếu.'
+              : "Chỉ khi tất cả vị trí 'Đã quét' mới được Hoàn thành Phiếu."}
           </p>
         </div>
 
@@ -619,7 +661,9 @@ export const StocktakeDetailScreen: React.FC<ModuleRouteRendererProps> = ({
         {/* Selected Locations Section */}
         <section className="space-y-[10px]">
           <h2 className="text-[15px] font-semibold leading-[22px] text-[#101828] tabular-nums">
-            Vị trí cần kiểm ({activeDocument.selectedLocations.length})
+            {activeDocument.selectedLocations.length > 1
+              ? `Vị trí cần kiểm (${activeDocument.selectedLocations.length})`
+              : 'Vị trí kiểm kê'}
           </h2>
 
           <div className="space-y-[12px]">
@@ -627,12 +671,11 @@ export const StocktakeDetailScreen: React.FC<ModuleRouteRendererProps> = ({
               const isConfirmed =
                 loc.progressStatus ===
                 StocktakeLocationProgressStatus.CONFIRMED;
-              const expectedCount = loc.expectedEpcs.length;
-              const confirmedActualCount =
-                loc.confirmedResult?.acceptedEpcIds.length ?? 0;
-
               const isViewed =
                 effectiveViewedLocation?.locationId === loc.locationId;
+              const scopeLabel = getStocktakeScopeLevelLabel(
+                resolveEntryScopeLevel(loc)
+              );
 
               return (
                 <div
@@ -643,37 +686,34 @@ export const StocktakeDetailScreen: React.FC<ModuleRouteRendererProps> = ({
                       : 'border-[#E5E7EB]'
                   }`}
                 >
-                  {/* Top Row: Bin Name + Progress Badge (tapping switches viewed location below) */}
+                  {/* Top Row: Scope Path + Progress Badge */}
                   <div className="flex items-start justify-between gap-[10px]">
                     <button
                       type="button"
                       onClick={() => handleSelectViewedLocation(loc.locationId)}
                       className="min-w-0 flex-1 text-left cursor-pointer"
                     >
-                      <p className="text-[16px] font-bold leading-[22px] text-[#155DFC] truncate">
+                      <p className="text-[11px] font-medium text-[#6A7282]">
+                        Cấp {scopeLabel}
+                      </p>
+                      <p className="mt-[2px] text-[16px] font-bold leading-[22px] text-[#155DFC] break-words">
                         {loc.binName}
                       </p>
                       <p className="mt-[2px] text-[13px] leading-[18px] text-[#6A7282] break-words">
-                        {loc.parentLocationPath}
+                        {loc.locationPathSnapshot}
                       </p>
                     </button>
                     {isConfirmed ? (
                       <span className="shrink-0 inline-flex items-center px-[10px] py-[4px] rounded-[8px] bg-[#00A63E] text-white text-[12px] font-semibold whitespace-nowrap">
                         Đã quét
                       </span>
+                    ) : loc.draftWorkingResult ? (
+                      <span className="shrink-0 inline-flex items-center px-[10px] py-[4px] rounded-[8px] bg-[#DBEAFE] text-[#1D4ED8] text-[12px] font-semibold whitespace-nowrap">
+                        Đã lưu quét
+                      </span>
                     ) : (
                       <span className="shrink-0 inline-flex items-center px-[10px] py-[4px] rounded-[8px] bg-[#F3F4F6] text-[#525252] text-[12px] font-semibold whitespace-nowrap">
                         Chưa quét
-                      </span>
-                    )}
-                  </div>
-
-                  {/* Snapshot / Confirmed summary metadata */}
-                  <div className="flex items-center justify-between text-[12px] text-[#6A7282] tabular-nums">
-                    <span>Snapshot dự kiến: {expectedCount} EPC</span>
-                    {isConfirmed && (
-                      <span className="text-[#008236] font-medium">
-                        Đã ghi nhận: {confirmedActualCount} EPC
                       </span>
                     )}
                   </div>
@@ -691,19 +731,43 @@ export const StocktakeDetailScreen: React.FC<ModuleRouteRendererProps> = ({
                   )}
 
                   {/* Green Global Scan Button (retained for rescan while DRAFT per Section XIX) */}
-                  <button
-                    type="button"
-                    onClick={() => handleStartGlobalScan(loc.locationId)}
-                    className="w-full min-h-[40px] px-[14px] py-[8px] rounded-[8px] bg-[#00A63E] hover:bg-[#008236] text-white text-[14px] font-semibold flex items-center justify-center gap-[8px] transition-colors cursor-pointer"
-                  >
-                    <ScanLine size={16} aria-hidden="true" />
-                    <span>Bắt đầu Quét (Global Scan)</span>
-                  </button>
+                  <div className="space-y-[6px]">
+                    <button
+                      type="button"
+                      onClick={() => handleStartGlobalScan(loc.locationId)}
+                      className="w-full min-h-[42px] px-[14px] py-[8px] rounded-[8px] bg-[#00A63E] hover:bg-[#008236] text-white text-[14px] font-semibold flex items-center justify-center gap-[8px] transition-colors cursor-pointer"
+                    >
+                      <ScanLine size={16} aria-hidden="true" />
+                      <span>Quét chung (Global Scan)</span>
+                    </button>
+                    <p className="text-[12px] leading-[16px] text-[#6A7282] text-center">
+                      Quét tất cả EPC, hệ thống sẽ nhóm theo SKU sau
+                    </p>
+                  </div>
                 </div>
               );
             })}
           </div>
         </section>
+
+        {/* REQ-06: Unified Stocktake Quantity Summary Block */}
+        {viewedLocationReadModel && (
+          <StocktakeQuantitySummaryCard
+            expectedCount={viewedLocationReadModel.expectedEpcCount}
+            recordedCount={
+              viewedLocationReadModel.isScanned
+                ? workingAnalysis &&
+                  workingAnalysis.locationId ===
+                    effectiveViewedLocation?.locationId
+                  ? workingAnalysis.acceptedEpcIds.length
+                  : (effectiveViewedLocation?.draftWorkingResult ??
+                      effectiveViewedLocation?.confirmedResult)
+                      ?.acceptedEpcIds.length ?? 0
+                : 0
+            }
+            isScanned={viewedLocationReadModel.isScanned}
+          />
+        )}
 
         {/* Góp ý #1.1 (HUMAN_BA_P5_STOCKTAKE_UX_OVERRIDE_V1.0): 3-Tab SKU Result Section on Stocktake Detail */}
         {viewedLocationReadModel && (
@@ -718,7 +782,9 @@ export const StocktakeDetailScreen: React.FC<ModuleRouteRendererProps> = ({
                 loc.progressStatus ===
                 StocktakeLocationProgressStatus.CONFIRMED
                   ? 'Đã quét'
-                  : 'Chưa quét',
+                  : loc.draftWorkingResult
+                    ? 'Đã lưu quét'
+                    : 'Chưa quét',
             }))}
             viewedLocationId={viewedLocationReadModel.locationId}
             onChangeViewedLocation={handleSelectViewedLocation}
@@ -730,6 +796,22 @@ export const StocktakeDetailScreen: React.FC<ModuleRouteRendererProps> = ({
             expectedEpcCount={viewedLocationReadModel.expectedEpcCount}
             isLocationScanned={viewedLocationReadModel.isScanned}
             onSelectSkuGroup={handleOpenDetailSku}
+            hideLocationContext={activeDocument.selectedLocations.length <= 1}
+            hideHeaderExpectedCount
+            allowBulkInvalidRemoval={Boolean(
+              workingAnalysis &&
+                workingAnalysis.locationId === viewedLocationReadModel.locationId
+            )}
+            onBulkRemoveInvalidEpcs={(epcCodes, impact) => {
+              removeWorkingInvalidEpcs(epcCodes);
+              showToast(
+                formatInvalidSkuRemovalSuccessToast(
+                  impact.invalidEpcToDeleteCount,
+                  impact.retainedValidEpcCount
+                )
+              );
+            }}
+            onInvalidBulkModalOpenChange={setInvalidBulkModalOpen}
           />
         )}
         <div className="h-[72px]" aria-hidden="true" />
@@ -757,11 +839,16 @@ export const StocktakeDetailScreen: React.FC<ModuleRouteRendererProps> = ({
             onClick: () => setShowCancelDraftDialog(true),
             variant: 'destructive',
           },
+          createReturnToListFabAction(handleRequestReturnToList, {
+            id: 'p5-draft-return-to-list',
+          }),
         ]}
         hidden={
           showPostObservationReviewDialog ||
           showCancelDraftDialog ||
-          Boolean(pendingRecovery)
+          Boolean(pendingRecovery) ||
+          returnGuardMode !== null ||
+          invalidBulkModalOpen
         }
         ariaLabel="Thao tác phiếu kiểm kê"
       />
@@ -835,6 +922,15 @@ export const StocktakeDetailScreen: React.FC<ModuleRouteRendererProps> = ({
         }}
         onConfirmDiscard={discardPendingRecovery}
         onCloseKeepRecovery={dismissRecoveryDialog}
+      />
+
+      <ReturnToListGuardDialog
+        mode={returnGuardMode}
+        onStay={() => setReturnGuardMode(null)}
+        onConfirmReturn={() => {
+          setReturnGuardMode(null);
+          onNavigate(P5_ROUTE_PATHS.LIST);
+        }}
       />
     </MobileAppShell>
   );
