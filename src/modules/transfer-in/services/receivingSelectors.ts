@@ -548,18 +548,30 @@ export function computeReceivingSkuGroups(
 
 /**
  * Computes Non-RFID expected vs actual comparison & discrepancy records.
+ * Unentered (`null` / `undefined`) SKU quantities are NEVER silently defaulted
+ * to `expectedQuantity` or `0` (Refinement #17 B01).
  */
 export function computeNonRfidComparisons(
   dispatchedLines: DispatchedNonRfidHandoffItem[],
-  actualQuantityBySkuId: Record<string, number>
+  actualQuantityBySkuId: Record<string, number | null | undefined>
 ): {
   lines: NonRfidLineComparison[];
   discrepantLines: NonRfidLineComparison[];
   hasDiscrepancies: boolean;
+  unenteredSkuIds: string[];
 } {
-  const lines: NonRfidLineComparison[] = dispatchedLines.map((item) => {
+  const lines: NonRfidLineComparison[] = [];
+  const unenteredSkuIds: string[] = [];
+
+  for (const item of dispatchedLines) {
     const expectedQuantity = item.dispatchedQuantity;
-    const actualQuantity = actualQuantityBySkuId[item.skuId] ?? expectedQuantity;
+    const rawActual = actualQuantityBySkuId[item.skuId];
+    if (typeof rawActual !== 'number' || !Number.isFinite(rawActual)) {
+      unenteredSkuIds.push(item.skuId);
+      continue;
+    }
+
+    const actualQuantity = rawActual;
     const difference = actualQuantity - expectedQuantity;
     const status =
       difference === 0 ? 'MATCH' : difference < 0 ? 'SHORTAGE' : 'EXCESS';
@@ -570,7 +582,7 @@ export function computeNonRfidComparisons(
           ? TransferReceiptDiscrepancyType.SHORTAGE
           : TransferReceiptDiscrepancyType.EXCESS;
 
-    return {
+    lines.push({
       skuId: item.skuId,
       skuCode: item.skuCode,
       skuName: item.skuName,
@@ -579,13 +591,14 @@ export function computeNonRfidComparisons(
       difference,
       status,
       discrepancyType,
-    };
-  });
+    });
+  }
 
   const discrepantLines = lines.filter((l) => l.status !== 'MATCH');
   return {
     lines,
     discrepantLines,
     hasDiscrepancies: discrepantLines.length > 0,
+    unenteredSkuIds,
   };
 }

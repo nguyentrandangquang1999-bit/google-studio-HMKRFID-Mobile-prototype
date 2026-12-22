@@ -10,6 +10,12 @@ import React, { useMemo, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
 import {
+  ActiveEpcLookupBanner,
+  EpcLookupEmptyStateCard,
+  SingleEpcLookupScannerModal,
+  useDocumentEpcLookup,
+} from '../../../components/shared/DocumentEpcLookupControls';
+import {
   GlobalListFilterBar,
   GlobalListStatusTag,
 } from '../../../components/shared/GlobalListFilterBar';
@@ -35,6 +41,7 @@ export const PackingListScreen: React.FC<ModuleRouteRendererProps> = ({
   onBack,
 }) => {
   const {
+    dataset,
     packingLists,
     receivingDocuments,
     selectPackingList,
@@ -46,11 +53,23 @@ export const PackingListScreen: React.FC<ModuleRouteRendererProps> = ({
   );
   const [filterOpen, setFilterOpen] = useState(false);
 
+  const epcLookup = useDocumentEpcLookup({
+    dataset,
+    moduleKey: 'P10_PACKING_LIST',
+    activeWarehouseId: activeWarehouse.id,
+  });
+
   const operationalWarehousePls = useMemo(
     () =>
       getOperationalPackingListsForWarehouse(packingLists, activeWarehouse.id),
     [packingLists, activeWarehouse.id]
   );
+
+  const epcScopedPackingLists = useMemo(() => {
+    if (!epcLookup.activeLookup) return packingLists;
+    const matchedSet = new Set(epcLookup.activeLookup.matchedDocumentIds);
+    return packingLists.filter((pl) => matchedSet.has(pl.id));
+  }, [packingLists, epcLookup.activeLookup]);
 
   const suppliers = useMemo(() => {
     const map = new Map<string, string>();
@@ -62,13 +81,17 @@ export const PackingListScreen: React.FC<ModuleRouteRendererProps> = ({
 
   const counts = useMemo(
     () =>
-      computeOperationalPackingListCounts(packingLists, activeWarehouse.id),
-    [packingLists, activeWarehouse.id]
+      computeOperationalPackingListCounts(
+        epcScopedPackingLists,
+        activeWarehouse.id
+      ),
+    [epcScopedPackingLists, activeWarehouse.id]
   );
 
   const visiblePackingLists = useMemo(
-    () => filterPackingLists(packingLists, activeWarehouse.id, filters),
-    [packingLists, activeWarehouse.id, filters]
+    () =>
+      filterPackingLists(epcScopedPackingLists, activeWarehouse.id, filters),
+    [epcScopedPackingLists, activeWarehouse.id, filters]
   );
 
   const activeFilterCount =
@@ -108,7 +131,7 @@ export const PackingListScreen: React.FC<ModuleRouteRendererProps> = ({
       />
 
       <main className="flex-1 bg-[#F9FAFB] flex flex-col relative pb-[92px]">
-        {/* Global Search, Filter Button & Status Filter Tags (REQ-03) */}
+        {/* Global Search, EPC Lookup, Filter Button & Status Filter Tags */}
         <GlobalListFilterBar
           searchQuery={filters.searchQuery}
           onSearchChange={(val) =>
@@ -116,6 +139,22 @@ export const PackingListScreen: React.FC<ModuleRouteRendererProps> = ({
           }
           searchPlaceholder="Tìm mã PL, nhà cung cấp..."
           searchAriaLabel="Tìm mã PL, nhà cung cấp"
+          onOpenEpcLookup={epcLookup.openScanner}
+          hasActiveEpcLookup={epcLookup.isLookupActive}
+          epcLookupBanner={
+            <ActiveEpcLookupBanner
+              lookupResult={epcLookup.activeLookup}
+              visibleMatchCount={visiblePackingLists.length}
+              totalModuleMatchCount={
+                epcLookup.activeLookup?.matchedDocumentIds.length ?? 0
+              }
+              onClearLookup={epcLookup.clearLookup}
+              onRevealAllMatched={() =>
+                setFilters(DEFAULT_PACKING_LIST_FILTERS)
+              }
+              onRetryLookup={epcLookup.retryLookup}
+            />
+          }
           onOpenFilter={() => setFilterOpen(true)}
           filterAriaLabel="Mở bộ lọc Phiếu đóng gói"
           activeFilterCount={activeFilterCount}
@@ -132,7 +171,20 @@ export const PackingListScreen: React.FC<ModuleRouteRendererProps> = ({
 
         {/* Packing List Cards */}
         <div className="flex-1 p-[16px] space-y-[12px]">
-          {visiblePackingLists.length === 0 ? (
+          {epcLookup.activeLookup && visiblePackingLists.length === 0 ? (
+            <EpcLookupEmptyStateCard
+              lookupResult={epcLookup.activeLookup}
+              totalModuleMatchCount={
+                epcLookup.activeLookup.matchedDocumentIds.length
+              }
+              onClearLookup={epcLookup.clearLookup}
+              onRevealAllMatched={() =>
+                setFilters(DEFAULT_PACKING_LIST_FILTERS)
+              }
+              onRetryLookup={epcLookup.retryLookup}
+              onRescanEpc={epcLookup.openScanner}
+            />
+          ) : visiblePackingLists.length === 0 ? (
             <div className="rounded-[12px] border border-[#E5E7EB] bg-white p-[24px] text-center space-y-[8px]">
               <div className="w-[44px] h-[44px] rounded-full bg-[#F3F4F6] text-[#6A7282] mx-auto flex items-center justify-center">
                 <PackageOpen size={22} />
@@ -177,7 +229,7 @@ export const PackingListScreen: React.FC<ModuleRouteRendererProps> = ({
         {/* Speed-Dial Floating Action Button — Tạo phiếu nhập hàng */}
         <P10CreateReceiptSpeedDialFab
           onCreateReceivingNote={handleCreateReceivingNote}
-          hidden={filterOpen}
+          hidden={filterOpen || epcLookup.scannerOpen}
           sourceNodeId="1710:400"
         />
       </main>
@@ -189,6 +241,15 @@ export const PackingListScreen: React.FC<ModuleRouteRendererProps> = ({
         onApply={setFilters}
         onReset={() => setFilters(DEFAULT_PACKING_LIST_FILTERS)}
         onClose={() => setFilterOpen(false)}
+      />
+
+      <SingleEpcLookupScannerModal
+        open={epcLookup.scannerOpen}
+        moduleKey="P10_PACKING_LIST"
+        warehouseName={activeWarehouse.name}
+        sampleCandidates={epcLookup.sampleCandidates}
+        onCaptureSingleEpc={epcLookup.executeSingleEpcCapture}
+        onCancel={epcLookup.closeScanner}
       />
     </MobileAppShell>
   );

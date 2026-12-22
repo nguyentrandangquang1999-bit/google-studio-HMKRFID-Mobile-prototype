@@ -3,6 +3,12 @@ import React, { useMemo, useRef, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
 import {
+  ActiveEpcLookupBanner,
+  EpcLookupEmptyStateCard,
+  SingleEpcLookupScannerModal,
+  useDocumentEpcLookup,
+} from '../../../components/shared/DocumentEpcLookupControls';
+import {
   GlobalListFilterBar,
   GlobalListStatusTag,
 } from '../../../components/shared/GlobalListFilterBar';
@@ -22,7 +28,7 @@ import { useStocktake } from '../state/StocktakeContext';
 /**
  * Stocktake Document List Screen (Section XII — Sources 2459:34, 2459:84, 2459:1537, 2459:1643, 2459:1748).
  * Strictly scoped to activeWarehouseId, with live tabs (Tất cả / Tạm / Đã xác nhận),
- * search, 4-field filter sheet, empty states, and speed-dial FAB.
+ * search, Single-EPC Document Search (Refinement #17 Part C), 4-field filter sheet, empty states, and speed-dial FAB.
  */
 export const StocktakeListScreen: React.FC<ModuleRouteRendererProps> = ({
   activeWarehouse,
@@ -46,13 +52,20 @@ export const StocktakeListScreen: React.FC<ModuleRouteRendererProps> = ({
   } = useStocktake();
 
   const [filterSheetOpen, setFilterSheetOpen] = useState(false);
+
+  const epcLookup = useDocumentEpcLookup({
+    dataset,
+    moduleKey: 'P5_STOCKTAKE',
+    activeWarehouseId: activeWarehouse.id,
+  });
+
   const fabContainerRef = useRef<HTMLDivElement | null>(null);
   const {
     open: fabOpen,
     toggleMenu: toggleFabMenu,
     collapseMenu: collapseFabMenu,
   } = useAdaptiveFloatingMenu({
-    hidden: filterSheetOpen,
+    hidden: filterSheetOpen || epcLookup.scannerOpen,
     menuContainerRef: fabContainerRef,
   });
 
@@ -63,16 +76,22 @@ export const StocktakeListScreen: React.FC<ModuleRouteRendererProps> = ({
     [stocktakeDocuments, activeWarehouse.id]
   );
 
+  const epcScopedStocktakeDocuments = useMemo(() => {
+    if (!epcLookup.activeLookup) return stocktakeDocuments;
+    const matchedSet = new Set(epcLookup.activeLookup.matchedDocumentIds);
+    return stocktakeDocuments.filter((doc) => matchedSet.has(doc.id));
+  }, [stocktakeDocuments, epcLookup.activeLookup]);
+
   const filtered = useMemo(
     () =>
-      filterStocktakeDocuments(stocktakeDocuments, {
+      filterStocktakeDocuments(epcScopedStocktakeDocuments, {
         activeWarehouseId: activeWarehouse.id,
         searchQuery: listSearchQuery,
         statusTab: listStatusTab,
         filters: appliedFilters,
       }),
     [
-      stocktakeDocuments,
+      epcScopedStocktakeDocuments,
       activeWarehouse.id,
       listSearchQuery,
       listStatusTab,
@@ -94,6 +113,12 @@ export const StocktakeListScreen: React.FC<ModuleRouteRendererProps> = ({
     } else {
       onNavigate(P5_ROUTE_PATHS.DETAIL);
     }
+  };
+
+  const handleRevealAllEpcMatches = () => {
+    setListStatusTab('ALL');
+    clearAppliedFilters();
+    setListSearchQuery('');
   };
 
   const statusTags: GlobalListStatusTag[] = [
@@ -125,13 +150,27 @@ export const StocktakeListScreen: React.FC<ModuleRouteRendererProps> = ({
         sourceReference={sourceNodeId}
       />
 
-      {/* Sticky Global Search + Filter + Rounded Status Filter Tags (REQ-03) */}
+      {/* Sticky Global Search + EPC Lookup + Filter + Rounded Status Filter Tags */}
       <div className="sticky top-[61px] z-10">
         <GlobalListFilterBar
           searchQuery={listSearchQuery}
           onSearchChange={setListSearchQuery}
           searchPlaceholder="Tìm kiếm phiếu kiểm..."
           searchAriaLabel="Tìm kiếm phiếu kiểm"
+          onOpenEpcLookup={epcLookup.openScanner}
+          hasActiveEpcLookup={epcLookup.isLookupActive}
+          epcLookupBanner={
+            <ActiveEpcLookupBanner
+              lookupResult={epcLookup.activeLookup}
+              visibleMatchCount={filtered.items.length}
+              totalModuleMatchCount={
+                epcLookup.activeLookup?.matchedDocumentIds.length ?? 0
+              }
+              onClearLookup={epcLookup.clearLookup}
+              onRevealAllMatched={handleRevealAllEpcMatches}
+              onRetryLookup={epcLookup.retryLookup}
+            />
+          }
           onOpenFilter={() => setFilterSheetOpen(true)}
           filterAriaLabel="Mở bộ lọc phiếu kiểm kê"
           activeFilterCount={filtered.activeFilterCount}
@@ -189,7 +228,18 @@ export const StocktakeListScreen: React.FC<ModuleRouteRendererProps> = ({
 
       {/* List Body */}
       <main className="flex-1 bg-[#F9FAFB] px-[16px] pt-[14px] pb-[132px] space-y-[12px]">
-        {warehouseDocsCount === 0 ? (
+        {epcLookup.activeLookup && filtered.items.length === 0 ? (
+          <EpcLookupEmptyStateCard
+            lookupResult={epcLookup.activeLookup}
+            totalModuleMatchCount={
+              epcLookup.activeLookup.matchedDocumentIds.length
+            }
+            onClearLookup={epcLookup.clearLookup}
+            onRevealAllMatched={handleRevealAllEpcMatches}
+            onRetryLookup={epcLookup.retryLookup}
+            onRescanEpc={epcLookup.openScanner}
+          />
+        ) : warehouseDocsCount === 0 ? (
           <div
             data-source-node-id="2459:34"
             className="mt-[56px] flex flex-col items-center justify-center text-center px-[20px]"
@@ -240,7 +290,7 @@ export const StocktakeListScreen: React.FC<ModuleRouteRendererProps> = ({
       </main>
 
       {/* Adaptive Speed-Dial FAB (default expanded, scroll-aware, zero darkened backdrop) */}
-      {!filterSheetOpen && (
+      {!filterSheetOpen && !epcLookup.scannerOpen && (
         <div
           ref={fabContainerRef}
           data-adaptive-fab="true"
@@ -287,6 +337,15 @@ export const StocktakeListScreen: React.FC<ModuleRouteRendererProps> = ({
         onApply={setAppliedFilters}
         onClear={clearAppliedFilters}
         onClose={() => setFilterSheetOpen(false)}
+      />
+
+      <SingleEpcLookupScannerModal
+        open={epcLookup.scannerOpen}
+        moduleKey="P5_STOCKTAKE"
+        warehouseName={activeWarehouse.name}
+        sampleCandidates={epcLookup.sampleCandidates}
+        onCaptureSingleEpc={epcLookup.executeSingleEpcCapture}
+        onCancel={epcLookup.closeScanner}
       />
     </MobileAppShell>
   );

@@ -1,4 +1,10 @@
-import { AlertTriangle, CheckCircle2, Trash2, X as CloseIcon } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  MapPin,
+  Trash2,
+  X as CloseIcon,
+} from 'lucide-react';
 import React, { useEffect, useMemo, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
@@ -49,8 +55,10 @@ import {
   processEpcListPresentation,
 } from '../../../services/utils/epcSortFilterUtils';
 import { resolveInvalidEpcStatusMeta } from '../../../services/utils/invalidEpcStatusUtils';
+import { formatCountTwoDigits } from '../../transfer-out/services/transferSelectors';
+import { LocationDestinationPanel } from '../components/LocationDestinationPanel';
 import { P3_ROUTE_PATHS } from '../p3Routes';
-import { formatLocationDisplayLabel } from '../services/locationHierarchyService';
+import { resolveP3EpcCurrentLocationPresentation } from '../services/locationHierarchyService';
 import { groupP3RecordedEpcsBySku } from '../services/locationTransferValidation';
 import { useLocationTransfer } from '../state/LocationTransferContext';
 
@@ -62,23 +70,29 @@ import { useLocationTransfer } from '../state/LocationTransferContext';
  *   Bulk Delete Confirmation Dialog, and single-row Trash button.
  */
 export const LocationEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
+  activeWarehouse,
   onNavigate,
-  onBack,
 }) => {
   const {
     dataset,
+    destinationLocationId,
+    destinationLocationPath,
+    warehouseMovableCatalog,
     activeOperation,
     epcDetailSelection,
     closeEpcDetail,
     removeInvalidEpcs,
     removeValidEpcs,
     discardActiveOperation,
+    startNewLocationTransfer,
   } = useLocationTransfer();
 
   const scopeKey = buildPresentationScopeKey({
     moduleId: 'P3',
-    warehouseId: activeOperation?.activeWarehouseId ?? null,
-    documentId: activeOperation?.operationId ?? null,
+    warehouseId:
+      activeOperation?.activeWarehouseId ?? activeWarehouse.id ?? null,
+    documentId:
+      activeOperation?.operationId ?? destinationLocationId ?? 'SETUP',
     subScopeId: epcDetailSelection?.skuKey ?? 'NONE',
     tabId: epcDetailSelection?.mode ?? 'VALID',
   });
@@ -120,13 +134,20 @@ export const LocationEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
 
   const grouping = useMemo(() => {
     if (!activeOperation) {
-      return groupP3RecordedEpcsBySku([], []);
+      return groupP3RecordedEpcsBySku([], [], {
+        dataset,
+        activeWarehouseId: activeWarehouse.id,
+      });
     }
     return groupP3RecordedEpcsBySku(
       activeOperation.recordedValidEpcs,
-      activeOperation.recordedInvalidEpcs
+      activeOperation.recordedInvalidEpcs,
+      {
+        dataset,
+        activeWarehouseId: activeOperation.activeWarehouseId,
+      }
     );
-  }, [activeOperation]);
+  }, [activeOperation, dataset, activeWarehouse.id]);
 
   const group = useMemo(() => {
     if (!epcDetailSelection) return null;
@@ -136,19 +157,92 @@ export const LocationEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
     );
   }, [grouping.allGroups, epcDetailSelection]);
 
+  const hasRecordedResults = Boolean(
+    activeOperation &&
+      (activeOperation.recordedValidEpcs.length > 0 ||
+        activeOperation.recordedInvalidEpcs.length > 0)
+  );
+  const hasSetupDestination = Boolean(
+    destinationLocationId && destinationLocationPath
+  );
+
+  const resolvedBackPath = useMemo(() => {
+    if (
+      epcDetailSelection?.originPath === P3_ROUTE_PATHS.SETUP &&
+      hasSetupDestination
+    ) {
+      return P3_ROUTE_PATHS.SETUP;
+    }
+    if (
+      epcDetailSelection?.originPath === P3_ROUTE_PATHS.RESULTS &&
+      hasRecordedResults
+    ) {
+      return P3_ROUTE_PATHS.RESULTS;
+    }
+    if (hasRecordedResults) {
+      return P3_ROUTE_PATHS.RESULTS;
+    }
+    if (hasSetupDestination) {
+      return P3_ROUTE_PATHS.SETUP;
+    }
+    return P3_ROUTE_PATHS.LIST;
+  }, [
+    epcDetailSelection?.originPath,
+    hasSetupDestination,
+    hasRecordedResults,
+  ]);
+
   const handleClose = () => {
     closeEpcDetail();
-    onNavigate(P3_ROUTE_PATHS.RESULTS);
+    onNavigate(resolvedBackPath);
   };
 
-  if (!activeOperation || !epcDetailSelection) {
+  const p3ListPath = resolveModuleReturnDestination('P3');
+  const handleRequestReturnToList = () => {
+    const decision = evaluateReturnToListGuard({
+      lifecycle: 'NEW_WORKING',
+      hasUncompletedWorkingSession: hasRecordedResults,
+      canSaveDraft: false,
+    });
+    if (decision.kind === 'DIRECT_NAVIGATE') {
+      discardActiveOperation();
+      startNewLocationTransfer();
+      closeEpcDetail();
+      onNavigate(p3ListPath);
+      return;
+    }
+    setReturnGuardKind(decision.kind);
+  };
+
+  const handleConfirmDiscardAndReturnToList = () => {
+    setReturnGuardKind(null);
+    discardActiveOperation();
+    startNewLocationTransfer();
+    closeEpcDetail();
+    onNavigate(p3ListPath);
+  };
+
+  const isUnscannedMode = epcDetailSelection?.mode === 'UNSCANNED';
+  const effectiveDestinationPath =
+    activeOperation?.destinationLocationPath ?? destinationLocationPath ?? null;
+  const isMissingDetailContext =
+    !epcDetailSelection ||
+    (isUnscannedMode ? !effectiveDestinationPath : !activeOperation);
+
+  useEffect(() => {
+    if (isMissingDetailContext) {
+      onNavigate(resolvedBackPath);
+    }
+  }, [isMissingDetailContext, resolvedBackPath, onNavigate]);
+
+  if (isMissingDetailContext) {
     return (
       <MobileAppShell screenId="P3-EPC-DETAIL-EMPTY" sourceNodeId="2458:3571">
         <AppHeader
           title="Chi tiết EPC"
           variant="submenu"
           onBack={handleClose}
-          backAriaLabel="Quay lại kết quả quét"
+          backAriaLabel="Quay lại"
         />
         <main className="flex-1 bg-[#F9FAFB] px-[16px] py-[48px] text-center">
           <p className="text-[14px] text-[#6A7282]">
@@ -159,13 +253,238 @@ export const LocationEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
             onClick={handleClose}
             className="mt-[16px] h-[44px] px-[20px] rounded-[10px] bg-[#155DFC] text-white text-[14px] font-semibold cursor-pointer"
           >
-            Quay lại Kết quả quét
+            Quay lại
           </button>
         </main>
       </MobileAppShell>
     );
   }
 
+  // ---- UNSCANNED EXPECTED EPC DETAIL MODE (Refinement #17 A03) ----
+  if (isUnscannedMode) {
+    const skuEntity =
+      dataset.skus.find((s) => s.id === epcDetailSelection.skuKey) ?? null;
+    const movableItem =
+      warehouseMovableCatalog?.skuItems.find(
+        (item) => item.skuId === epcDetailSelection.skuKey
+      ) ?? null;
+    const expectedList = movableItem?.epcs ?? [];
+    const unscannedSkuCode =
+      movableItem?.skuCode ?? skuEntity?.code ?? epcDetailSelection.skuKey;
+    const unscannedSkuName =
+      movableItem?.skuName ?? skuEntity?.name ?? 'Sản phẩm RFID';
+    const locationSummary =
+      movableItem?.currentLocationSummary ?? 'Không có EPC khả dụng để chuyển';
+
+    const unscannedDescriptor: EpcSortableDescriptor<
+      (typeof expectedList)[number]
+    > = {
+      getId: (e) => e.epcCode,
+      getEpcCode: (e) => e.epcCode,
+      getLocationLabel: (e) => e.currentLocation.inlineDisplayLabel,
+    };
+    const unscannedPresentation = processEpcListPresentation({
+      items: expectedList,
+      descriptor: unscannedDescriptor,
+      searchQuery,
+      searchMode,
+      sortKey,
+      filters,
+    });
+    const filteredExpected = unscannedPresentation.visibleRows;
+    const unscannedSortOptions = getAvailableEpcSortOptions(
+      expectedList,
+      unscannedDescriptor
+    );
+    const unscannedFilterGroups = getAvailableEpcFilterGroups(
+      expectedList,
+      unscannedDescriptor
+    );
+    const hasFilterOrSearch =
+      searchQuery.trim().length > 0 || activeSortFilterCount > 0;
+    const unscannedQrCandidates = expectedList
+      .slice(0, 5)
+      .map((e) => ({ epcCode: e.epcCode, tabLabel: 'Chưa quét' }));
+
+    return (
+      <MobileAppShell
+        screenId="P3-UNSCANNED-EPC-DETAIL"
+        sourceNodeId="REFINEMENT_17_A03_UNSCANNED"
+      >
+        <AppHeader
+          title="Danh sách EPC dự kiến"
+          subtitle={unscannedSkuCode}
+          variant="submenu"
+          onBack={handleClose}
+          backAriaLabel="Quay lại danh sách SKU"
+        />
+
+        <main className="flex-1 bg-[#F9FAFB] px-[16px] py-[16px] space-y-[14px] pb-[96px]">
+          <EpcInlineFeedbackToast feedback={feedback} />
+
+          {/* Destination Block */}
+          <LocationDestinationPanel
+            path={effectiveDestinationPath ?? ''}
+            variant="result"
+          />
+
+          {/* Unscanned SKU Summary Card */}
+          <section className="rounded-[14px] bg-white border border-[#E5E7EB] p-[16px] space-y-[8px]">
+            <div className="flex items-start justify-between gap-[10px]">
+              <div className="min-w-0">
+                <p className="text-[16px] font-semibold text-[#101828] break-words">
+                  {unscannedSkuCode}
+                </p>
+                <p className="mt-[2px] text-[13px] text-[#4A5565] break-words">
+                  {unscannedSkuName}
+                </p>
+              </div>
+              <span className="shrink-0 px-[10px] py-[4px] rounded-full bg-[#EFF6FF] text-[#155DFC] text-[12px] font-semibold tabular-nums">
+                Dự kiến: {formatCountTwoDigits(expectedList.length)} EPC
+              </span>
+            </div>
+            <div className="pt-[8px] border-t border-[#F3F4F6] flex items-start justify-between gap-[8px] text-[12.5px]">
+              <span className="font-medium text-[#6A7282] inline-flex items-center gap-[4px] shrink-0">
+                <MapPin size={13} aria-hidden="true" />
+                <span>Tổng quan vị trí hiện tại:</span>
+              </span>
+              <span className="font-medium text-[#101828] text-right break-words">
+                {locationSummary}
+              </span>
+            </div>
+          </section>
+
+          <h2 className="text-[15px] font-semibold text-[#101828] tabular-nums">
+            Danh sách EPC khả dụng ({expectedList.length})
+          </h2>
+
+          <EpcListSearchBar
+            value={searchQuery}
+            onChange={setManualSearchQuery}
+            searchMode={searchMode}
+            onQrScanResult={applyQrSearchResult}
+            qrCandidates={unscannedQrCandidates}
+            qrContextLabel={`${unscannedSkuCode} · Dự kiến`}
+            onQrScannerOpenChange={setQrModalOpen}
+            openQrTrigger={qrOpenToken}
+            totalCount={expectedList.length}
+            filteredCount={filteredExpected.length}
+            onOpenSortFilter={() => setSortFilterSheetOpen(true)}
+            activeSortFilterCount={activeSortFilterCount}
+            sortFilterActiveLabel={formatActiveEpcSortLabel(sortKey)}
+            onResetSortFilter={resetSortAndFilters}
+            placeholder="Tìm mã EPC dự kiến..."
+          />
+
+          <div className="space-y-[8px]">
+            {expectedList.length === 0 ? (
+              <div className="rounded-[14px] bg-white border border-[#E5E7EB] px-[16px] py-[28px] text-center">
+                <p className="text-[13px] text-[#6A7282]">
+                  Không còn EPC khả dụng cần chuyển cho SKU này trong kho làm
+                  việc hiện tại.
+                </p>
+              </div>
+            ) : filteredExpected.length === 0 && hasFilterOrSearch ? (
+              <EpcSearchEmptyState
+                onClearSearch={() => {
+                  clearSearch();
+                  resetSortAndFilters();
+                }}
+                onRescanQr={requestOpenQrScanner}
+                activeTabLabel="Chưa quét"
+              />
+            ) : (
+              filteredExpected.map(({ item: epc, sequenceLabel }) => (
+                <div
+                  key={epc.epcCode}
+                  data-p3-unscanned-epc-item={epc.epcCode}
+                  className="rounded-[14px] bg-white border border-[#E5E7EB] p-[14px] flex items-start gap-[10px]"
+                >
+                  <EpcSequenceBadge label={sequenceLabel} className="mt-[2px]" />
+                  <div className="flex-1 min-w-0">
+                    <p className="text-[13px] font-semibold font-mono text-[#101828] break-all">
+                      {epc.epcCode}
+                    </p>
+                    <div className="mt-[6px] text-[12px] text-[#4A5565] space-y-[2px]">
+                      <p className="flex items-start gap-[4px] break-words">
+                        <MapPin
+                          size={13}
+                          className="shrink-0 mt-[2px] text-[#155DFC]"
+                          aria-hidden="true"
+                        />
+                        <span>
+                          <span className="font-medium text-[#364153]">
+                            Vị trí hiện tại:
+                          </span>{' '}
+                          <span className="font-semibold text-[#101828]">
+                            {epc.currentLocation.fullHierarchyPath}
+                          </span>
+                        </span>
+                      </p>
+                      {epc.currentLocation.isUnassignedSubLocation &&
+                        epc.currentLocation.subLocationNote && (
+                          <p className="pl-[17px] text-[11.5px] font-medium text-[#B45309]">
+                            {epc.currentLocation.subLocationNote}
+                          </p>
+                        )}
+                    </div>
+                  </div>
+                  <div className="shrink-0">
+                    <EpcCopyButton
+                      epcCode={epc.epcCode}
+                      onCopyFeedback={showFeedback}
+                    />
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </main>
+
+        <GlobalFloatingActionMenu
+          actions={[
+            {
+              id: 'p3-unscanned-close',
+              label: 'Đóng',
+              icon: <CloseIcon className="w-[17px] h-[17px]" />,
+              onClick: handleClose,
+              variant: 'dark',
+            },
+            createReturnToListFabAction(handleRequestReturnToList, {
+              id: 'p3-unscanned-return-to-list',
+            }),
+          ]}
+          hidden={
+            Boolean(returnGuardKind) || qrModalOpen || sortFilterSheetOpen
+          }
+          sourceNodeId="REFINEMENT_17_A03_UNSCANNED"
+        />
+
+        <EpcSortFilterSheet
+          open={sortFilterSheetOpen}
+          onClose={() => setSortFilterSheetOpen(false)}
+          sortOptions={unscannedSortOptions}
+          filterGroups={unscannedFilterGroups}
+          appliedSortKey={sortKey}
+          appliedFilters={filters}
+          onApply={applySortAndFilters}
+        />
+
+        <ReturnToListGuardDialog
+          open={Boolean(returnGuardKind)}
+          kind={returnGuardKind}
+          canSaveDraft={false}
+          customTitle="Về danh sách Chuyển vị trí?"
+          customDescription="Kết quả quét chuyển vị trí hiện tại chưa được hoàn thành. Nếu quay về ngay bây giờ, dữ liệu quét tạm sẽ bị hủy."
+          discardAndReturnLabel="Rời đi & Về danh sách"
+          onStay={() => setReturnGuardKind(null)}
+          onDiscardAndReturn={handleConfirmDiscardAndReturnToList}
+        />
+      </MobileAppShell>
+    );
+  }
+
+  const activeOp = activeOperation!;
   const isInvalidMode = epcDetailSelection.mode === 'INVALID';
   const skuMeta = group?.skuId
     ? dataset.skus.find((s) => s.id === group.skuId)
@@ -175,7 +494,7 @@ export const LocationEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
   const displaySkuName =
     group?.skuName ?? skuMeta?.name ?? 'Nhóm SKU đã được xử lý';
 
-  // ---- VALID EPC DETAIL MODE (Node 2458:3571) — Read-only, NO checkboxes ----
+  // ---- VALID EPC DETAIL MODE (Node 2458:3571) ----
   if (!isInvalidMode) {
     const validList = group?.validEpcs ?? [];
     const invalidSiblingList = group?.invalidEpcs ?? [];
@@ -184,7 +503,11 @@ export const LocationEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
       getEpcCode: (e) => e.epcCode,
       getScannedAt: (e) => e.capturedAt,
       getLocationLabel: (e) =>
-        formatLocationDisplayLabel(dataset, e.sourceLocationId),
+        resolveP3EpcCurrentLocationPresentation(
+          dataset,
+          e.sourceWarehouseId ?? activeOp.activeWarehouseId,
+          e.sourceLocationId
+        ).inlineDisplayLabel,
     };
     const validPresentation = processEpcListPresentation({
       items: validList,
@@ -268,25 +591,6 @@ export const LocationEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
       }
     };
 
-    const p3ListPath = resolveModuleReturnDestination('P3');
-    const handleRequestReturnToList = () => {
-      const hasWork =
-        activeOperation.recordedValidEpcs.length > 0 ||
-        activeOperation.recordedInvalidEpcs.length > 0;
-      const decision = evaluateReturnToListGuard({
-        lifecycle: 'NEW_WORKING',
-        hasUncompletedWorkingSession: hasWork,
-        canSaveDraft: false,
-      });
-      if (decision.kind === 'DIRECT_NAVIGATE') {
-        discardActiveOperation();
-        closeEpcDetail();
-        onNavigate(p3ListPath);
-        return;
-      }
-      setReturnGuardKind(decision.kind);
-    };
-
     return (
       <MobileAppShell
         screenId="P3-VALID-EPC-DETAIL"
@@ -296,7 +600,7 @@ export const LocationEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
           title="Danh sách EPC hợp lệ"
           subtitle={displaySkuCode}
           variant="submenu"
-          onBack={onBack}
+          onBack={handleClose}
           backAriaLabel="Quay lại kết quả quét"
           sourceReference="2458:3571"
         />
@@ -304,19 +608,37 @@ export const LocationEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
         <main className="flex-1 bg-[#F9FAFB] px-[16px] py-[16px] space-y-[14px] pb-[96px]">
           <EpcInlineFeedbackToast feedback={feedback} />
 
+          <LocationDestinationPanel
+            path={activeOp.destinationLocationPath}
+            variant="result"
+          />
+
           {/* Summary Card */}
-          <section className="rounded-[14px] bg-white border border-[#B9F8CF] p-[16px] flex items-start justify-between gap-[10px]">
-            <div className="min-w-0">
-              <p className="text-[16px] font-semibold text-[#101828] break-words">
-                {displaySkuCode}
-              </p>
-              <p className="mt-[2px] text-[13px] text-[#4A5565] break-words">
-                {displaySkuName}
-              </p>
+          <section className="rounded-[14px] bg-white border border-[#B9F8CF] p-[16px] space-y-[8px]">
+            <div className="flex items-start justify-between gap-[10px]">
+              <div className="min-w-0">
+                <p className="text-[16px] font-semibold text-[#101828] break-words">
+                  {displaySkuCode}
+                </p>
+                <p className="mt-[2px] text-[13px] text-[#4A5565] break-words">
+                  {displaySkuName}
+                </p>
+              </div>
+              <span className="shrink-0 px-[10px] py-[4px] rounded-full bg-[#DCFCE7] text-[#008236] text-[12px] font-semibold">
+                Hợp lệ
+              </span>
             </div>
-            <span className="shrink-0 px-[10px] py-[4px] rounded-full bg-[#DCFCE7] text-[#008236] text-[12px] font-semibold">
-              Hợp lệ
-            </span>
+            {group?.validCurrentLocationSummary && (
+              <div className="pt-[8px] border-t border-[#DCFCE7] flex items-start justify-between gap-[8px] text-[12.5px]">
+                <span className="font-medium text-[#6A7282] inline-flex items-center gap-[4px] shrink-0">
+                  <MapPin size={13} aria-hidden="true" />
+                  <span>Tổng quan vị trí hiện tại:</span>
+                </span>
+                <span className="font-medium text-[#101828] text-right break-words">
+                  {group.validCurrentLocationSummary}
+                </span>
+              </div>
+            )}
           </section>
 
           <h2 className="text-[15px] font-semibold text-[#101828] tabular-nums">
@@ -401,10 +723,29 @@ export const LocationEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
                     <p className="text-[13px] font-semibold font-mono text-[#101828] break-all">
                       {epc.epcCode}
                     </p>
-                    <p className="mt-[4px] text-[12px] text-[#4A5565]">
-                      Vị trí hiện tại:{' '}
-                      {formatLocationDisplayLabel(dataset, epc.sourceLocationId)}
-                    </p>
+                    {(() => {
+                      const locMeta = resolveP3EpcCurrentLocationPresentation(
+                        dataset,
+                        epc.sourceWarehouseId ?? activeOp.activeWarehouseId,
+                        epc.sourceLocationId
+                      );
+                      return (
+                        <div className="mt-[4px] text-[12px] text-[#4A5565] space-y-[2px]">
+                          <p>
+                            Vị trí hiện tại:{' '}
+                            <span className="font-medium text-[#101828]">
+                              {locMeta.fullHierarchyPath}
+                            </span>
+                          </p>
+                          {locMeta.isUnassignedSubLocation &&
+                            locMeta.subLocationNote && (
+                              <p className="text-[11.5px] font-medium text-[#B45309]">
+                                {locMeta.subLocationNote}
+                              </p>
+                            )}
+                        </div>
+                      );
+                    })()}
                   </div>
                   <div className="flex items-center gap-[4px] shrink-0">
                     <EpcCopyButton
@@ -507,12 +848,7 @@ export const LocationEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
           customDescription="Kết quả quét chuyển vị trí hiện tại chưa được hoàn thành. Nếu quay về ngay bây giờ, dữ liệu quét tạm sẽ bị hủy."
           discardAndReturnLabel="Rời đi & Về danh sách"
           onStay={() => setReturnGuardKind(null)}
-          onDiscardAndReturn={() => {
-            setReturnGuardKind(null);
-            discardActiveOperation();
-            closeEpcDetail();
-            onNavigate(p3ListPath);
-          }}
+          onDiscardAndReturn={handleConfirmDiscardAndReturnToList}
         />
       </MobileAppShell>
     );
@@ -619,7 +955,7 @@ export const LocationEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
         title="Danh sách EPC lỗi"
         subtitle={displaySkuCode}
         variant="submenu"
-        onBack={onBack}
+        onBack={handleClose}
         backAriaLabel="Quay lại kết quả quét"
         sourceReference={invalidSourceNode}
       />
@@ -833,26 +1169,9 @@ export const LocationEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
               onClick: handleClose,
               variant: 'dark' as const,
             },
-            createReturnToListFabAction(
-              () => {
-                const hasWork =
-                  activeOperation.recordedValidEpcs.length > 0 ||
-                  activeOperation.recordedInvalidEpcs.length > 0;
-                const decision = evaluateReturnToListGuard({
-                  lifecycle: 'NEW_WORKING',
-                  hasUncompletedWorkingSession: hasWork,
-                  canSaveDraft: false,
-                });
-                if (decision.kind === 'DIRECT_NAVIGATE') {
-                  discardActiveOperation();
-                  closeEpcDetail();
-                  onNavigate(resolveModuleReturnDestination('P3'));
-                  return;
-                }
-                setReturnGuardKind(decision.kind);
-              },
-              { id: 'p3-invalid-return-to-list' }
-            ),
+            createReturnToListFabAction(handleRequestReturnToList, {
+              id: 'p3-invalid-return-to-list',
+            }),
           ] as FloatingActionItem[]
         }
         selectionBadgeCount={selectedVisibleCount}
@@ -890,12 +1209,7 @@ export const LocationEpcDetailScreen: React.FC<ModuleRouteRendererProps> = ({
         customDescription="Kết quả quét chuyển vị trí hiện tại chưa được hoàn thành. Nếu quay về ngay bây giờ, dữ liệu quét tạm sẽ bị hủy."
         discardAndReturnLabel="Rời đi & Về danh sách"
         onStay={() => setReturnGuardKind(null)}
-        onDiscardAndReturn={() => {
-          setReturnGuardKind(null);
-          discardActiveOperation();
-          closeEpcDetail();
-          onNavigate(resolveModuleReturnDestination('P3'));
-        }}
+        onDiscardAndReturn={handleConfirmDiscardAndReturnToList}
       />
     </MobileAppShell>
   );

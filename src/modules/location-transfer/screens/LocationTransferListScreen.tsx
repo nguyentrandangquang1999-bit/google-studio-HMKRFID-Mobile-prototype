@@ -2,6 +2,12 @@ import { ArrowLeftRight, Plus, X } from 'lucide-react';
 import React, { useMemo, useRef, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import {
+  ActiveEpcLookupBanner,
+  EpcLookupEmptyStateCard,
+  SingleEpcLookupScannerModal,
+  useDocumentEpcLookup,
+} from '../../../components/shared/DocumentEpcLookupControls';
 import { GlobalListFilterBar } from '../../../components/shared/GlobalListFilterBar';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
 import { useAdaptiveFloatingMenu } from '../../../components/shared/useAdaptiveFloatingMenu';
@@ -15,10 +21,10 @@ import {
 import { useLocationTransfer } from '../state/LocationTransferContext';
 
 /**
- * Phase 08 Refinement #13 (REQ-07):
+ * Phase 08 Refinement #13 (REQ-07) + Refinement #17 (Part C):
  * Canonical P3 Entry Screen — Danh sách Chuyển vị trí (/locations/transfer).
  * - Renders ONLY real persisted completed movement operations in `activeWarehouse` (zero fake seeded history).
- * - Global List Search & Filter Standard (`#F9FAFB` background, Search Bar, Filter Bottom Sheet, Adaptive FAB).
+ * - Global List Search, Single-EPC Document Search, Filter Bottom Sheet, and Adaptive FAB.
  */
 export const LocationTransferListScreen: React.FC<ModuleRouteRendererProps> = ({
   activeWarehouse,
@@ -38,13 +44,20 @@ export const LocationTransferListScreen: React.FC<ModuleRouteRendererProps> = ({
   } = useLocationTransfer();
 
   const [filterSheetOpen, setFilterSheetOpen] = useState(false);
+
+  const epcLookup = useDocumentEpcLookup({
+    dataset,
+    moduleKey: 'P3_LOCATION_TRANSFER',
+    activeWarehouseId: activeWarehouse.id,
+  });
+
   const fabContainerRef = useRef<HTMLDivElement | null>(null);
   const {
     open: fabOpen,
     toggleMenu: toggleFabMenu,
     collapseMenu: collapseFabMenu,
   } = useAdaptiveFloatingMenu({
-    hidden: filterSheetOpen,
+    hidden: filterSheetOpen || epcLookup.scannerOpen,
     menuContainerRef: fabContainerRef,
   });
 
@@ -58,6 +71,18 @@ export const LocationTransferListScreen: React.FC<ModuleRouteRendererProps> = ({
     [dataset, activeWarehouse.id, listSearchQuery, listFilters]
   );
 
+  const visibleItems = useMemo(() => {
+    if (!epcLookup.activeLookup) return filtered.filteredItems;
+    const matchedSet = new Set(epcLookup.activeLookup.matchedDocumentIds);
+    return filtered.filteredItems.filter((item) =>
+      matchedSet.has(item.operationId)
+    );
+  }, [filtered.filteredItems, epcLookup.activeLookup]);
+
+  const statusTagCount = epcLookup.activeLookup
+    ? epcLookup.activeLookup.matchedDocumentIds.length
+    : filtered.allItems.length;
+
   const handleCreateNew = () => {
     collapseFabMenu();
     startNewLocationTransfer();
@@ -67,6 +92,11 @@ export const LocationTransferListScreen: React.FC<ModuleRouteRendererProps> = ({
   const handleSelectRecord = (item: NormalizedLocationTransferSummary) => {
     openMovementDetail(item.operationId);
     onNavigate(P3_ROUTE_PATHS.DETAIL);
+  };
+
+  const handleRevealAllEpcMatches = () => {
+    clearListFilters();
+    setListSearchQuery('');
   };
 
   const hasActiveSearchOrFilter =
@@ -85,13 +115,27 @@ export const LocationTransferListScreen: React.FC<ModuleRouteRendererProps> = ({
         backAriaLabel="Quay lại trang chủ"
       />
 
-      {/* Sticky Global Search & Filter Bar */}
+      {/* Sticky Global Search, EPC Lookup & Filter Bar */}
       <div className="sticky top-[61px] z-10">
         <GlobalListFilterBar
           searchQuery={listSearchQuery}
           onSearchChange={setListSearchQuery}
-          searchPlaceholder="Tìm mã phiếu, vị trí, SKU, EPC..."
+          searchPlaceholder="Tìm mã phiếu, vị trí, SKU..."
           searchAriaLabel="Tìm kiếm lịch sử chuyển vị trí"
+          onOpenEpcLookup={epcLookup.openScanner}
+          hasActiveEpcLookup={epcLookup.isLookupActive}
+          epcLookupBanner={
+            <ActiveEpcLookupBanner
+              lookupResult={epcLookup.activeLookup}
+              visibleMatchCount={visibleItems.length}
+              totalModuleMatchCount={
+                epcLookup.activeLookup?.matchedDocumentIds.length ?? 0
+              }
+              onClearLookup={epcLookup.clearLookup}
+              onRevealAllMatched={handleRevealAllEpcMatches}
+              onRetryLookup={epcLookup.retryLookup}
+            />
+          }
           onOpenFilter={() => setFilterSheetOpen(true)}
           filterAriaLabel="Mở bộ lọc chuyển vị trí"
           activeFilterCount={filtered.activeFilterCount}
@@ -99,7 +143,7 @@ export const LocationTransferListScreen: React.FC<ModuleRouteRendererProps> = ({
             {
               id: 'ALL',
               label: 'Đã hoàn thành',
-              count: filtered.allItems.length,
+              count: statusTagCount,
             },
           ]}
           activeStatusId="ALL"
@@ -127,7 +171,18 @@ export const LocationTransferListScreen: React.FC<ModuleRouteRendererProps> = ({
 
       {/* List Body */}
       <main className="flex-1 bg-[#F9FAFB] px-[16px] pt-[14px] pb-[132px] space-y-[12px]">
-        {filtered.allItems.length === 0 ? (
+        {epcLookup.activeLookup && visibleItems.length === 0 ? (
+          <EpcLookupEmptyStateCard
+            lookupResult={epcLookup.activeLookup}
+            totalModuleMatchCount={
+              epcLookup.activeLookup.matchedDocumentIds.length
+            }
+            onClearLookup={epcLookup.clearLookup}
+            onRevealAllMatched={handleRevealAllEpcMatches}
+            onRetryLookup={epcLookup.retryLookup}
+            onRescanEpc={epcLookup.openScanner}
+          />
+        ) : filtered.allItems.length === 0 ? (
           <div className="mt-[56px] flex flex-col items-center justify-center text-center px-[20px]">
             <div className="w-[64px] h-[64px] rounded-full bg-[#F3F4F6] text-[#99A1AF] flex items-center justify-center mb-[14px]">
               <ArrowLeftRight size={30} strokeWidth={1.6} aria-hidden="true" />
@@ -140,7 +195,7 @@ export const LocationTransferListScreen: React.FC<ModuleRouteRendererProps> = ({
               EPC nội bộ tại {activeWarehouse.name}.
             </p>
           </div>
-        ) : filtered.filteredItems.length === 0 ? (
+        ) : visibleItems.length === 0 ? (
           <div className="mt-[48px] flex flex-col items-center justify-center text-center px-[20px]">
             <p className="text-[16px] font-semibold text-[#101828]">
               Không tìm thấy phiếu chuyển vị trí phù hợp
@@ -162,7 +217,7 @@ export const LocationTransferListScreen: React.FC<ModuleRouteRendererProps> = ({
             )}
           </div>
         ) : (
-          filtered.filteredItems.map((item) => (
+          visibleItems.map((item) => (
             <LocationTransferDocumentCard
               key={item.operationId}
               item={item}
@@ -173,7 +228,7 @@ export const LocationTransferListScreen: React.FC<ModuleRouteRendererProps> = ({
       </main>
 
       {/* Adaptive Speed-Dial FAB */}
-      {!filterSheetOpen && (
+      {!filterSheetOpen && !epcLookup.scannerOpen && (
         <div
           ref={fabContainerRef}
           data-adaptive-fab="true"
@@ -223,6 +278,15 @@ export const LocationTransferListScreen: React.FC<ModuleRouteRendererProps> = ({
         onApply={setListFilters}
         onClear={clearListFilters}
         onClose={() => setFilterSheetOpen(false)}
+      />
+
+      <SingleEpcLookupScannerModal
+        open={epcLookup.scannerOpen}
+        moduleKey="P3_LOCATION_TRANSFER"
+        warehouseName={activeWarehouse.name}
+        sampleCandidates={epcLookup.sampleCandidates}
+        onCaptureSingleEpc={epcLookup.executeSingleEpcCapture}
+        onCancel={epcLookup.closeScanner}
       />
 
       {toastMessage && (

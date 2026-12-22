@@ -64,6 +64,7 @@ export const LocationTransferSetupScreen: React.FC<
     destinationLocationId,
     destinationLocationPath,
     destinationSnapshot,
+    warehouseMovableCatalog,
     setManualWarehouse,
     setManualRoom,
     setManualShelf,
@@ -137,13 +138,20 @@ export const LocationTransferSetupScreen: React.FC<
 
   const grouping = useMemo(() => {
     if (!activeOperation) {
-      return groupP3RecordedEpcsBySku([], []);
+      return groupP3RecordedEpcsBySku([], [], {
+        dataset,
+        activeWarehouseId: activeWarehouse.id,
+      });
     }
     return groupP3RecordedEpcsBySku(
       activeOperation.recordedValidEpcs,
-      activeOperation.recordedInvalidEpcs
+      activeOperation.recordedInvalidEpcs,
+      {
+        dataset,
+        activeWarehouseId: activeOperation.activeWarehouseId,
+      }
     );
-  }, [activeOperation]);
+  }, [activeOperation, dataset, activeWarehouse.id]);
 
   const unscannedLocalSkus = useMemo(
     () =>
@@ -151,9 +159,16 @@ export const LocationTransferSetupScreen: React.FC<
         dataset,
         localSelectedSkuIds,
         grouping,
-        destinationSnapshot
+        destinationSnapshot,
+        warehouseMovableCatalog
       ),
-    [dataset, localSelectedSkuIds, grouping, destinationSnapshot]
+    [
+      dataset,
+      localSelectedSkuIds,
+      grouping,
+      destinationSnapshot,
+      warehouseMovableCatalog,
+    ]
   );
 
   // Clear stale selections whenever destination, tab, or unscanned list changes
@@ -221,14 +236,14 @@ export const LocationTransferSetupScreen: React.FC<
 
   const handleStartGlobalScan = () => {
     if (!hasValidDestination) return;
-    if (prepareGlobalScan()) {
+    if (prepareGlobalScan(P3_ROUTE_PATHS.SETUP)) {
       onNavigate(P3_ROUTE_PATHS.EPC_SCANNER);
     }
   };
 
   const handleStartLocalScan = (skuId: string, skuCode: string) => {
     if (!hasValidDestination) return;
-    if (prepareLocalScan(skuId, skuCode)) {
+    if (prepareLocalScan(skuId, skuCode, P3_ROUTE_PATHS.SETUP)) {
       onNavigate(P3_ROUTE_PATHS.EPC_SCANNER);
     }
   };
@@ -350,7 +365,10 @@ export const LocationTransferSetupScreen: React.FC<
           },
         ]
       : []),
-    ...(hasValidDestination && destinationLocationId && activeOperation
+    ...(hasValidDestination &&
+    destinationLocationId &&
+    activeOperation &&
+    (grouping.totalValidEpcCount > 0 || grouping.totalInvalidEpcCount > 0)
       ? [
           {
             id: 'p3-setup-continue',
@@ -441,7 +459,7 @@ export const LocationTransferSetupScreen: React.FC<
                     : 'border-[#E5E7EB] bg-[#F3F4F6] text-[#99A1AF] cursor-not-allowed'
                 }`}
               >
-                <option value="">Chọn Phòng (tùy chọn)</option>
+                <option value="">Chọn Phòng</option>
                 {rooms.map((room) => (
                   <option key={room.id} value={room.id}>
                     {room.name}
@@ -562,7 +580,9 @@ export const LocationTransferSetupScreen: React.FC<
                 aria-hidden="true"
               />
               <span className="text-[13px] font-medium leading-[19px]">
-                Chưa chọn vị trí đích → Không cho quét EPC
+                {selectedWarehouseId
+                  ? 'Vui lòng chọn vị trí đích cụ thể dưới cấp Kho (Phòng, Kệ hoặc Ô) trước khi thêm SKU hoặc quét EPC'
+                  : 'Chưa chọn vị trí đích → Không cho quét EPC'}
               </span>
             </div>
           ) : (
@@ -630,6 +650,15 @@ export const LocationTransferSetupScreen: React.FC<
                 openEpcDetail({
                   skuKey: group.skuKey,
                   mode: group.invalidCount > 0 ? 'INVALID' : 'VALID',
+                  originPath: P3_ROUTE_PATHS.SETUP,
+                });
+                onNavigate(P3_ROUTE_PATHS.EPC_DETAIL);
+              }}
+              onOpenUnscannedSkuDetail={(sku) => {
+                openEpcDetail({
+                  skuKey: sku.skuId,
+                  mode: 'UNSCANNED',
+                  originPath: P3_ROUTE_PATHS.SETUP,
                 });
                 onNavigate(P3_ROUTE_PATHS.EPC_DETAIL);
               }}
@@ -673,9 +702,10 @@ export const LocationTransferSetupScreen: React.FC<
         ariaLabel="Thao tác chuyển vị trí"
       />
 
-      {/* Multi-Select Snapshot-Scoped SKU Picker Modal */}
+      {/* Multi-Select Warehouse-Scoped Movable SKU Picker Modal */}
       <LocationSkuPickerModal
         open={skuPickerOpen}
+        movableCatalog={warehouseMovableCatalog}
         snapshot={destinationSnapshot}
         alreadyAddedSkuIds={alreadyAddedSkuIds}
         onClose={() => setSkuPickerOpen(false)}

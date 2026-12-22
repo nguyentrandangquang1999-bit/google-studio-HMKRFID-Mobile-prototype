@@ -1,6 +1,6 @@
 import {
-  buildP3WarehouseScopeId,
   extractP3WarehouseScopeId,
+  P3EpcCurrentLocationPresentation,
   P3LocationScopeLevel,
   QrDestinationScopeValidationResult,
   QrLocationErrorCode,
@@ -13,6 +13,14 @@ import {
   LocationType,
   SharedDomainDataset,
 } from '../../../domain/models/types';
+
+export function isEligibleP3TransferDestinationLevel(
+  scopeLevel: P3LocationScopeLevel | null | undefined
+): boolean {
+  return (
+    scopeLevel === 'ROOM' || scopeLevel === 'SHELF' || scopeLevel === 'BIN'
+  );
+}
 
 export function getP3ScopeLevelLabel(
   scopeLevel: P3LocationScopeLevel | undefined
@@ -254,16 +262,14 @@ export function validateLeafDestinationLocation(
 }
 
 /**
- * Phase 08 Refinement #13 (REQ-01):
- * Resolves ANY valid destination scope across the 4-level Location Tree:
- * Kho (WAREHOUSE) -> Phòng (ROOM) -> Kệ (SHELF) -> Ô (BIN)
+ * Phase 08 Refinement #17 (A05):
+ * Resolves valid storage destination scopes for P3 Location Transfer across:
+ * Kho (working warehouse scope) -> Phòng (ROOM) -> Kệ (SHELF) -> Ô (BIN)
  * strictly within `activeWarehouseId`.
  *
- * Canonical physical addressability mapping (zero synthetic Location entities):
- * - BIN -> `EPC.locationId = bin.id` (existing Location entity)
- * - SHELF -> `EPC.locationId = shelf.id` (existing Location entity)
- * - ROOM -> `EPC.locationId = room.id` (existing Location entity)
- * - WAREHOUSE -> `EPC.locationId = null` (canonical warehouse-level placement within activeWarehouseId)
+ * Destination Eligibility Contract:
+ * - `Kho` (`WAREHOUSE`) defines working warehouse scope ONLY and is NOT an eligible P3 transfer destination.
+ * - Valid P3 destinations MUST be below Warehouse level: `ROOM`, `SHELF`, or `BIN` (drilling down to `BIN` is optional).
  */
 export function resolveP3DestinationScope(
   dataset: SharedDomainDataset,
@@ -289,7 +295,7 @@ export function resolveP3DestinationScope(
     };
   }
 
-  // 1. WAREHOUSE scope (WH_SCOPE:{whId} or direct warehouse.id)
+  // 1. WAREHOUSE scope (WH_SCOPE:{whId} or direct warehouse.id) — blocked as P3 transfer destination (Refinement #17 A05)
   const extractedWhId = extractP3WarehouseScopeId(trimmed);
   const directWarehouse =
     dataset.warehouses.find((w) => w.id === (extractedWhId ?? trimmed)) ?? null;
@@ -311,32 +317,11 @@ export function resolveP3DestinationScope(
       };
     }
 
-    const activeWarehouseLocationIds = Array.from(
-      new Set(
-        dataset.locations
-          .filter((l) => l.warehouseId === candidateWh.id && l.active !== false)
-          .map((l) => l.id)
-      )
-    );
-
     return {
-      valid: true,
-      scope: {
-        scopeLevel: 'WAREHOUSE',
-        scopeId: buildP3WarehouseScopeId(candidateWh.id),
-        targetPhysicalLocationId: null,
-        warehouseId: candidateWh.id,
-        warehouseName: candidateWh.name,
-        roomId: null,
-        roomName: null,
-        shelfId: null,
-        shelfName: null,
-        binId: null,
-        binName: null,
-        displayName: candidateWh.name,
-        fullPath: candidateWh.name,
-        descendantLocationIds: activeWarehouseLocationIds,
-      },
+      valid: false,
+      errorCode: 'NOT_STORAGE_DESTINATION',
+      errorMessage:
+        'Vui lòng chọn vị trí đích cụ thể dưới cấp Kho (Phòng, Kệ hoặc Ô).',
     };
   }
 
@@ -494,7 +479,7 @@ export function resolveP3DestinationScope(
 }
 
 /**
- * Lists all selectable canonical 4-level scopes (Kho, Phòng, Kệ, Ô) in `activeWarehouseId`
+ * Lists all selectable canonical storage destination scopes (Phòng, Kệ, Ô) in `activeWarehouseId`
  * along with their canonical QR code (if available) for QR simulation and filter selectors.
  */
 export function getSelectableP3ScopesForWarehouse(
@@ -505,15 +490,6 @@ export function getSelectableP3ScopesForWarehouse(
     [];
   const wh = dataset.warehouses.find((w) => w.id === activeWarehouseId);
   if (!wh) return results;
-
-  const whRes = resolveP3DestinationScope(
-    dataset,
-    activeWarehouseId,
-    buildP3WarehouseScopeId(wh.id)
-  );
-  if (whRes.valid && whRes.scope) {
-    results.push({ scope: whRes.scope, qrCode: `QR-${wh.id}` });
-  }
 
   const rooms = getRoomsForWarehouse(dataset, activeWarehouseId);
   for (const room of rooms) {
@@ -680,24 +656,20 @@ export function validateQrCodeForDestinationScope(
         `QR-${w.id}`.toUpperCase() === normalizedUpper
     );
     if (matchedWarehouse) {
-      const whScope = resolveP3DestinationScope(
-        dataset,
-        activeWarehouseId,
-        buildP3WarehouseScopeId(matchedWarehouse.id)
-      );
-      if (!whScope.valid || !whScope.scope) {
+      if (matchedWarehouse.id !== activeWarehouseId) {
         return {
           valid: false,
           rawQrCode: normalized,
-          errorCode: whScope.errorCode ?? 'WRONG_WAREHOUSE',
-          errorMessage: whScope.errorMessage ?? 'Kho không hợp lệ.',
+          errorCode: 'WRONG_WAREHOUSE',
+          errorMessage: 'Vị trí không thuộc kho đang làm việc.',
         };
       }
       return {
-        valid: true,
+        valid: false,
         rawQrCode: normalized,
-        scopeId: whScope.scope.scopeId,
-        scope: whScope.scope,
+        errorCode: 'NOT_STORAGE_DESTINATION',
+        errorMessage:
+          'Không thể chọn cấp Kho làm vị trí đích. Vui lòng quét QR vị trí cấp Phòng, Kệ hoặc Ô.',
       };
     }
 
@@ -733,14 +705,116 @@ export function validateQrCodeForDestinationScope(
 }
 
 /**
+ * Phase 08 Refinement #17 (A02 & A03):
+ * Resolves the authoritative stored current location hierarchy of an EPC from live domain data.
+ * - Never fabricates locations and NEVER substitutes destination location.
+ * - Supports full ancestor hierarchy (`Kho A > Phòng 1`, `Kho A > Phòng 1 > Kệ 2`, `Kho A > Phòng 1 > Kệ 2 > Ô 2.1`).
+ * - When `locationId === null`, returns `fullHierarchyPath: 'Kho A'` and `subLocationNote: 'Chưa gán vị trí cụ thể'`.
+ */
+export function resolveP3EpcCurrentLocationPresentation(
+  dataset: SharedDomainDataset,
+  warehouseId: string | null | undefined,
+  locationId: string | null | undefined
+): P3EpcCurrentLocationPresentation {
+  const wh = warehouseId
+    ? dataset.warehouses.find((w) => w.id === warehouseId)
+    : undefined;
+  const effectiveWarehouseId = wh?.id ?? warehouseId ?? 'UNKNOWN_WH';
+  const warehouseName = wh?.name ?? warehouseId ?? 'Kho không xác định';
+
+  if (!locationId) {
+    return {
+      warehouseId: effectiveWarehouseId,
+      warehouseName,
+      locationId: null,
+      fullHierarchyPath: warehouseName,
+      isUnassignedSubLocation: true,
+      subLocationNote: 'Chưa gán vị trí cụ thể',
+      inlineDisplayLabel: `${warehouseName} · Chưa gán vị trí cụ thể`,
+      locationBucketKey: `${effectiveWarehouseId}::__UNASSIGNED__`,
+    };
+  }
+
+  const extractedWhId = extractP3WarehouseScopeId(locationId);
+  if (extractedWhId) {
+    const whNode = dataset.warehouses.find((w) => w.id === extractedWhId);
+    const whNodeName = whNode?.name ?? warehouseName;
+    return {
+      warehouseId: whNode?.id ?? effectiveWarehouseId,
+      warehouseName: whNodeName,
+      locationId: null,
+      fullHierarchyPath: whNodeName,
+      isUnassignedSubLocation: true,
+      subLocationNote: 'Chưa gán vị trí cụ thể',
+      inlineDisplayLabel: `${whNodeName} · Chưa gán vị trí cụ thể`,
+      locationBucketKey: `${whNode?.id ?? effectiveWarehouseId}::__UNASSIGNED__`,
+    };
+  }
+
+  const locById = new Map(dataset.locations.map((l) => [l.id, l]));
+  const leafOrNode = locById.get(locationId);
+  if (!leafOrNode) {
+    const fallbackPath = `${warehouseName} > ${locationId}`;
+    return {
+      warehouseId: effectiveWarehouseId,
+      warehouseName,
+      locationId,
+      fullHierarchyPath: fallbackPath,
+      isUnassignedSubLocation: false,
+      subLocationNote: null,
+      inlineDisplayLabel: fallbackPath,
+      locationBucketKey: locationId,
+    };
+  }
+
+  const nodeOwnerWh =
+    dataset.warehouses.find((w) => w.id === leafOrNode.warehouseId) ?? wh;
+  const resolvedWhId = nodeOwnerWh?.id ?? leafOrNode.warehouseId;
+  const resolvedWhName = nodeOwnerWh?.name ?? warehouseName;
+
+  const ancestorNames: string[] = [];
+  const visited = new Set<string>();
+  let cursor: Location | undefined = leafOrNode;
+  while (cursor && !visited.has(cursor.id)) {
+    visited.add(cursor.id);
+    ancestorNames.unshift(cursor.name);
+    cursor = cursor.parentLocationId
+      ? locById.get(cursor.parentLocationId)
+      : undefined;
+  }
+
+  const fullHierarchyPath = [resolvedWhName, ...ancestorNames].join(' > ');
+  return {
+    warehouseId: resolvedWhId,
+    warehouseName: resolvedWhName,
+    locationId,
+    fullHierarchyPath,
+    isUnassignedSubLocation: false,
+    subLocationNote: null,
+    inlineDisplayLabel: fullHierarchyPath,
+    locationBucketKey: locationId,
+  };
+}
+
+/**
  * Human-readable location display name for diagnostics/EPC detail/history screens,
  * supporting Kho, Phòng, Kệ, Ô scopes and legacy flat Foundation locations.
  */
 export function formatLocationDisplayLabel(
   dataset: SharedDomainDataset,
-  locationId: string | null | undefined
+  locationId: string | null | undefined,
+  warehouseId?: string | null
 ): string {
-  if (!locationId) return 'Chưa gán vị trí';
+  if (!locationId) {
+    if (warehouseId) {
+      return resolveP3EpcCurrentLocationPresentation(
+        dataset,
+        warehouseId,
+        null
+      ).inlineDisplayLabel;
+    }
+    return 'Chưa gán vị trí';
+  }
 
   const extractedWhId = extractP3WarehouseScopeId(locationId);
   if (extractedWhId) {
@@ -755,15 +829,11 @@ export function formatLocationDisplayLabel(
 
   const loc = dataset.locations.find((l) => l.id === locationId);
   if (loc) {
-    const resolvedScope = resolveP3DestinationScope(
+    return resolveP3EpcCurrentLocationPresentation(
       dataset,
       loc.warehouseId,
       loc.id
-    );
-    if (resolvedScope.valid && resolvedScope.scope) {
-      return resolvedScope.scope.fullPath;
-    }
-    return `${loc.name} (${loc.code})`;
+    ).fullHierarchyPath;
   }
 
   return locationId;

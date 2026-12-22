@@ -644,10 +644,17 @@ test('REQ-05: resolveNonRfidQuantityVisualState covers full matrix & strict prec
   assert.equal(excess.excessCount, 2);
   assert.equal(excess.shortageCount, 0);
 
-  // Invalid values ALWAYS take precedence over Shortage / Excess
-  for (const invalidVal of ['a', '-1', '1.5', '', '   ']) {
+  // Malformed values resolve to INVALID; empty/whitespace values resolve to EMPTY (Refinement #17 B01)
+  for (const invalidVal of ['a', '-1', '1.5']) {
     const res = resolveNonRfidQuantityVisualState(10, invalidVal);
     assert.equal(res.state, 'INVALID', `Expected INVALID for "${invalidVal}"`);
+    assert.equal(res.validation.valid, false);
+    assert.equal(res.shortageCount, 0);
+    assert.equal(res.excessCount, 0);
+  }
+  for (const emptyVal of ['', '   ']) {
+    const res = resolveNonRfidQuantityVisualState(10, emptyVal);
+    assert.equal(res.state, 'EMPTY', `Expected EMPTY for "${emptyVal}"`);
     assert.equal(res.validation.valid, false);
     assert.equal(res.shortageCount, 0);
     assert.equal(res.excessCount, 0);

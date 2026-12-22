@@ -853,7 +853,11 @@ export function completeLocationTransfer(
         );
         const isReturnedTemp = targetType !== InventoryType.ACTIVE_RFID;
         const sourceLocId = entity.locationId ?? null;
-        const sourceLocPath = formatLocationDisplayLabel(dataset, sourceLocId);
+        const sourceLocPath = formatLocationDisplayLabel(
+          dataset,
+          sourceLocId,
+          params.activeWarehouseId
+        );
         distinctSourceLabels.add(sourceLocPath);
 
         const deducted = deductSourceBucketByType(

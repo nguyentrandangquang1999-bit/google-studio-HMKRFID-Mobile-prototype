@@ -3,6 +3,12 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
 import {
+  ActiveEpcLookupBanner,
+  EpcLookupEmptyStateCard,
+  SingleEpcLookupScannerModal,
+  useDocumentEpcLookup,
+} from '../../../components/shared/DocumentEpcLookupControls';
+import {
   GlobalListFilterBar,
   GlobalListStatusTag,
 } from '../../../components/shared/GlobalListFilterBar';
@@ -24,10 +30,10 @@ import { useEpcDisposal } from '../state/EpcDisposalContext';
 
 /**
  * P7 Disposal Document List Screen — Source 2885:390 (02/06 REMASTERED).
- * Standardized to Global Search & Filter Standard (Phase 08 Refinement #11 REQ-03).
+ * Standardized to Global Search & Filter Standard (Phase 08 Refinement #11 REQ-03 + Refinement #17 Part C).
  * - Title: "Danh sách Phiếu Xuất huỷ"
- * - Search Bar + Lọc button + rounded Status Filter Tags (Tất cả / Tạm / Hoàn thành / Đã hủy)
- * - Strictly scoped to activeWarehouseId
+ * - Search Bar + Quét EPC + Lọc button + rounded Status Filter Tags (Tất cả / Tạm / Hoàn thành / Đã hủy)
+ * - Strictly scoped to activeWarehouseId and DISPOSE_EPC RBAC capability
  * - Empty states + Speed-dial FAB ("Tạo phiếu xuất huỷ") that opens Create Setup without creating a draft.
  */
 export const EpcDisposalListScreen: React.FC<ModuleRouteRendererProps> = ({
@@ -36,6 +42,7 @@ export const EpcDisposalListScreen: React.FC<ModuleRouteRendererProps> = ({
   onBack,
 }) => {
   const {
+    dataset,
     disposalDocuments,
     listSearchQuery,
     setListSearchQuery,
@@ -51,6 +58,12 @@ export const EpcDisposalListScreen: React.FC<ModuleRouteRendererProps> = ({
     useState<DisposalListAdvancedFilters>(DEFAULT_DISPOSAL_LIST_FILTERS);
   const [filterSheetOpen, setFilterSheetOpen] = useState(false);
 
+  const epcLookup = useDocumentEpcLookup({
+    dataset,
+    moduleKey: 'P7_EPC_DISPOSAL',
+    activeWarehouseId: activeWarehouse.id,
+  });
+
   const { checkPermission } = useActorPermission();
   const disposalPerm = checkPermission(
     AppCapability.DISPOSE_EPC,
@@ -62,7 +75,7 @@ export const EpcDisposalListScreen: React.FC<ModuleRouteRendererProps> = ({
     toggleMenu: toggleFabMenu,
     collapseMenu: collapseFabMenu,
   } = useAdaptiveFloatingMenu({
-    hidden: !disposalPerm.allowed || filterSheetOpen,
+    hidden: !disposalPerm.allowed || filterSheetOpen || epcLookup.scannerOpen,
     menuContainerRef: fabContainerRef,
   });
 
@@ -79,16 +92,22 @@ export const EpcDisposalListScreen: React.FC<ModuleRouteRendererProps> = ({
     [disposalDocuments, activeWarehouse.id]
   );
 
+  const epcScopedDisposalDocuments = useMemo(() => {
+    if (!epcLookup.activeLookup) return disposalDocuments;
+    const matchedSet = new Set(epcLookup.activeLookup.matchedDocumentIds);
+    return disposalDocuments.filter((doc) => matchedSet.has(doc.id));
+  }, [disposalDocuments, epcLookup.activeLookup]);
+
   const filteredResult = useMemo(
     () =>
-      filterDisposalDocumentsWithCounts(disposalDocuments, {
+      filterDisposalDocumentsWithCounts(epcScopedDisposalDocuments, {
         activeWarehouseId: activeWarehouse.id,
         searchQuery: listSearchQuery,
         statusTab: listStatusTab,
         filters: advancedFilters,
       }),
     [
-      disposalDocuments,
+      epcScopedDisposalDocuments,
       activeWarehouse.id,
       listSearchQuery,
       listStatusTab,
@@ -126,6 +145,12 @@ export const EpcDisposalListScreen: React.FC<ModuleRouteRendererProps> = ({
     onNavigate(P7_ROUTE_PATHS.DETAIL);
   };
 
+  const handleRevealAllEpcMatches = () => {
+    setListStatusTab('ALL');
+    setAdvancedFilters(DEFAULT_DISPOSAL_LIST_FILTERS);
+    setListSearchQuery('');
+  };
+
   const hasSearchQuery = listSearchQuery.trim().length > 0;
   const hasAnyActiveFilter =
     hasSearchQuery ||
@@ -142,12 +167,26 @@ export const EpcDisposalListScreen: React.FC<ModuleRouteRendererProps> = ({
         sourceReference="2885:390"
       />
 
-      {/* Global Search, Filter Button & Rounded Status Filter Tags (REQ-03) */}
+      {/* Global Search, EPC Lookup, Filter Button & Rounded Status Filter Tags */}
       <GlobalListFilterBar
         searchQuery={listSearchQuery}
         onSearchChange={setListSearchQuery}
         searchPlaceholder="Tìm theo mã phiếu..."
         searchAriaLabel="Tìm theo mã phiếu"
+        onOpenEpcLookup={epcLookup.openScanner}
+        hasActiveEpcLookup={epcLookup.isLookupActive}
+        epcLookupBanner={
+          <ActiveEpcLookupBanner
+            lookupResult={epcLookup.activeLookup}
+            visibleMatchCount={filteredDocs.length}
+            totalModuleMatchCount={
+              epcLookup.activeLookup?.matchedDocumentIds.length ?? 0
+            }
+            onClearLookup={epcLookup.clearLookup}
+            onRevealAllMatched={handleRevealAllEpcMatches}
+            onRetryLookup={epcLookup.retryLookup}
+          />
+        }
         onOpenFilter={() => setFilterSheetOpen(true)}
         filterAriaLabel="Mở bộ lọc Phiếu Xuất huỷ"
         activeFilterCount={filteredResult.activeFilterCount}
@@ -189,7 +228,18 @@ export const EpcDisposalListScreen: React.FC<ModuleRouteRendererProps> = ({
           </div>
         )}
 
-        {warehouseDocsCount === 0 ? (
+        {epcLookup.activeLookup && filteredDocs.length === 0 ? (
+          <EpcLookupEmptyStateCard
+            lookupResult={epcLookup.activeLookup}
+            totalModuleMatchCount={
+              epcLookup.activeLookup.matchedDocumentIds.length
+            }
+            onClearLookup={epcLookup.clearLookup}
+            onRevealAllMatched={handleRevealAllEpcMatches}
+            onRetryLookup={epcLookup.retryLookup}
+            onRescanEpc={epcLookup.openScanner}
+          />
+        ) : warehouseDocsCount === 0 ? (
           <div className="mt-[48px] px-[16px] py-[32px] flex flex-col items-center text-center">
             <div className="w-[64px] h-[64px] rounded-full bg-[#F3F4F6] flex items-center justify-center text-[#99A1AF]">
               <FileX2 size={30} aria-hidden="true" />
@@ -242,7 +292,7 @@ export const EpcDisposalListScreen: React.FC<ModuleRouteRendererProps> = ({
       </main>
 
       {/* Adaptive Speed-Dial FAB (default expanded, scroll-aware, zero darkened backdrop) */}
-      {disposalPerm.allowed && !filterSheetOpen && (
+      {disposalPerm.allowed && !filterSheetOpen && !epcLookup.scannerOpen && (
         <div
           ref={fabContainerRef}
           data-adaptive-fab="true"
@@ -289,6 +339,15 @@ export const EpcDisposalListScreen: React.FC<ModuleRouteRendererProps> = ({
         onApply={setAdvancedFilters}
         onReset={() => setAdvancedFilters(DEFAULT_DISPOSAL_LIST_FILTERS)}
         onClose={() => setFilterSheetOpen(false)}
+      />
+
+      <SingleEpcLookupScannerModal
+        open={epcLookup.scannerOpen}
+        moduleKey="P7_EPC_DISPOSAL"
+        warehouseName={activeWarehouse.name}
+        sampleCandidates={epcLookup.sampleCandidates}
+        onCaptureSingleEpc={epcLookup.executeSingleEpcCapture}
+        onCancel={epcLookup.closeScanner}
       />
     </MobileAppShell>
   );

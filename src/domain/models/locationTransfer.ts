@@ -60,6 +60,10 @@ export interface P3SkuEpcGroup {
   validCount: number;
   invalidCount: number;
   isUnresolved: boolean;
+  /** Count of distinct current location buckets across validEpcs in this group */
+  validDistinctLocationCount?: number;
+  /** Concise current location summary across validEpcs: single path if 1 location, or '03 vị trí' if multiple */
+  validCurrentLocationSummary?: string | null;
 }
 
 export interface P3GroupedEpcSummary {
@@ -73,12 +77,67 @@ export interface P3GroupedEpcSummary {
 
 export type P3ResultTabKey = 'UNSCANNED' | 'VALID' | 'INVALID';
 
+export interface P3EpcCurrentLocationPresentation {
+  warehouseId: string;
+  warehouseName: string;
+  locationId: string | null;
+  /** Full stored hierarchy path, e.g. 'Kho A', 'Kho A > Phòng 1', 'Kho A > Phòng 1 > Kệ 2', 'Kho A > Phòng 1 > Kệ 2 > Ô 2.1' */
+  fullHierarchyPath: string;
+  /** True when locationId is null (assigned at warehouse root without specific sub-location) */
+  isUnassignedSubLocation: boolean;
+  /** Sub-location note when locationId is null: 'Chưa gán vị trí cụ thể' */
+  subLocationNote: string | null;
+  /** Single-line presentation, e.g. 'Kho A > Phòng 1 > Kệ 2' or 'Kho A · Chưa gán vị trí cụ thể' */
+  inlineDisplayLabel: string;
+  /** Deterministic bucket key for counting distinct current locations */
+  locationBucketKey: string;
+}
+
+export interface P3MovableExpectedEpcItem {
+  epcId: string;
+  epcCode: string;
+  skuId: string;
+  warehouseId: string;
+  locationId: string | null;
+  lifecycleState: string;
+  currentLocation: P3EpcCurrentLocationPresentation;
+}
+
+export interface P3MovableWarehouseSkuItem {
+  skuId: string;
+  skuCode: string;
+  skuName: string;
+  epcs: P3MovableExpectedEpcItem[];
+  epcCount: number;
+  distinctCurrentLocationCount: number;
+  currentLocationSummary: string;
+}
+
+export interface P3WarehouseMovableSkuCatalog {
+  warehouseId: string;
+  warehouseName: string;
+  destinationScopeId: string;
+  destinationScopeLevel: P3LocationScopeLevel;
+  destinationFullPath: string;
+  targetPhysicalLocationId: string;
+  skuItems: P3MovableWarehouseSkuItem[];
+  totalMovableEpcCount: number;
+}
+
 export interface P3UnscannedLocalSkuItem {
   skuId: string;
   skuCode: string;
   skuName: string;
   /** Optional snapshot EPC count in the currently selected location scope */
   snapshotEpcCount?: number;
+  /** Expected movable EPC count across the working warehouse for the chosen destination */
+  expectedMovableEpcCount: number;
+  /** Expected movable EPC items with their actual current location hierarchy */
+  expectedMovableEpcs: P3MovableExpectedEpcItem[];
+  /** Count of distinct current location buckets across expectedMovableEpcs */
+  distinctCurrentLocationCount: number;
+  /** Concise current location summary: single path if 1 location, or '03 vị trí' if multiple */
+  currentLocationSummary: string;
 }
 
 export type P3LocationScopeLevel = 'WAREHOUSE' | 'ROOM' | 'SHELF' | 'BIN';
@@ -113,6 +172,7 @@ export type QrLocationErrorCode =
   | 'LOCATION_NOT_FOUND'
   | 'WRONG_WAREHOUSE'
   | 'NOT_LEAF_BIN'
+  | 'NOT_STORAGE_DESTINATION'
   | 'INACTIVE_LOCATION'
   | 'BROKEN_HIERARCHY'
   | 'RACE_CONDITION';

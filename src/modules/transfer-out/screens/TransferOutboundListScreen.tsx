@@ -2,6 +2,12 @@ import { CheckCircle2, Plus, X } from 'lucide-react';
 import React, { useMemo, useRef, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import {
+  ActiveEpcLookupBanner,
+  EpcLookupEmptyStateCard,
+  SingleEpcLookupScannerModal,
+  useDocumentEpcLookup,
+} from '../../../components/shared/DocumentEpcLookupControls';
 import { UnsavedWorkflowRecoveryBanner } from '../../../components/shared/DraftRecoveryControls';
 import {
   GlobalListFilterBar,
@@ -26,7 +32,8 @@ import { useTransferWorkflow } from '../state/TransferWorkflowContext';
 
 /**
  * Outbound Transfer List Screen (192:369, 192:1116, 192:1303, 192:1400, 192:1497).
- * Strictly scoped to activeWarehouseId with live counters, 7-field filter sheet (204:2), and speed-dial FAB.
+ * Strictly scoped to activeWarehouseId with live counters, 7-field filter sheet (204:2),
+ * Single-EPC Document Search (Refinement #17 Part C), and speed-dial FAB.
  */
 export const TransferOutboundListScreen: React.FC<ModuleRouteRendererProps> = ({
   activeWarehouse,
@@ -55,13 +62,19 @@ export const TransferOutboundListScreen: React.FC<ModuleRouteRendererProps> = ({
   } = useTransferWorkflow();
 
   const [filterSheetOpen, setFilterSheetOpen] = useState(false);
+  const epcLookup = useDocumentEpcLookup({
+    dataset,
+    moduleKey: 'P1_TRANSFER_OUT',
+    activeWarehouseId: activeWarehouse.id,
+  });
+
   const fabContainerRef = useRef<HTMLDivElement | null>(null);
   const {
     open: fabOpen,
     toggleMenu: toggleFabMenu,
     collapseMenu: collapseFabMenu,
   } = useAdaptiveFloatingMenu({
-    hidden: filterSheetOpen,
+    hidden: filterSheetOpen || epcLookup.scannerOpen,
     menuContainerRef: fabContainerRef,
   });
 
@@ -73,9 +86,15 @@ export const TransferOutboundListScreen: React.FC<ModuleRouteRendererProps> = ({
     [transferDocuments, activeWarehouse.id]
   );
 
+  const epcScopedTransferDocuments = useMemo(() => {
+    if (!epcLookup.activeLookup) return transferDocuments;
+    const matchedSet = new Set(epcLookup.activeLookup.matchedDocumentIds);
+    return transferDocuments.filter((doc) => matchedSet.has(doc.id));
+  }, [transferDocuments, epcLookup.activeLookup]);
+
   const filtered = useMemo(
     () =>
-      filterTransferDocuments(transferDocuments, {
+      filterTransferDocuments(epcScopedTransferDocuments, {
         sourceWarehouseId: activeWarehouse.id,
         searchQuery: listSearchQuery,
         statusTab: listStatusTab,
@@ -83,7 +102,7 @@ export const TransferOutboundListScreen: React.FC<ModuleRouteRendererProps> = ({
         warehouses: dataset.warehouses,
       }),
     [
-      transferDocuments,
+      epcScopedTransferDocuments,
       activeWarehouse.id,
       listSearchQuery,
       listStatusTab,
@@ -135,6 +154,12 @@ export const TransferOutboundListScreen: React.FC<ModuleRouteRendererProps> = ({
     onNavigate(P1_ROUTE_PATHS.CREATE_SETUP);
   };
 
+  const handleRevealAllEpcMatches = () => {
+    setListStatusTab('ALL');
+    clearAppliedFilters();
+    setListSearchQuery('');
+  };
+
   const statusTags: GlobalListStatusTag[] = [
     { id: 'ALL', label: 'Tất cả', count: filtered.allCount },
     { id: 'DRAFT', label: 'Tạm', count: filtered.draftCount },
@@ -172,13 +197,27 @@ export const TransferOutboundListScreen: React.FC<ModuleRouteRendererProps> = ({
         sourceReference={listSourceNodeId}
       />
 
-      {/* Sticky Global Search + Filter + Rounded Status Filter Tags (REQ-03) */}
+      {/* Sticky Global Search + EPC Lookup + Filter + Rounded Status Filter Tags */}
       <div className="sticky top-[61px] z-10">
         <GlobalListFilterBar
           searchQuery={listSearchQuery}
           onSearchChange={setListSearchQuery}
           searchPlaceholder="Tìm mã phiếu, người tạo, kho..."
           searchAriaLabel="Tìm kiếm phiếu chuyển hàng"
+          onOpenEpcLookup={epcLookup.openScanner}
+          hasActiveEpcLookup={epcLookup.isLookupActive}
+          epcLookupBanner={
+            <ActiveEpcLookupBanner
+              lookupResult={epcLookup.activeLookup}
+              visibleMatchCount={filtered.items.length}
+              totalModuleMatchCount={
+                epcLookup.activeLookup?.matchedDocumentIds.length ?? 0
+              }
+              onClearLookup={epcLookup.clearLookup}
+              onRevealAllMatched={handleRevealAllEpcMatches}
+              onRetryLookup={epcLookup.retryLookup}
+            />
+          }
           onOpenFilter={() => setFilterSheetOpen(true)}
           filterAriaLabel="Mở bộ lọc phiếu chuyển hàng"
           activeFilterCount={filtered.activeFilterCount}
@@ -250,7 +289,18 @@ export const TransferOutboundListScreen: React.FC<ModuleRouteRendererProps> = ({
           />
         ))}
 
-        {warehouseDocsCount === 0 ? (
+        {epcLookup.activeLookup && filtered.items.length === 0 ? (
+          <EpcLookupEmptyStateCard
+            lookupResult={epcLookup.activeLookup}
+            totalModuleMatchCount={
+              epcLookup.activeLookup.matchedDocumentIds.length
+            }
+            onClearLookup={epcLookup.clearLookup}
+            onRevealAllMatched={handleRevealAllEpcMatches}
+            onRetryLookup={epcLookup.retryLookup}
+            onRescanEpc={epcLookup.openScanner}
+          />
+        ) : warehouseDocsCount === 0 ? (
           <div
             data-source-node-id="192:369"
             className="mt-[48px] flex flex-col items-center justify-center text-center px-[20px]"
@@ -303,7 +353,7 @@ export const TransferOutboundListScreen: React.FC<ModuleRouteRendererProps> = ({
       </main>
 
       {/* Adaptive Speed-Dial FAB (default expanded, scroll-aware, zero darkened backdrop) */}
-      {!filterSheetOpen && (
+      {!filterSheetOpen && !epcLookup.scannerOpen && (
         <div
           ref={fabContainerRef}
           data-adaptive-fab="true"
@@ -348,6 +398,15 @@ export const TransferOutboundListScreen: React.FC<ModuleRouteRendererProps> = ({
         onApply={setAppliedFilters}
         onClear={clearAppliedFilters}
         onClose={() => setFilterSheetOpen(false)}
+      />
+
+      <SingleEpcLookupScannerModal
+        open={epcLookup.scannerOpen}
+        moduleKey="P1_TRANSFER_OUT"
+        warehouseName={activeWarehouse.name}
+        sampleCandidates={epcLookup.sampleCandidates}
+        onCaptureSingleEpc={epcLookup.executeSingleEpcCapture}
+        onCancel={epcLookup.closeScanner}
       />
     </MobileAppShell>
   );

@@ -58,6 +58,7 @@ import {
 } from '../modules/location-transfer/services/locationTransferService';
 import {
   buildP3LocationScopeSnapshot,
+  buildP3WarehouseMovableSkuCatalog,
   computeP3UnscannedLocalSkus,
   groupP3RecordedEpcsBySku,
   mergeP3ScanBatchIntoOperation,
@@ -115,15 +116,14 @@ runTest('GROUP_A', 'A1_RESOLVE_ALL_4_LEVELS_AND_PHYSICAL_MAPPING', () => {
   const repo = createSeededRepo();
   const snap = repo.getSnapshot();
 
+  // Superseded by Refinement #17 A05: WAREHOUSE-only is NOT an eligible P3 storage destination
   const whRes = resolveP3DestinationScope(
     snap,
     'WH-A',
     buildP3WarehouseScopeId('WH-A')
   );
-  assert.equal(whRes.valid, true);
-  assert.equal(whRes.scope?.scopeLevel, 'WAREHOUSE');
-  assert.equal(whRes.scope?.targetPhysicalLocationId, null);
-  assert.equal(whRes.scope?.fullPath, 'Kho A');
+  assert.equal(whRes.valid, false);
+  assert.equal(whRes.errorCode, 'NOT_STORAGE_DESTINATION');
 
   const roomRes = resolveP3DestinationScope(snap, 'WH-A', 'LOC-A-R3');
   assert.equal(roomRes.valid, true);
@@ -149,13 +149,14 @@ runTest('GROUP_A', 'A1_RESOLVE_ALL_4_LEVELS_AND_PHYSICAL_MAPPING', () => {
   assert.equal(wrongWh.errorCode, 'WRONG_WAREHOUSE');
 });
 
-runTest('GROUP_A', 'A2_QR_VALIDATION_SUPPORTS_ALL_4_LEVELS', () => {
+runTest('GROUP_A', 'A2_QR_VALIDATION_SUPPORTS_STORAGE_DESTINATIONS_AND_BLOCKS_WH_ONLY', () => {
   const repo = createSeededRepo();
   const snap = repo.getSnapshot();
 
+  // Superseded by Refinement #17 A05: QR-WH-* blocked with NOT_STORAGE_DESTINATION
   const qrWh = validateQrCodeForDestinationScope(snap, 'QR-WH-A', 'WH-A');
-  assert.equal(qrWh.valid, true);
-  assert.equal(qrWh.scope?.scopeLevel, 'WAREHOUSE');
+  assert.equal(qrWh.valid, false);
+  assert.equal(qrWh.errorCode, 'NOT_STORAGE_DESTINATION');
 
   const qrRoom = validateQrCodeForDestinationScope(snap, 'QR-LOC-A-R3', 'WH-A');
   assert.equal(qrRoom.valid, true);
@@ -192,7 +193,7 @@ runTest('GROUP_A', 'A2_QR_VALIDATION_SUPPORTS_ALL_4_LEVELS', () => {
   assert.equal(wrongWhQr.errorCode, 'WRONG_WAREHOUSE');
 
   const scopes = getSelectableP3ScopesForWarehouse(snap, 'WH-A');
-  assert.ok(scopes.some((s) => s.scope.scopeLevel === 'WAREHOUSE'));
+  assert.equal(scopes.some((s) => s.scope.scopeLevel === 'WAREHOUSE'), false);
   assert.ok(scopes.some((s) => s.scope.scopeLevel === 'ROOM'));
   assert.ok(scopes.some((s) => s.scope.scopeLevel === 'SHELF'));
   assert.ok(scopes.some((s) => s.scope.scopeLevel === 'BIN'));
@@ -269,51 +270,48 @@ runTest('GROUP_A', 'A3_COMPLETE_TRANSFER_AT_ROOM_SHELF_AND_WAREHOUSE_LEVELS', ()
   );
   assert.equal(validateDomainDataset(repo.getSnapshot()).valid, true);
 
-  // 3. Move EPC79665596 (at LOC-A-R1-S1-B1) to WAREHOUSE level WH_SCOPE:WH-A (locationId = null)
-  const whScopeId = buildP3WarehouseScopeId('WH-A');
-  const validWhEpc = validateScannedEpcForLocationTransfer(repo.getSnapshot(), {
+  // 3. Move EPC79665596 (at LOC-A-R1-S1-B1) to BIN level LOC-A-R3-S2-B1 & reject WAREHOUSE-only scope (Refinement #17 A05)
+  const validBinEpc = validateScannedEpcForLocationTransfer(repo.getSnapshot(), {
     epcCode: 'EPC79665596',
     activeWarehouseId: 'WH-A',
-    destinationLocationId: whScopeId,
+    destinationLocationId: 'LOC-A-R3-S2-B1',
     scanMode: LocationScanMode.GLOBAL,
     selectedSkuId: null,
   });
   assert.equal(
-    validWhEpc.validationOutcome,
+    validBinEpc.validationOutcome,
     P3EpcValidationOutcome.VALID_LOCATION_TRANSFER
   );
-  // Already-at-warehouse-level EPC (EPC79669901, locationId = null) must be blocked as ALREADY_AT_DESTINATION
-  const alreadyAtWhEpc = validateScannedEpcForLocationTransfer(
-    repo.getSnapshot(),
-    {
-      epcCode: 'EPC79669901',
-      activeWarehouseId: 'WH-A',
-      destinationLocationId: whScopeId,
-      scanMode: LocationScanMode.GLOBAL,
-      selectedSkuId: null,
-    }
-  );
-  assert.equal(
-    alreadyAtWhEpc.validationOutcome,
-    P3EpcValidationOutcome.INVALID_ALREADY_AT_DESTINATION
-  );
 
-  const resWh = completeLocationTransfer(repo, {
-    operationId: 'R13-OP-WH',
+  const whScopeId = buildP3WarehouseScopeId('WH-A');
+  const blockedWhRes = completeLocationTransfer(repo, {
+    operationId: 'R13-OP-WH-BLOCKED',
     activeWarehouseId: 'WH-A',
     destinationLocationId: whScopeId,
     scanMode: LocationScanMode.GLOBAL,
     selectedSkuId: null,
-    recordedValidEpcs: [validWhEpc],
+    recordedValidEpcs: [validBinEpc],
     recordedInvalidEpcs: [],
   });
-  assert.equal(resWh.success, true);
-  assert.equal(resWh.operationRecord?.destinationScopeLevel, 'WAREHOUSE');
-  assert.equal(resWh.operationRecord?.documentCode, 'CVT-003');
+  assert.equal(blockedWhRes.success, false);
+  assert.equal(blockedWhRes.errorCode, 'INVALID_DESTINATION');
+
+  const resBin = completeLocationTransfer(repo, {
+    operationId: 'R13-OP-BIN',
+    activeWarehouseId: 'WH-A',
+    destinationLocationId: 'LOC-A-R3-S2-B1',
+    scanMode: LocationScanMode.GLOBAL,
+    selectedSkuId: null,
+    recordedValidEpcs: [validBinEpc],
+    recordedInvalidEpcs: [],
+  });
+  assert.equal(resBin.success, true);
+  assert.equal(resBin.operationRecord?.destinationScopeLevel, 'BIN');
+  assert.equal(resBin.operationRecord?.documentCode, 'CVT-003');
   assert.equal(
     repo.getSnapshot().epcs.find((e) => e.epcCode === 'EPC79665596')
       ?.locationId,
-    null
+    'LOC-A-R3-S2-B1'
   );
   // Zero synthetic Location entities created!
   assert.equal(repo.getSnapshot().locations.length, initialLocationCount);
@@ -373,24 +371,34 @@ runTest('GROUP_B', 'B1_DESTINATION_SCOPED_SNAPSHOT_DEDUPLICATED_AND_ACCURATE', (
   assert.equal(emptyBinSnap.totalEpcCount, 0);
   assert.equal(emptyBinSnap.skuItems.length, 0);
 
-  // Warehouse scope includes all active RFID EPCs in WH-A
+  // Warehouse-only scope is rejected as a P3 destination snapshot, while warehouse-wide movable catalog exposes all movable EPCs across WH-A (Refinement #17 A01 & A05)
   const whSnap = buildP3LocationScopeSnapshot(
     snap,
     'WH-A',
     buildP3WarehouseScopeId('WH-A')
   );
-  assert.ok(whSnap);
-  assert.ok(whSnap.totalEpcCount >= 4);
-  const whEpcIds = whSnap.skuItems.flatMap((s) => s.epcs.map((e) => e.epcId));
-  assert.equal(new Set(whEpcIds).size, whEpcIds.length);
+  assert.equal(whSnap, null);
 
-  // Unscanned SKU count hydration attaches snapshotEpcCount
+  const movableCatalog = buildP3WarehouseMovableSkuCatalog(
+    snap,
+    'WH-A',
+    'LOC-A-R3-S2-B1'
+  );
+  assert.ok(movableCatalog);
+  assert.ok(movableCatalog.totalMovableEpcCount >= 4);
+  const movableEpcIds = movableCatalog.skuItems.flatMap((s) =>
+    s.epcs.map((e) => e.epcId)
+  );
+  assert.equal(new Set(movableEpcIds).size, movableEpcIds.length);
+
+  // Unscanned SKU count hydration attaches snapshotEpcCount and expectedMovableEpcCount
   const grouping = groupP3RecordedEpcsBySku([], []);
   const unscanned = computeP3UnscannedLocalSkus(
     snap,
     ['SKU-RFID-A', 'SKU-RFID-B'],
     grouping,
-    binSnapshot
+    binSnapshot,
+    movableCatalog
   );
   assert.equal(unscanned.length, 2);
   assert.equal(

@@ -58,6 +58,16 @@ export const P3_HIERARCHICAL_LOCATIONS: Location[] = [
     active: true,
   },
   {
+    id: 'LOC-A-R1-S2',
+    warehouseId: 'WH-A',
+    code: 'A-P1-K2',
+    name: 'Kệ 2',
+    locationType: LocationType.SHELF,
+    parentLocationId: 'LOC-A-R1',
+    qrCode: 'QR-LOC-A-R1-S2',
+    active: true,
+  },
+  {
     id: 'LOC-A-R3',
     warehouseId: 'WH-A',
     code: 'A-P3',
@@ -95,6 +105,41 @@ export const P3_HIERARCHICAL_LOCATIONS: Location[] = [
     locationType: LocationType.BIN,
     parentLocationId: 'LOC-A-R3-S2',
     qrCode: 'QR-LOC-A-R3-S2-B2',
+    active: true,
+  },
+  // Additional same-warehouse Shelves & Sub-Zones in WH-A (preserves 3 ROOMs and 5 leaf BINs)
+  {
+    id: 'LOC-A-RECV-SHELF-2',
+    warehouseId: 'WH-A',
+    code: 'A-KE-PHAN-LOAI',
+    name: 'Kệ Phân Loại A',
+    locationType: LocationType.SHELF,
+    parentLocationId: 'LOC-A-RECV-ROOM',
+    qrCode: 'QR-LOC-A-RECV-SHELF-2',
+    active: true,
+  },
+  {
+    id: 'LOC-A-RECV-SHELF-3',
+    warehouseId: 'WH-A',
+    code: 'A-KE-TAM-LUU',
+    name: 'Kệ Tạm Lưu A',
+    locationType: LocationType.SHELF,
+    parentLocationId: 'LOC-A-RECV-ROOM',
+    qrCode: 'QR-LOC-A-RECV-SHELF-3',
+    active: true,
+  },
+  {
+    id: 'LOC-A-03',
+    warehouseId: 'WH-A',
+    code: 'A-03',
+    name: 'Khu trưng bày A-03',
+    active: true,
+  },
+  {
+    id: 'LOC-A-04',
+    warehouseId: 'WH-A',
+    code: 'A-04',
+    name: 'Khu đóng gói A-04',
     active: true,
   },
 
@@ -140,6 +185,16 @@ export const P3_HIERARCHICAL_LOCATIONS: Location[] = [
     active: true,
   },
   {
+    id: 'LOC-B-R1-S2',
+    warehouseId: 'WH-B',
+    code: 'B-P1-K2',
+    name: 'Kệ 2',
+    locationType: LocationType.SHELF,
+    parentLocationId: 'LOC-B-R1',
+    qrCode: 'QR-LOC-B-R1-S2',
+    active: true,
+  },
+  {
     id: 'LOC-B-R3',
     warehouseId: 'WH-B',
     code: 'B-P3',
@@ -179,7 +234,349 @@ export const P3_HIERARCHICAL_LOCATIONS: Location[] = [
     qrCode: 'QR-LOC-B-R3-S2-B2',
     active: true,
   },
+  // Additional same-warehouse Shelves & Sub-Zones in WH-B (preserves 3 ROOMs and 5 leaf BINs)
+  {
+    id: 'LOC-B-RECV-SHELF-2',
+    warehouseId: 'WH-B',
+    code: 'B-KE-PHAN-LOAI',
+    name: 'Kệ Phân Loại B',
+    locationType: LocationType.SHELF,
+    parentLocationId: 'LOC-B-RECV-ROOM',
+    qrCode: 'QR-LOC-B-RECV-SHELF-2',
+    active: true,
+  },
+  {
+    id: 'LOC-B-RECV-SHELF-3',
+    warehouseId: 'WH-B',
+    code: 'B-KE-TAM-LUU',
+    name: 'Kệ Tạm Lưu B',
+    locationType: LocationType.SHELF,
+    parentLocationId: 'LOC-B-RECV-ROOM',
+    qrCode: 'QR-LOC-B-RECV-SHELF-3',
+    active: true,
+  },
+  {
+    id: 'LOC-B-03',
+    warehouseId: 'WH-B',
+    code: 'B-03',
+    name: 'Khu trưng bày B-03',
+    active: true,
+  },
+  {
+    id: 'LOC-B-04',
+    warehouseId: 'WH-B',
+    code: 'B-04',
+    name: 'Khu đóng gói B-04',
+    active: true,
+  },
 ];
+
+const LEGACY_WHA_BULK_SOURCE_LOCATIONS: readonly string[] = [
+  'LOC-A-01',
+  'LOC-A-02',
+  'LOC-A-R1-S2-B1',
+  'LOC-A-R2',
+  'LOC-A-R2-S1',
+  'LOC-A-R2-S1-B1',
+  'LOC-A-R2-S1-B2',
+  'LOC-A-R2-S2',
+  'LOC-A-R2-S2-B1',
+  'LOC-A-R4',
+  'LOC-A-R4-S1',
+  'LOC-A-R4-S1-B1',
+  'LOC-A-R4-S1-B2',
+];
+
+const LEGACY_WHB_BULK_SOURCE_LOCATIONS: readonly string[] = [
+  'LOC-B-01',
+  'LOC-B-02',
+  'LOC-B-R1-S2-B1',
+  'LOC-B-R2',
+  'LOC-B-R2-S1',
+  'LOC-B-R2-S1-B1',
+  'LOC-B-R2-S1-B2',
+  'LOC-B-R2-S2',
+  'LOC-B-R2-S2-B1',
+  'LOC-B-R4',
+  'LOC-B-R4-S1',
+  'LOC-B-R4-S1-B1',
+  'LOC-B-R4-S1-B2',
+];
+
+/**
+ * Deterministic same-warehouse sub-location diversification map for bulk demo EPCs
+ * (`EPC-P1A-001..028` in `WH-A` and `EPC-P1B-001..020` in `WH-B`).
+ * - Distributes EPCs across varied sub-levels (`Phòng`, `Kệ`, `Ô`, flat zones, and unassigned `null`)
+ *   STRICTLY within their own warehouse (`WH-A` -> `WH-A`, `WH-B` -> `WH-B`).
+ * - Preserves `LOC-A-R3*` / `LOC-B-R3*` empty and leaves `LOC-A-R1*` / `LOC-B-R1*` counts untouched,
+ *   so choosing either `Phòng 1` or `Phòng 3` as destination yields 8–10+ diverse movable locations.
+ */
+export const P3_BULK_EPC_SAME_WAREHOUSE_SUBLOCATIONS: Readonly<
+  Record<
+    string,
+    {
+      warehouseId: 'WH-A' | 'WH-B';
+      legacyDefaultLocations: readonly string[];
+      targetLocationId: string | null;
+    }
+  >
+> = {
+  // WH-A · SKU-RFID-A (8 EPCs across 8 distinct sub-locations in WH-A; combined with P3/P10 fixtures = 10+ distinct locations)
+  'EPC-P1A-001': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-A-RECV-SHELF-2',
+  },
+  'EPC-P1A-002': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-A-03',
+  },
+  'EPC-P1A-003': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-A-RECV-ROOM',
+  },
+  'EPC-P1A-004': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-A-02',
+  },
+  'EPC-P1A-005': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-A-RECV-SHELF-3',
+  },
+  'EPC-P1A-006': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-A-04',
+  },
+  'EPC-P1A-007': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-A-RECV-SHELF',
+  },
+  'EPC-P1A-008': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-A-01',
+  },
+
+  // WH-A · SKU-RFID-B (8 EPCs across 8 distinct sub-locations in WH-A)
+  'EPC-P1A-009': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'RECEIVING-BAY-A',
+  },
+  'EPC-P1A-010': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-A-RECV-ROOM',
+  },
+  'EPC-P1A-011': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-A-RECV-SHELF-2',
+  },
+  'EPC-P1A-012': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-A-03',
+  },
+  'EPC-P1A-013': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-A-01',
+  },
+  'EPC-P1A-014': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-A-RECV-SHELF-3',
+  },
+  'EPC-P1A-015': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-A-02',
+  },
+  'EPC-P1A-016': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: null,
+  },
+
+  // WH-A · SKU-RFID-C (6 EPCs across 6 distinct sub-locations in WH-A)
+  'EPC-P1A-017': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'RECEIVING-BAY-A',
+  },
+  'EPC-P1A-018': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-A-RECV-SHELF-2',
+  },
+  'EPC-P1A-019': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-A-03',
+  },
+  'EPC-P1A-020': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-A-02',
+  },
+  'EPC-P1A-021': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-A-04',
+  },
+  'EPC-P1A-022': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: null,
+  },
+
+  // WH-A · SKU-RFID-D (6 EPCs across 6 distinct sub-locations in WH-A)
+  'EPC-P1A-023': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'RECEIVING-BAY-A',
+  },
+  'EPC-P1A-024': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-A-RECV-ROOM',
+  },
+  'EPC-P1A-025': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-A-RECV-SHELF-3',
+  },
+  'EPC-P1A-026': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-A-01',
+  },
+  'EPC-P1A-027': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-A-04',
+  },
+  'EPC-P1A-028': {
+    warehouseId: 'WH-A',
+    legacyDefaultLocations: LEGACY_WHA_BULK_SOURCE_LOCATIONS,
+    targetLocationId: null,
+  },
+
+  // WH-B · SKU-RFID-A (5 EPCs across 5 distinct sub-locations in WH-B)
+  'EPC-P1B-001': {
+    warehouseId: 'WH-B',
+    legacyDefaultLocations: LEGACY_WHB_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'RECEIVING-BAY-B',
+  },
+  'EPC-P1B-002': {
+    warehouseId: 'WH-B',
+    legacyDefaultLocations: LEGACY_WHB_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-B-RECV-SHELF-2',
+  },
+  'EPC-P1B-003': {
+    warehouseId: 'WH-B',
+    legacyDefaultLocations: LEGACY_WHB_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-B-03',
+  },
+  'EPC-P1B-004': {
+    warehouseId: 'WH-B',
+    legacyDefaultLocations: LEGACY_WHB_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-B-RECV-ROOM',
+  },
+  'EPC-P1B-005': {
+    warehouseId: 'WH-B',
+    legacyDefaultLocations: LEGACY_WHB_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-B-02',
+  },
+
+  // WH-B · SKU-RFID-B (5 EPCs across 5 distinct sub-locations in WH-B)
+  'EPC-P1B-006': {
+    warehouseId: 'WH-B',
+    legacyDefaultLocations: LEGACY_WHB_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'RECEIVING-BAY-B',
+  },
+  'EPC-P1B-007': {
+    warehouseId: 'WH-B',
+    legacyDefaultLocations: LEGACY_WHB_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-B-RECV-ROOM',
+  },
+  'EPC-P1B-008': {
+    warehouseId: 'WH-B',
+    legacyDefaultLocations: LEGACY_WHB_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-B-RECV-SHELF-3',
+  },
+  'EPC-P1B-009': {
+    warehouseId: 'WH-B',
+    legacyDefaultLocations: LEGACY_WHB_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-B-04',
+  },
+  'EPC-P1B-010': {
+    warehouseId: 'WH-B',
+    legacyDefaultLocations: LEGACY_WHB_BULK_SOURCE_LOCATIONS,
+    targetLocationId: null,
+  },
+
+  // WH-B · SKU-RFID-C (5 EPCs across 5 distinct sub-locations in WH-B)
+  'EPC-P1B-011': {
+    warehouseId: 'WH-B',
+    legacyDefaultLocations: LEGACY_WHB_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'RECEIVING-BAY-B',
+  },
+  'EPC-P1B-012': {
+    warehouseId: 'WH-B',
+    legacyDefaultLocations: LEGACY_WHB_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-B-RECV-SHELF-2',
+  },
+  'EPC-P1B-013': {
+    warehouseId: 'WH-B',
+    legacyDefaultLocations: LEGACY_WHB_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-B-03',
+  },
+  'EPC-P1B-014': {
+    warehouseId: 'WH-B',
+    legacyDefaultLocations: LEGACY_WHB_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-B-02',
+  },
+  'EPC-P1B-015': {
+    warehouseId: 'WH-B',
+    legacyDefaultLocations: LEGACY_WHB_BULK_SOURCE_LOCATIONS,
+    targetLocationId: null,
+  },
+
+  // WH-B · SKU-RFID-D (5 EPCs across 5 distinct sub-locations in WH-B)
+  'EPC-P1B-016': {
+    warehouseId: 'WH-B',
+    legacyDefaultLocations: LEGACY_WHB_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-B-RECV-SHELF',
+  },
+  'EPC-P1B-017': {
+    warehouseId: 'WH-B',
+    legacyDefaultLocations: LEGACY_WHB_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-B-RECV-ROOM',
+  },
+  'EPC-P1B-018': {
+    warehouseId: 'WH-B',
+    legacyDefaultLocations: LEGACY_WHB_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-B-RECV-SHELF-3',
+  },
+  'EPC-P1B-019': {
+    warehouseId: 'WH-B',
+    legacyDefaultLocations: LEGACY_WHB_BULK_SOURCE_LOCATIONS,
+    targetLocationId: 'LOC-B-04',
+  },
+  'EPC-P1B-020': {
+    warehouseId: 'WH-B',
+    legacyDefaultLocations: LEGACY_WHB_BULK_SOURCE_LOCATIONS,
+    targetLocationId: null,
+  },
+};
 
 /**
  * Deterministic P3 Sample EPCs aligned with Section XIX (Figma 5-EPC default sample
@@ -338,11 +735,237 @@ export const P3_FIXTURE_INVENTORY: InventoryRecord[] = [
 
 type P3SeededDataset = SharedDomainDataset & {
   p3FixturesSeeded?: boolean;
+  p1BulkDemoFixturesSeeded?: boolean;
+  p3SubLocationDiversityV1Applied?: boolean;
+  p3SubLocationDiversityV2Applied?: boolean;
 };
+
+const DEPRECATED_TRANSIENT_LOCATION_IDS = new Set([
+  'LOC-A-R1-S2-B1',
+  'LOC-A-R2',
+  'LOC-A-R2-S1',
+  'LOC-A-R2-S1-B1',
+  'LOC-A-R2-S1-B2',
+  'LOC-A-R2-S2',
+  'LOC-A-R2-S2-B1',
+  'LOC-A-R4',
+  'LOC-A-R4-S1',
+  'LOC-A-R4-S1-B1',
+  'LOC-A-R4-S1-B2',
+  'LOC-B-R1-S2-B1',
+  'LOC-B-R2',
+  'LOC-B-R2-S1',
+  'LOC-B-R2-S1-B1',
+  'LOC-B-R2-S1-B2',
+  'LOC-B-R2-S2',
+  'LOC-B-R2-S2-B1',
+  'LOC-B-R4',
+  'LOC-B-R4-S1',
+  'LOC-B-R4-S1-B1',
+  'LOC-B-R4-S1-B2',
+]);
+
+/**
+ * Idempotently ensures all new P3 hierarchical sub-locations exist AND diversifies
+ * legacy flat-clustered `EPC-P1A-*` / `EPC-P1B-*` EPCs across varied sub-levels
+ * (`ROOM`, `SHELF`, `BIN`, flat zone, and unassigned `null`) strictly within their own warehouse,
+ * while transferring `ACTIVE_RFID` `InventoryRecord` buckets 1:1.
+ */
+export function ensureP3SubLocationDiversityMigrated(
+  repository: MockDomainRepository
+): { migratedNow: boolean; reassignedEpcCount: number } {
+  const diagnostics = repository.getDiagnostics();
+  if (diagnostics.persistenceBlocked) {
+    return { migratedNow: false, reassignedEpcCount: 0 };
+  }
+
+  const current = repository.getSnapshot() as P3SeededDataset;
+  const existingLocIds = new Set(current.locations.map((l) => l.id));
+  const hasMissingLocations = P3_HIERARCHICAL_LOCATIONS.some(
+    (loc) => !existingLocIds.has(loc.id)
+  );
+  const hasDeprecatedLocations = current.locations.some((loc) =>
+    DEPRECATED_TRANSIENT_LOCATION_IDS.has(loc.id)
+  );
+  const hasBulkDemoEpcs =
+    Boolean(current.p1BulkDemoFixturesSeeded) ||
+    current.epcs.some((e) => e.epcCode.startsWith('EPC-P1A-'));
+
+  if (
+    !hasMissingLocations &&
+    !hasDeprecatedLocations &&
+    (!hasBulkDemoEpcs || current.p3SubLocationDiversityV2Applied)
+  ) {
+    return { migratedNow: false, reassignedEpcCount: 0 };
+  }
+
+  let reassignedEpcCount = 0;
+
+  const result = repository.commitDomainUpdateWithResult(
+    (draft) => {
+      const typedDraft = draft as P3SeededDataset;
+      const draftLocMap = new Map(typedDraft.locations.map((l) => [l.id, l]));
+      for (const loc of P3_HIERARCHICAL_LOCATIONS) {
+        if (!draftLocMap.has(loc.id)) {
+          const copy = { ...loc };
+          typedDraft.locations.push(copy);
+          draftLocMap.set(copy.id, copy);
+        }
+      }
+
+      const draftHasBulkEpcs =
+        Boolean(typedDraft.p1BulkDemoFixturesSeeded) ||
+        typedDraft.epcs.some((e) => e.epcCode.startsWith('EPC-P1A-'));
+
+      if (draftHasBulkEpcs && !typedDraft.p3SubLocationDiversityV2Applied) {
+        for (const epc of typedDraft.epcs) {
+          const rule =
+            P3_BULK_EPC_SAME_WAREHOUSE_SUBLOCATIONS[
+              epc.epcCode.trim().toUpperCase()
+            ];
+          if (!rule) continue;
+          // Strictly preserve warehouse ownership and skip moved/in-transit/non-ACTIVE EPCs
+          if (
+            epc.warehouseId !== rule.warehouseId ||
+            epc.lifecycleState !== 'ACTIVE' ||
+            Boolean(epc.activeTransferId)
+          ) {
+            continue;
+          }
+          const oldLocationId = epc.locationId ?? null;
+          if (
+            !oldLocationId ||
+            !rule.legacyDefaultLocations.includes(oldLocationId)
+          ) {
+            continue;
+          }
+          const newLocationId = rule.targetLocationId;
+          if (newLocationId !== null) {
+            const targetLoc = draftLocMap.get(newLocationId);
+            if (!targetLoc || targetLoc.warehouseId !== epc.warehouseId) {
+              continue;
+            }
+          }
+          if (oldLocationId === newLocationId) {
+            continue;
+          }
+
+          // Atomically transfer 1 unit of ACTIVE_RFID inventory from oldLocationId to newLocationId in the same warehouse
+          const sourceInvIdx = typedDraft.inventoryRecords.findIndex(
+            (r) =>
+              r.warehouseId === epc.warehouseId &&
+              (r.locationId ?? null) === oldLocationId &&
+              r.skuId === epc.skuId &&
+              (!r.inventoryType || r.inventoryType === InventoryType.ACTIVE_RFID) &&
+              r.quantity >= 1
+          );
+          if (sourceInvIdx < 0) {
+            continue;
+          }
+
+          const sourceInv = typedDraft.inventoryRecords[sourceInvIdx];
+          sourceInv.quantity -= 1;
+          if (sourceInv.quantity <= 0) {
+            typedDraft.inventoryRecords.splice(sourceInvIdx, 1);
+          }
+
+          const destInv = typedDraft.inventoryRecords.find(
+            (r) =>
+              r.warehouseId === epc.warehouseId &&
+              (r.locationId ?? null) === newLocationId &&
+              r.skuId === epc.skuId &&
+              (!r.inventoryType || r.inventoryType === InventoryType.ACTIVE_RFID)
+          );
+          if (destInv) {
+            destInv.inventoryType = InventoryType.ACTIVE_RFID;
+            destInv.quantity += 1;
+          } else {
+            typedDraft.inventoryRecords.push(
+              newLocationId
+                ? {
+                    warehouseId: epc.warehouseId,
+                    locationId: newLocationId,
+                    skuId: epc.skuId,
+                    inventoryType: InventoryType.ACTIVE_RFID,
+                    quantity: 1,
+                  }
+                : {
+                    warehouseId: epc.warehouseId,
+                    skuId: epc.skuId,
+                    inventoryType: InventoryType.ACTIVE_RFID,
+                    quantity: 1,
+                  }
+            );
+          }
+
+          epc.locationId = newLocationId;
+          reassignedEpcCount += 1;
+        }
+
+        typedDraft.p3SubLocationDiversityV2Applied = true;
+      }
+
+      // Remove any unreferenced deprecated transient location nodes
+      const referencedLocIds = new Set<string>();
+      for (const e of typedDraft.epcs) {
+        if (e.locationId) referencedLocIds.add(e.locationId);
+      }
+      for (const r of typedDraft.inventoryRecords) {
+        if (r.locationId && r.quantity > 0) referencedLocIds.add(r.locationId);
+      }
+      typedDraft.locations = typedDraft.locations.filter(
+        (loc) =>
+          !DEPRECATED_TRANSIENT_LOCATION_IDS.has(loc.id) ||
+          referencedLocIds.has(loc.id)
+      );
+
+      return typedDraft;
+    },
+    { requireDurablePersistence: true }
+  );
+
+  return {
+    migratedNow: result.committed,
+    reassignedEpcCount: result.committed ? reassignedEpcCount : 0,
+  };
+}
+
+/**
+ * Round-robin interleaves EPCs across distinct (locationId, skuId) buckets so
+ * continuous Global & Local RFID scanning naturally samples varied sub-locations
+ * within the same warehouse rather than clustering sequential EPCs from one shelf/bin.
+ */
+export function interleaveP3EpcsByLocationAndSku(epcs: readonly EPC[]): EPC[] {
+  if (epcs.length <= 2) {
+    return [...epcs];
+  }
+  const buckets = new Map<string, EPC[]>();
+  for (const epc of epcs) {
+    const bucketKey = `${epc.locationId ?? '__UNASSIGNED__'}::${epc.skuId}`;
+    const list = buckets.get(bucketKey) ?? [];
+    list.push(epc);
+    buckets.set(bucketKey, list);
+  }
+  const bucketArrays = Array.from(buckets.values());
+  const out: EPC[] = [];
+  let maxLen = 0;
+  for (const b of bucketArrays) {
+    if (b.length > maxLen) maxLen = b.length;
+  }
+  for (let i = 0; i < maxLen; i += 1) {
+    for (const b of bucketArrays) {
+      if (i < b.length) {
+        out.push(b[i]);
+      }
+    }
+  }
+  return out;
+}
 
 /**
  * Non-destructively seeds P3 hierarchical locations, sample EPCs, and coherent location
- * inventory buckets ONCE per storage lifecycle without ever altering existing Foundation/P1/P2 data.
+ * inventory buckets ONCE per storage lifecycle without ever altering existing Foundation/P1/P2 data,
+ * and applies idempotent sub-location diversification when bulk demo EPCs are present.
  */
 export function ensureP3FixturesSeeded(
   repository: MockDomainRepository
@@ -357,6 +980,7 @@ export function ensureP3FixturesSeeded(
 
   const current = repository.getSnapshot() as P3SeededDataset;
   if (current.p3FixturesSeeded) {
+    ensureP3SubLocationDiversityMigrated(repository);
     return { seededNow: false };
   }
 
@@ -439,6 +1063,7 @@ export function ensureP3FixturesSeeded(
     return typedDraft;
   }, { requireDurablePersistence: true });
 
+  ensureP3SubLocationDiversityMigrated(repository);
   return { seededNow: result.committed };
 }
 
@@ -505,8 +1130,8 @@ export function buildP3ScanScenarios(
       rfidSkuIds.has(e.skuId)
   );
 
-  const movableInWh = activeInWh.filter(
-    (e) => e.locationId !== targetPhysicalLocationId
+  const movableInWh = interleaveP3EpcsByLocationAndSku(
+    activeInWh.filter((e) => e.locationId !== targetPhysicalLocationId)
   );
 
   const soldInWh = dataset.epcs.filter(
@@ -586,8 +1211,8 @@ export function buildP3ScanScenarios(
       id: P3ScanScenarioId.P3_ALL_VALID,
       label: 'Tất cả hợp lệ',
       description: 'Chỉ quét các EPC ACTIVE đủ điều kiện trong kho hiện tại.',
-      initialBurst: movableInWh.slice(0, 3).map((e) => e.epcCode),
-      resumeBurst: [],
+      initialBurst: movableInWh.slice(0, 6).map((e) => e.epcCode),
+      resumeBurst: movableInWh.slice(6, 12).map((e) => e.epcCode),
     },
     {
       id: P3ScanScenarioId.P3_LOCAL_SKU_MATCH,
@@ -596,8 +1221,8 @@ export function buildP3ScanScenarios(
         scanMode === LocationScanMode.LOCAL && selectedSkuId
           ? `Chỉ quét EPC hợp lệ thuộc ${selectedSkuId}.`
           : 'Quét EPC hợp lệ khớp SKU đang chọn.',
-      initialBurst: localMatching.slice(0, 2).map((e) => e.epcCode),
-      resumeBurst: [],
+      initialBurst: localMatching.slice(0, 4).map((e) => e.epcCode),
+      resumeBurst: localMatching.slice(4, 8).map((e) => e.epcCode),
     },
     {
       id: P3ScanScenarioId.P3_LOCAL_SKU_MISMATCH,
@@ -717,12 +1342,14 @@ export function buildP3LocalScanScenarios(
 
   const allEpcsForSku = dataset.epcs.filter((e) => e.skuId === selectedSkuId);
 
-  const validMovableForSku = allEpcsForSku.filter(
-    (e) =>
-      e.warehouseId === activeWarehouseId &&
-      (e.lifecycleState === 'ACTIVE' || e.lifecycleState === 'RETURNED') &&
-      !e.activeTransferId &&
-      e.locationId !== targetPhysicalLocationId
+  const validMovableForSku = interleaveP3EpcsByLocationAndSku(
+    allEpcsForSku.filter(
+      (e) =>
+        e.warehouseId === activeWarehouseId &&
+        (e.lifecycleState === 'ACTIVE' || e.lifecycleState === 'RETURNED') &&
+        !e.activeTransferId &&
+        e.locationId !== targetPhysicalLocationId
+    )
   );
 
   const alreadyAtDestForSku = allEpcsForSku.filter(
@@ -773,7 +1400,7 @@ export function buildP3LocalScanScenarios(
   const invalidCodes = uniqueOrdered(invalidForSku.map((e) => e.epcCode));
 
   const mixedCodes = uniqueOrdered([
-    ...primaryValidCodes.slice(0, 3),
+    ...primaryValidCodes.slice(0, 4),
     ...invalidCodes.slice(0, 2),
   ]);
 

@@ -133,10 +133,16 @@ export const NonRfidReceivingEditorView: React.FC<
           TransferReceivingProgressStatus.IN_PROGRESS)
   );
 
+  const [touchedEmptySkuIds, setTouchedEmptySkuIds] = useState<
+    Record<string, boolean>
+  >({});
+  const [completionAttempted, setCompletionAttempted] = useState(false);
+
   const lineStates = useMemo(() => {
     return dispatchedLines.map((line) => {
-      const rawValue =
-        line.skuId in rawInputs
+      const rawValue = workingReceipt
+        ? (rawInputs[line.skuId] ?? '')
+        : line.skuId in rawInputs
           ? rawInputs[line.skuId]
           : String(line.dispatchedQuantity);
       const visual = resolveNonRfidQuantityVisualState(
@@ -154,7 +160,7 @@ export const NonRfidReceivingEditorView: React.FC<
         shortageCount: visual.shortageCount,
       };
     });
-  }, [dispatchedLines, rawInputs]);
+  }, [dispatchedLines, rawInputs, workingReceipt]);
 
   const skuScopeKey = buildPresentationScopeKey({
     moduleId: 'P2_NON_RFID_EDITOR_SKU',
@@ -174,11 +180,12 @@ export const NonRfidReceivingEditorView: React.FC<
           getSkuCode: (s) => s.line.skuCode,
           getProductName: (s) => s.line.skuName,
           getExpectedCount: (s) => s.line.dispatchedQuantity,
-          getActualCount: (s) => s.validation.parsedValue ?? 0,
+          getActualCount: (s) => s.validation.parsedValue ?? -1,
           getExcessCount: (s) => s.excessCount,
           getMissingCount: (s) => s.shortageCount,
           getUnscannedCount: (s) => (s.isEmptyUnset ? 1 : 0),
-          getInvalidCount: (s) => (!s.validation.valid ? 1 : 0),
+          getInvalidCount: (s) =>
+            !s.isEmptyUnset && !s.validation.valid ? 1 : 0,
         },
         searchQuery: skuPresentation.searchQuery,
         sortKey: skuPresentation.sortKey,
@@ -208,6 +215,10 @@ export const NonRfidReceivingEditorView: React.FC<
     'MATCHED',
   ];
 
+  const emptySkuCount = useMemo(
+    () => lineStates.filter((s) => s.isEmptyUnset).length,
+    [lineStates]
+  );
   const hasMalformedNonEmptyQuantity = lineStates.some(
     (s) => !s.isEmptyUnset && !s.validation.valid
   );
@@ -217,16 +228,19 @@ export const NonRfidReceivingEditorView: React.FC<
   const hasExcessWarning = lineStates.some((s) => s.excessCount > 0);
   const canComplete =
     dispatchedLines.length > 0 &&
+    emptySkuCount === 0 &&
     !hasInvalidQuantityForCompletion &&
     !isMutating;
   const canSaveDraft =
     dispatchedLines.length > 0 && !hasMalformedNonEmptyQuantity && !isMutating;
 
   const parsedMap = useMemo(() => {
-    const map: Record<string, number> = {};
+    const map: Record<string, number | null> = {};
     for (const s of lineStates) {
       map[s.line.skuId] =
-        s.validation.parsedValue ?? s.line.dispatchedQuantity;
+        s.validation.valid && s.validation.parsedValue !== null
+          ? s.validation.parsedValue
+          : null;
     }
     return map;
   }, [lineStates]);
@@ -353,11 +367,19 @@ export const NonRfidReceivingEditorView: React.FC<
       id: 'p2-nonrfid-complete',
       label: 'Hoàn thành Nhận',
       icon: <CheckCircle2 className="w-[18px] h-[18px]" />,
-      onClick: () => setConfirmOpen(true),
+      onClick: () => {
+        if (!canComplete) {
+          setCompletionAttempted(true);
+          return;
+        }
+        setConfirmOpen(true);
+      },
       variant: 'primary',
       disabled: !canComplete || completingLoading,
       disabledReason: !canComplete
-        ? 'Vui lòng nhập số lượng thực nhận hợp lệ cho tất cả SKU'
+        ? emptySkuCount > 0
+          ? `Còn ${emptySkuCount} SKU chưa nhập số lượng thực nhận.`
+          : 'Vui lòng nhập số lượng thực nhận hợp lệ cho tất cả SKU'
         : undefined,
     },
     {
@@ -449,6 +471,29 @@ export const NonRfidReceivingEditorView: React.FC<
             </p>
           </div>
 
+          {/* Empty Actual Quantity Summary Warning Banner (Refinement #17 B01) */}
+          {emptySkuCount > 0 && (
+            <div
+              data-non-rfid-empty-summary-banner="true"
+              role="alert"
+              className="rounded-[10px] bg-[#FFFBEB] border border-[#FDE68A] px-[14px] py-[12px] flex items-start gap-[10px]"
+            >
+              <AlertTriangle
+                size={18}
+                className="text-[#D97706] shrink-0 mt-[1px]"
+              />
+              <div className="min-w-0 flex-1">
+                <p className="text-[13px] font-semibold text-[#92400E]">
+                  Còn {emptySkuCount} SKU chưa nhập số lượng thực nhận.
+                </p>
+                <p className="mt-[2px] text-[12px] text-[#B45309]">
+                  Vui lòng nhập số lượng thực nhận cho tất cả SKU trước khi Hoàn
+                  thành Nhận (vẫn có thể Lưu tạm).
+                </p>
+              </div>
+            </div>
+          )}
+
           <h2 className="text-[15px] font-semibold text-[#101828]">
             Danh sách SKUs ({dispatchedLines.length})
           </h2>
@@ -486,25 +531,34 @@ export const NonRfidReceivingEditorView: React.FC<
                 excessCount,
                 shortageCount,
               }) => {
+                const isEmpty = visualState === 'EMPTY';
                 const isInvalid = visualState === 'INVALID';
                 const isExcess = visualState === 'EXCESS';
                 const isShortage = visualState === 'SHORTAGE';
+                const showEmptyValidation =
+                  isEmpty &&
+                  (Boolean(touchedEmptySkuIds[line.skuId]) ||
+                    completionAttempted);
 
                 const cardBorderClass = isInvalid
                   ? 'border-[#FFC9C9]'
-                  : isExcess
-                    ? 'border-[#F0B100]'
-                    : isShortage
-                      ? 'border-[#C4B5FD]'
-                      : 'border-[#E5E7EB]';
+                  : showEmptyValidation
+                    ? 'border-[#F59E0B]'
+                    : isExcess
+                      ? 'border-[#F0B100]'
+                      : isShortage
+                        ? 'border-[#C4B5FD]'
+                        : 'border-[#E5E7EB]';
 
                 const inputStyleClass = isInvalid
                   ? 'bg-[#FEF2F2] border-[#E7000B] text-[#C10007]'
-                  : isExcess
-                    ? 'bg-[#FEFCE8] border-[#F0B100] text-[#894B00]'
-                    : isShortage
-                      ? 'bg-[#F5F3FF] border-[#A855F7] text-[#7E22CE] focus:border-[#7E22CE]'
-                      : 'bg-white border-[#D1D5DC] text-[#101828] focus:border-[#155DFC]';
+                  : showEmptyValidation
+                    ? 'bg-[#FFFBEB] border-[#D97706] text-[#92400E] placeholder:text-[#B45309]/70 focus:border-[#D97706]'
+                    : isExcess
+                      ? 'bg-[#FEFCE8] border-[#F0B100] text-[#894B00]'
+                      : isShortage
+                        ? 'bg-[#F5F3FF] border-[#A855F7] text-[#7E22CE] focus:border-[#7E22CE]'
+                        : 'bg-white border-[#D1D5DC] text-[#101828] placeholder:text-[#9CA3AF] focus:border-[#155DFC]';
 
                 return (
                   <div
@@ -547,18 +601,37 @@ export const NonRfidReceivingEditorView: React.FC<
                           id={`actual-qty-${line.skuId}`}
                           type="text"
                           inputMode="numeric"
-                          placeholder="Chưa nhập"
+                          placeholder="Nhập số lượng"
                           value={rawValue}
-                          onChange={(e) =>
-                            setNonRfidQuantityInput(line.skuId, e.target.value)
-                          }
-                          aria-invalid={isInvalid}
+                          onChange={(e) => {
+                            const nextVal = e.target.value;
+                            setNonRfidQuantityInput(line.skuId, nextVal);
+                            if (
+                              nextVal.trim() !== '' &&
+                              touchedEmptySkuIds[line.skuId]
+                            ) {
+                              setTouchedEmptySkuIds((prev) => {
+                                const next = { ...prev };
+                                delete next[line.skuId];
+                                return next;
+                              });
+                            }
+                          }}
+                          onBlur={() => {
+                            if (isEmptyUnset) {
+                              setTouchedEmptySkuIds((prev) => ({
+                                ...prev,
+                                [line.skuId]: true,
+                              }));
+                            }
+                          }}
+                          aria-invalid={isInvalid || showEmptyValidation}
                           className={`w-full h-[44px] px-[12px] rounded-[8px] border text-[15px] font-semibold tabular-nums focus:outline-none ${inputStyleClass}`}
                         />
                       </div>
                     </div>
 
-                    {/* Purple Receiving Shortage Semantic Block (Refinement #10 — REQ-05) */}
+                    {/* Purple Receiving Shortage Semantic Block (Refinement #10 — REQ-05: explicit valid 0 <= actual < expected ONLY) */}
                     {isShortage && (
                       <div
                         data-shortage-banner="true"
@@ -593,17 +666,34 @@ export const NonRfidReceivingEditorView: React.FC<
                       </div>
                     )}
 
-                    {/* Invalid Quantity Red Inline Error (Node 2458:1224) */}
+                    {/* Empty Actual Quantity Inline Validation (Refinement #17 B01 — shown on blur or completion attempt) */}
+                    {showEmptyValidation && (
+                      <div
+                        data-empty-qty-error="true"
+                        className="mt-[12px] rounded-[8px] bg-[#FFFBEB] border border-[#FDE68A] px-[12px] py-[10px] flex items-start gap-[8px]"
+                      >
+                        <AlertTriangle
+                          size={16}
+                          className="text-[#D97706] shrink-0 mt-[2px]"
+                        />
+                        <p className="text-[12px] font-medium leading-[17px] text-[#92400E]">
+                          Vui lòng nhập số lượng thực nhận.
+                        </p>
+                      </div>
+                    )}
+
+                    {/* Invalid Malformed Quantity Red Inline Error (Node 2458:1224 — strictly non-empty invalid inputs) */}
                     {isInvalid && (
-                      <div className="mt-[12px] rounded-[8px] bg-[#FEF2F2] border border-[#FFC9C9] px-[12px] py-[10px] flex items-start gap-[8px]">
+                      <div
+                        data-malformed-qty-error="true"
+                        className="mt-[12px] rounded-[8px] bg-[#FEF2F2] border border-[#FFC9C9] px-[12px] py-[10px] flex items-start gap-[8px]"
+                      >
                         <AlertCircle
                           size={16}
                           className="text-[#E7000B] shrink-0 mt-[2px]"
                         />
                         <p className="text-[12px] font-medium leading-[17px] text-[#C10007]">
-                          {isEmptyUnset
-                            ? 'Chưa nhập số lượng thực nhận (có thể Lưu tạm, nhưng phải nhập trước khi Hoàn thành Nhận).'
-                            : validation.errorMessage}
+                          {validation.errorMessage}
                         </p>
                       </div>
                     )}

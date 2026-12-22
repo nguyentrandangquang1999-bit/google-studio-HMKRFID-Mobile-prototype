@@ -10,11 +10,14 @@ import {
   P3EpcValidationOutcome,
   P3GroupedEpcSummary,
   P3LocationScopeLevel,
+  P3MovableExpectedEpcItem,
+  P3MovableWarehouseSkuItem,
   P3RecordedEpc,
   P3ScopeSnapshotEpcItem,
   P3ScopeSnapshotSkuItem,
   P3SkuEpcGroup,
   P3UnscannedLocalSkuItem,
+  P3WarehouseMovableSkuCatalog,
 } from '../../../domain/models/locationTransfer';
 import { isSkuOperationalForTransactions } from '../../../domain/models/parentProduct';
 import {
@@ -23,7 +26,10 @@ import {
   TrackingMode,
 } from '../../../domain/models/types';
 import { normalizeVietnameseSearchText } from '../../foundation/searchUtils';
-import { resolveP3DestinationScope } from './locationHierarchyService';
+import {
+  resolveP3DestinationScope,
+  resolveP3EpcCurrentLocationPresentation,
+} from './locationHierarchyService';
 
 export const UNRESOLVED_P3_SKU_KEY = 'UNRESOLVED::UNKNOWN';
 
@@ -331,11 +337,64 @@ export function validateScannedBatchForLocationTransfer(
 }
 
 /**
+ * Summarizes actual current stored locations across a set of recorded P3 EPCs.
+ * - Single distinct location bucket -> inlineDisplayLabel (e.g. 'Kho A > Phòng 2 > Kệ 1 > Ô 1.1' or 'Kho A · Chưa gán vị trí cụ thể')
+ * - Multiple distinct location buckets -> '{NN} vị trí' (e.g. '04 vị trí')
+ */
+export function summarizeP3RecordedEpcCurrentLocations(
+  dataset: SharedDomainDataset,
+  epcs: readonly P3RecordedEpc[],
+  fallbackWarehouseId?: string | null
+): {
+  distinctCurrentLocationCount: number;
+  currentLocationSummary: string | null;
+} {
+  if (epcs.length === 0) {
+    return {
+      distinctCurrentLocationCount: 0,
+      currentLocationSummary: null,
+    };
+  }
+
+  const distinctBuckets = new Map<string, string>();
+  for (const epc of epcs) {
+    const presentation = resolveP3EpcCurrentLocationPresentation(
+      dataset,
+      epc.sourceWarehouseId ?? fallbackWarehouseId ?? null,
+      epc.sourceLocationId
+    );
+    if (!distinctBuckets.has(presentation.locationBucketKey)) {
+      distinctBuckets.set(
+        presentation.locationBucketKey,
+        presentation.inlineDisplayLabel
+      );
+    }
+  }
+
+  if (distinctBuckets.size === 1) {
+    const singleLabel = Array.from(distinctBuckets.values())[0] ?? null;
+    return {
+      distinctCurrentLocationCount: 1,
+      currentLocationSummary: singleLabel,
+    };
+  }
+
+  return {
+    distinctCurrentLocationCount: distinctBuckets.size,
+    currentLocationSummary: `${String(distinctBuckets.size).padStart(2, '0')} vị trí`,
+  };
+}
+
+/**
  * Exclusive Mixed SKU Grouping (Section XXV — Updated 29/04 Master Authority 2460:2235 & 2460:2312).
  */
 export function groupP3RecordedEpcsBySku(
   recordedValidEpcs: P3RecordedEpc[],
-  recordedInvalidEpcs: P3RecordedEpc[]
+  recordedInvalidEpcs: P3RecordedEpc[],
+  options?: {
+    dataset?: SharedDomainDataset;
+    activeWarehouseId?: string | null;
+  }
 ): P3GroupedEpcSummary {
   const map = new Map<string, P3SkuEpcGroup>();
 
@@ -353,6 +412,8 @@ export function groupP3RecordedEpcsBySku(
         validCount: 0,
         invalidCount: 0,
         isUnresolved: epc.skuId === null,
+        validDistinctLocationCount: 0,
+        validCurrentLocationSummary: null,
       };
       map.set(skuKey, group);
     }
@@ -374,6 +435,19 @@ export function groupP3RecordedEpcsBySku(
   const allGroups = Array.from(map.values()).filter(
     (g) => g.validCount > 0 || g.invalidCount > 0
   );
+
+  if (options?.dataset) {
+    for (const group of allGroups) {
+      const locSummary = summarizeP3RecordedEpcCurrentLocations(
+        options.dataset,
+        group.validEpcs,
+        options.activeWarehouseId
+      );
+      group.validDistinctLocationCount = locSummary.distinctCurrentLocationCount;
+      group.validCurrentLocationSummary = locSummary.currentLocationSummary;
+    }
+  }
+
   const validGroups = allGroups.filter(
     (g) => g.invalidCount === 0 && g.validCount > 0
   );
@@ -562,6 +636,140 @@ export function buildP3LocationScopeSnapshot(
   };
 }
 
+function summarizeMovableEpcCurrentLocations(
+  epcs: readonly P3MovableExpectedEpcItem[]
+): {
+  distinctCurrentLocationCount: number;
+  currentLocationSummary: string;
+} {
+  if (epcs.length === 0) {
+    return {
+      distinctCurrentLocationCount: 0,
+      currentLocationSummary: 'Không có EPC khả dụng để chuyển',
+    };
+  }
+  const distinctBuckets = new Set<string>();
+  for (const item of epcs) {
+    distinctBuckets.add(item.currentLocation.locationBucketKey);
+  }
+  if (distinctBuckets.size === 1) {
+    return {
+      distinctCurrentLocationCount: 1,
+      currentLocationSummary: epcs[0].currentLocation.inlineDisplayLabel,
+    };
+  }
+  return {
+    distinctCurrentLocationCount: distinctBuckets.size,
+    currentLocationSummary: `${String(distinctBuckets.size).padStart(2, '0')} vị trí`,
+  };
+}
+
+/**
+ * Phase 08 Refinement #17 (A01, A02, A03, A04):
+ * Builds the warehouse-wide movable SKU & expected movable EPC catalog for a valid P3 storage destination (`ROOM`, `SHELF`, or `BIN`).
+ * - Allows selecting SKUs across the ENTIRE Current Working Warehouse (`activeWarehouseId`), even if the chosen destination currently holds 0 EPCs.
+ * - Includes only operational RFID SKUs with eligible movable EPCs (`ACTIVE` or same-warehouse `RETURNED`, unlocked, and NOT already at `targetPhysicalLocationId`).
+ * - Resolves each EPC's real stored current location hierarchy (`resolveP3EpcCurrentLocationPresentation`) without ever fabricating locations or substituting the destination.
+ */
+export function buildP3WarehouseMovableSkuCatalog(
+  dataset: SharedDomainDataset,
+  activeWarehouseId: string,
+  rawDestinationScopeId: string | null | undefined
+): P3WarehouseMovableSkuCatalog | null {
+  if (!rawDestinationScopeId) return null;
+  const resolved = resolveP3DestinationScope(
+    dataset,
+    activeWarehouseId,
+    rawDestinationScopeId
+  );
+  if (
+    !resolved.valid ||
+    !resolved.scope ||
+    !resolved.scope.targetPhysicalLocationId
+  ) {
+    return null;
+  }
+
+  const scope = resolved.scope;
+  const targetPhysicalLocationId = scope.targetPhysicalLocationId;
+  if (!targetPhysicalLocationId) {
+    return null;
+  }
+  const skuById = new Map(dataset.skus.map((s) => [s.id, s]));
+  const seenEpcIds = new Set<string>();
+  const epcsBySkuId = new Map<string, P3MovableExpectedEpcItem[]>();
+
+  for (const epc of dataset.epcs) {
+    if (seenEpcIds.has(epc.id)) continue;
+    if (epc.warehouseId !== activeWarehouseId) continue;
+    if (
+      epc.lifecycleState !== ProductEpcLifecycleState.ACTIVE &&
+      epc.lifecycleState !== ProductEpcLifecycleState.RETURNED
+    ) {
+      continue;
+    }
+    if (epc.activeTransferId) continue;
+    if (epc.locationId === targetPhysicalLocationId) continue;
+
+    const sku = skuById.get(epc.skuId);
+    if (
+      !sku ||
+      sku.trackingMode !== TrackingMode.RFID ||
+      !isSkuOperationalForTransactions(sku)
+    ) {
+      continue;
+    }
+
+    seenEpcIds.add(epc.id);
+    const list = epcsBySkuId.get(sku.id) ?? [];
+    list.push({
+      epcId: epc.id,
+      epcCode: epc.epcCode,
+      skuId: sku.id,
+      warehouseId: epc.warehouseId,
+      locationId: epc.locationId ?? null,
+      lifecycleState: epc.lifecycleState,
+      currentLocation: resolveP3EpcCurrentLocationPresentation(
+        dataset,
+        epc.warehouseId,
+        epc.locationId ?? null
+      ),
+    });
+    epcsBySkuId.set(sku.id, list);
+  }
+
+  const skuItems: P3MovableWarehouseSkuItem[] = [];
+  for (const [skuId, epcs] of epcsBySkuId.entries()) {
+    const sku = skuById.get(skuId);
+    if (!sku) continue;
+    epcs.sort((a, b) => a.epcCode.localeCompare(b.epcCode));
+    const { distinctCurrentLocationCount, currentLocationSummary } =
+      summarizeMovableEpcCurrentLocations(epcs);
+    skuItems.push({
+      skuId: sku.id,
+      skuCode: sku.code,
+      skuName: sku.name,
+      epcs,
+      epcCount: epcs.length,
+      distinctCurrentLocationCount,
+      currentLocationSummary,
+    });
+  }
+
+  skuItems.sort((a, b) => a.skuCode.localeCompare(b.skuCode));
+
+  return {
+    warehouseId: scope.warehouseId,
+    warehouseName: scope.warehouseName,
+    destinationScopeId: scope.scopeId,
+    destinationScopeLevel: scope.scopeLevel,
+    destinationFullPath: scope.fullPath,
+    targetPhysicalLocationId,
+    skuItems,
+    totalMovableEpcCount: seenEpcIds.size,
+  };
+}
+
 /**
  * Phase 07 R2.2 (`HUMAN_BA_P3_DESTINATION_RESULT_TABS_V1.0`):
  * Merges a newly recorded Global or Local RFID scan batch into the active P3 working operation
@@ -667,15 +875,18 @@ export function mergeP3ScanBatchIntoOperation(
 }
 
 /**
- * Computes the presentation-only "Chưa quét" Local Scan SKU scope.
- * Never fabricates expected EPC identities or dumps warehouse stock.
- * Only lists SKUs explicitly added that do not yet have any scanned EPCs.
+ * Computes the presentation-only "Chưa quét" SKU scope for P3 Location Transfer.
+ * - Never fabricates expected EPC identities or auto-moves unscanned EPCs.
+ * - Only lists SKUs explicitly added to the transfer session that do not yet have any scanned EPCs.
+ * - Populates expected movable EPC count, current location summary, and drill-down EPC items
+ *   from the live warehouse movable catalog (`Refinement #17 A02–A04`).
  */
 export function computeP3UnscannedLocalSkus(
   dataset: SharedDomainDataset,
   localSelectedSkuIds: readonly string[],
   grouping: P3GroupedEpcSummary,
-  snapshot?: P3DestinationScopeSnapshot | null
+  snapshot?: P3DestinationScopeSnapshot | null,
+  movableCatalog?: P3WarehouseMovableSkuCatalog | null
 ): P3UnscannedLocalSkuItem[] {
   if (localSelectedSkuIds.length === 0) {
     return [];
@@ -694,16 +905,35 @@ export function computeP3UnscannedLocalSkus(
     }
   }
 
+  const movableBySku = new Map<string, P3MovableWarehouseSkuItem>();
+  if (movableCatalog) {
+    for (const item of movableCatalog.skuItems) {
+      movableBySku.set(item.skuId, item);
+    }
+  }
+
   const result: P3UnscannedLocalSkuItem[] = [];
   for (const skuId of localSelectedSkuIds) {
     if (scannedSkuIds.has(skuId)) continue;
     const sku = dataset.skus.find((s) => s.id === skuId);
     if (!sku) continue;
+    const movableItem = movableBySku.get(sku.id);
+    const expectedMovableEpcs = movableItem?.epcs ?? [];
+    const expectedMovableEpcCount = movableItem?.epcCount ?? 0;
+    const distinctCurrentLocationCount =
+      movableItem?.distinctCurrentLocationCount ?? 0;
+    const currentLocationSummary =
+      movableItem?.currentLocationSummary ?? 'Không có EPC khả dụng để chuyển';
+
     result.push({
       skuId: sku.id,
       skuCode: sku.code,
       skuName: sku.name,
       snapshotEpcCount: snapshotCountBySku.get(sku.id),
+      expectedMovableEpcCount,
+      expectedMovableEpcs,
+      distinctCurrentLocationCount,
+      currentLocationSummary,
     });
   }
   return result;

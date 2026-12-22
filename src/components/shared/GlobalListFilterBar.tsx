@@ -1,4 +1,4 @@
-import { Filter, Search, X } from 'lucide-react';
+import { Filter, ScanLine, Search, X } from 'lucide-react';
 import React from 'react';
 
 export interface GlobalListStatusTag {
@@ -13,6 +13,11 @@ export interface GlobalListFilterBarProps {
   onSearchChange: (value: string) => void;
   searchPlaceholder: string;
   searchAriaLabel?: string;
+  /** Phase 08 Refinement #17 (Part C): Opens Single-EPC Document Lookup modal */
+  onOpenEpcLookup?: () => void;
+  hasActiveEpcLookup?: boolean;
+  epcLookupAriaLabel?: string;
+  epcLookupBanner?: React.ReactNode;
   onOpenFilter?: () => void;
   filterAriaLabel?: string;
   activeFilterCount?: number;
@@ -25,19 +30,23 @@ export interface GlobalListFilterBarProps {
 }
 
 /**
- * Global Search & Filter Bar Standard — Phase 08 Refinement #11 (REQ-03).
+ * Global Search & Filter Bar Standard — Phase 08 Refinement #11 (REQ-03) + Refinement #17 (Part C).
  * Visual Anchor: M1-F4 Danh sách Nhập hàng (SupplierReceivingListScreen.tsx).
  *
  * Structure:
- * - Row 1: Full-width white bordered Search input (flex-1) + standard "Lọc" button with active count badge.
+ * - Row 1: [Search Input] [Quét EPC] [Lọc]
  * - Row 2 (optional): Horizontal scrollable rounded Status Filter Tags with active HMK Primary Blue fill.
- *   Only rendered on modules with an authoritative business status contract (never fabricated).
+ * - Active EPC Lookup Banner (optional): Displays scanned EPC chip + result count without overwriting searchQuery.
  */
 export const GlobalListFilterBar: React.FC<GlobalListFilterBarProps> = ({
   searchQuery,
   onSearchChange,
   searchPlaceholder,
   searchAriaLabel,
+  onOpenEpcLookup,
+  hasActiveEpcLookup = false,
+  epcLookupAriaLabel = 'Quét EPC để tìm phiếu',
+  epcLookupBanner,
   onOpenFilter,
   filterAriaLabel = 'Mở bộ lọc',
   activeFilterCount = 0,
@@ -55,7 +64,7 @@ export const GlobalListFilterBar: React.FC<GlobalListFilterBarProps> = ({
       data-global-list-filter-bar="true"
       className="bg-white px-[16px] pt-[12px] pb-[10px] border-b border-[#E5E7EB] space-y-[10px]"
     >
-      {/* Row 1: Search Bar + Lọc button */}
+      {/* Row 1: [Search Input] [Quét EPC] [Lọc] */}
       <div className="flex items-center gap-[8px]">
         <div className="relative flex-1 min-w-0">
           <Search
@@ -82,6 +91,24 @@ export const GlobalListFilterBar: React.FC<GlobalListFilterBarProps> = ({
             </button>
           )}
         </div>
+
+        {onOpenEpcLookup && (
+          <button
+            type="button"
+            onClick={onOpenEpcLookup}
+            aria-label={epcLookupAriaLabel}
+            title={epcLookupAriaLabel}
+            data-global-epc-lookup-button="true"
+            className={`min-h-[40px] px-[10px] rounded-[8px] border flex items-center gap-[5px] text-[12.5px] font-medium shrink-0 transition-colors cursor-pointer ${
+              hasActiveEpcLookup
+                ? 'border-[#155DFC] bg-[#EFF6FF] text-[#155DFC]'
+                : 'border-[#D1D5DC] bg-white text-[#364153] hover:bg-[#F9FAFB]'
+            }`}
+          >
+            <ScanLine size={15} aria-hidden="true" />
+            <span>Quét EPC</span>
+          </button>
+        )}
 
         {showFilterButton && onOpenFilter && (
           <button
@@ -140,6 +167,8 @@ export const GlobalListFilterBar: React.FC<GlobalListFilterBarProps> = ({
           })}
         </div>
       )}
+
+      {epcLookupBanner}
 
       {extraRow}
     </div>

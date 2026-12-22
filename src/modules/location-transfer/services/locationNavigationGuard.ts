@@ -46,12 +46,21 @@ export function evaluateLocationNavigationGuard(params: {
     return { blocked: true, reason: 'P3_PENDING_SCAN_ATTEMPT' };
   }
 
-  // Seamless Result <-> EPC Detail inspection without discard prompt
+  // Seamless internal inspection & continuation transitions:
+  // - RESULTS <-> EPC_DETAIL
+  // - SETUP <-> EPC_DETAIL (when inspecting expected/recorded EPCs from Setup)
+  // - RESULTS -> EPC_SCANNER (when launching additional Global Scan from Results)
   if (
     (fromPath === P3_ROUTE_PATHS.RESULTS &&
       toPath === P3_ROUTE_PATHS.EPC_DETAIL) ||
     (fromPath === P3_ROUTE_PATHS.EPC_DETAIL &&
-      toPath === P3_ROUTE_PATHS.RESULTS)
+      toPath === P3_ROUTE_PATHS.RESULTS) ||
+    (fromPath === P3_ROUTE_PATHS.SETUP &&
+      toPath === P3_ROUTE_PATHS.EPC_DETAIL) ||
+    (fromPath === P3_ROUTE_PATHS.EPC_DETAIL &&
+      toPath === P3_ROUTE_PATHS.SETUP) ||
+    (fromPath === P3_ROUTE_PATHS.RESULTS &&
+      toPath === P3_ROUTE_PATHS.EPC_SCANNER)
   ) {
     return { blocked: false, reason: null };
   }

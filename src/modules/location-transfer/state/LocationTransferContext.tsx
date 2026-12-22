@@ -8,7 +8,6 @@ import React, {
   useState,
 } from 'react';
 import {
-  buildP3WarehouseScopeId,
   EMPTY_P3_LIST_FILTERS,
   LocationScanMode,
   LocationTransferOperation,
@@ -16,6 +15,7 @@ import {
   P3ListFilterCriteria,
   P3LocationScopeLevel,
   P3ResultTabKey,
+  P3WarehouseMovableSkuCatalog,
   ResolvedLocationHierarchy,
   ResolvedP3DestinationScope,
 } from '../../../domain/models/locationTransfer';
@@ -23,7 +23,11 @@ import { SharedDomainDataset } from '../../../domain/models/types';
 import { mockDomainRepository } from '../../../services/repositories/mockRepository';
 import { useActorPermission } from '../../../state/auth/ActorPermissionContext';
 import { useWarehouseContext } from '../../../state/warehouse/WarehouseContext';
-import { ensureP1MasterFixturesSeeded } from '../../transfer-out/services/transferFixtureProvider';
+import {
+  ensureP1BulkDemoFixturesSeeded,
+  ensureP1MasterFixturesSeeded,
+} from '../../transfer-out/services/transferFixtureProvider';
+import { P3_ROUTE_PATHS } from '../p3Routes';
 import { ensureP3FixturesSeeded } from '../services/locationFixtureProvider';
 import { resolveP3DestinationScope } from '../services/locationHierarchyService';
 import {
@@ -38,14 +42,20 @@ import {
 } from '../services/locationTransferService';
 import {
   buildP3LocationScopeSnapshot,
+  buildP3WarehouseMovableSkuCatalog,
   mergeP3ScanBatchIntoOperation,
   removeSkusFromP3Operation,
   removeValidEpcsFromP3Operation,
 } from '../services/locationTransferValidation';
 
+export type P3SubScreenOriginPath =
+  | typeof P3_ROUTE_PATHS.SETUP
+  | typeof P3_ROUTE_PATHS.RESULTS;
+
 export interface LocationEpcDetailSelection {
   skuKey: string;
-  mode: 'VALID' | 'INVALID';
+  mode: 'UNSCANNED' | 'VALID' | 'INVALID';
+  originPath?: P3SubScreenOriginPath;
 }
 
 export interface PendingLocationNavigationGuard {
@@ -66,6 +76,7 @@ export interface LocationTransferContextValue {
   destinationLocationPath: string | null;
   destinationScope: ResolvedP3DestinationScope | null;
   destinationSnapshot: P3DestinationScopeSnapshot | null;
+  warehouseMovableCatalog: P3WarehouseMovableSkuCatalog | null;
 
   setManualWarehouse: (warehouseId: string | null) => void;
   setManualRoom: (roomId: string | null) => void;
@@ -92,8 +103,13 @@ export interface LocationTransferContextValue {
   activeScanMode: LocationScanMode;
   activeLocalSkuId: string | null;
   activeLocalSkuCode: string | null;
-  prepareGlobalScan: () => boolean;
-  prepareLocalScan: (skuId: string, skuCode: string) => boolean;
+  scannerOriginPath: P3SubScreenOriginPath;
+  prepareGlobalScan: (originPath?: P3SubScreenOriginPath) => boolean;
+  prepareLocalScan: (
+    skuId: string,
+    skuCode: string,
+    originPath?: P3SubScreenOriginPath
+  ) => boolean;
 
   // Recorded operation & result screen state
   activeOperation: LocationTransferOperation | null;
@@ -199,6 +215,8 @@ export const LocationTransferProvider: React.FC<{
   const [activeLocalSkuCode, setActiveLocalSkuCode] = useState<string | null>(
     null
   );
+  const [scannerOriginPath, setScannerOriginPath] =
+    useState<P3SubScreenOriginPath>(P3_ROUTE_PATHS.SETUP);
 
   // Active recorded operation
   const [activeOperation, setActiveOperation] =
@@ -280,9 +298,20 @@ export const LocationTransferProvider: React.FC<{
     );
   }, [dataset, activeWarehouseId, destinationLocationId]);
 
-  // Seed P1 then P3 non-destructively once and subscribe to shared repository
+  const warehouseMovableCatalog =
+    useMemo<P3WarehouseMovableSkuCatalog | null>(() => {
+      if (!activeWarehouseId || !destinationLocationId) return null;
+      return buildP3WarehouseMovableSkuCatalog(
+        dataset,
+        activeWarehouseId,
+        destinationLocationId
+      );
+    }, [dataset, activeWarehouseId, destinationLocationId]);
+
+  // Seed P1 (master + bulk demo) then P3 (hierarchical locations + sub-location diversity) non-destructively once
   useEffect(() => {
     ensureP1MasterFixturesSeeded(mockDomainRepository);
+    ensureP1BulkDemoFixturesSeeded(mockDomainRepository);
     ensureP3FixturesSeeded(mockDomainRepository);
     setDataset(mockDomainRepository.getSnapshot());
     const unsub = mockDomainRepository.subscribe((next) => {
@@ -341,7 +370,12 @@ export const LocationTransferProvider: React.FC<{
   useEffect(() => {
     if (!p3WorkingStorageKey || typeof window === 'undefined') return;
     if (pendingCompletionSuccess) return;
-    if (!activeOperation || !destinationLocationId) {
+    if (
+      !activeOperation ||
+      !destinationLocationId ||
+      (activeOperation.recordedValidEpcs.length === 0 &&
+        activeOperation.recordedInvalidEpcs.length === 0)
+    ) {
       return;
     }
     try {
@@ -409,14 +443,30 @@ export const LocationTransferProvider: React.FC<{
         parsed.destinationLocationId &&
         parsed.activeOperation
       ) {
+        const check = resolveP3DestinationScope(
+          mockDomainRepository.getSnapshot(),
+          activeWarehouseId,
+          parsed.destinationLocationId
+        );
+        if (!check.valid || !check.scope) {
+          clearPersistedP3WorkingSlot(activeWarehouseId);
+          return;
+        }
+        const hydratedHasRecordedEpcs =
+          parsed.activeOperation.recordedValidEpcs.length > 0 ||
+          parsed.activeOperation.recordedInvalidEpcs.length > 0;
+        if (!hydratedHasRecordedEpcs) {
+          clearPersistedP3WorkingSlot(activeWarehouseId);
+          return;
+        }
         hasActiveResultsRef.current = true;
-        setSelectedWarehouseId(parsed.selectedWarehouseId ?? activeWarehouseId);
-        setSelectedRoomId(parsed.selectedRoomId ?? null);
-        setSelectedShelfId(parsed.selectedShelfId ?? null);
-        setSelectedBinId(parsed.selectedBinId ?? null);
-        setDestinationScopeLevel(parsed.destinationScopeLevel ?? null);
-        setDestinationLocationId(parsed.destinationLocationId);
-        setDestinationLocationPath(parsed.destinationLocationPath ?? null);
+        setSelectedWarehouseId(check.scope.warehouseId);
+        setSelectedRoomId(check.scope.roomId);
+        setSelectedShelfId(check.scope.shelfId);
+        setSelectedBinId(check.scope.binId);
+        setDestinationScopeLevel(check.scope.scopeLevel);
+        setDestinationLocationId(check.scope.scopeId);
+        setDestinationLocationPath(check.scope.fullPath);
         setLocalSelectedSkuIds(
           Array.isArray(parsed.localSelectedSkuIds)
             ? parsed.localSelectedSkuIds
@@ -428,7 +478,7 @@ export const LocationTransferProvider: React.FC<{
     } catch {
       // Ignore malformed slot
     }
-  }, [p3WorkingStorageKey, activeWarehouseId, activeOperation]);
+  }, [p3WorkingStorageKey, activeWarehouseId, activeOperation, clearPersistedP3WorkingSlot]);
 
   const clearWorkingOperationForScopeChange = useCallback(() => {
     hasActiveResultsRef.current = false;
@@ -489,21 +539,31 @@ export const LocationTransferProvider: React.FC<{
     [clearWorkingOperationForScopeChange]
   );
 
+  const applyWarehouseScopeOnly = useCallback(
+    (warehouseId: string | null) => {
+      clearWorkingOperationForScopeChange();
+      setSelectedWarehouseId(warehouseId);
+      setSelectedRoomId(null);
+      setSelectedShelfId(null);
+      setSelectedBinId(null);
+      setDestinationScopeLevel(null);
+      setDestinationLocationId(null);
+      setDestinationLocationPath(null);
+    },
+    [clearWorkingOperationForScopeChange]
+  );
+
   const setManualWarehouse = useCallback(
     (warehouseId: string | null) => {
       if (!warehouseId || !activeWarehouseId || warehouseId !== activeWarehouseId) {
         applyResolvedScope(null);
         return;
       }
-      const live = mockDomainRepository.getSnapshot();
-      const res = resolveP3DestinationScope(
-        live,
-        activeWarehouseId,
-        buildP3WarehouseScopeId(warehouseId)
-      );
-      applyResolvedScope(res.valid && res.scope ? res.scope : null);
+      // Refinement #17 (A05): Kho sets working warehouse scope for cascading Room/Shelf/Bin dropdowns,
+      // while destinationLocationId remains null until at least Phòng (ROOM) is selected.
+      applyWarehouseScopeOnly(warehouseId);
     },
-    [activeWarehouseId, applyResolvedScope]
+    [activeWarehouseId, applyResolvedScope, applyWarehouseScopeOnly]
   );
 
   const setManualRoom = useCallback(
@@ -512,26 +572,25 @@ export const LocationTransferProvider: React.FC<{
         applyResolvedScope(null);
         return;
       }
-      const live = mockDomainRepository.getSnapshot();
       if (!roomId) {
-        // Fall back to Warehouse scope if Warehouse is selected
         if (selectedWarehouseId) {
-          const whRes = resolveP3DestinationScope(
-            live,
-            activeWarehouseId,
-            buildP3WarehouseScopeId(selectedWarehouseId)
-          );
-          applyResolvedScope(whRes.valid && whRes.scope ? whRes.scope : null);
+          applyWarehouseScopeOnly(selectedWarehouseId);
         } else {
           applyResolvedScope(null);
         }
         return;
       }
 
+      const live = mockDomainRepository.getSnapshot();
       const res = resolveP3DestinationScope(live, activeWarehouseId, roomId);
       applyResolvedScope(res.valid && res.scope ? res.scope : null);
     },
-    [activeWarehouseId, selectedWarehouseId, applyResolvedScope]
+    [
+      activeWarehouseId,
+      selectedWarehouseId,
+      applyResolvedScope,
+      applyWarehouseScopeOnly,
+    ]
   );
 
   const setManualShelf = useCallback(
@@ -542,21 +601,17 @@ export const LocationTransferProvider: React.FC<{
       }
       const live = mockDomainRepository.getSnapshot();
       if (!shelfId) {
-        // Fall back to Room scope (or Warehouse if no room)
-        const fallbackId =
-          selectedRoomId ??
-          (selectedWarehouseId
-            ? buildP3WarehouseScopeId(selectedWarehouseId)
-            : null);
-        if (fallbackId) {
+        if (selectedRoomId) {
           const fallbackRes = resolveP3DestinationScope(
             live,
             activeWarehouseId,
-            fallbackId
+            selectedRoomId
           );
           applyResolvedScope(
             fallbackRes.valid && fallbackRes.scope ? fallbackRes.scope : null
           );
+        } else if (selectedWarehouseId) {
+          applyWarehouseScopeOnly(selectedWarehouseId);
         } else {
           applyResolvedScope(null);
         }
@@ -566,7 +621,13 @@ export const LocationTransferProvider: React.FC<{
       const res = resolveP3DestinationScope(live, activeWarehouseId, shelfId);
       applyResolvedScope(res.valid && res.scope ? res.scope : null);
     },
-    [activeWarehouseId, selectedRoomId, selectedWarehouseId, applyResolvedScope]
+    [
+      activeWarehouseId,
+      selectedRoomId,
+      selectedWarehouseId,
+      applyResolvedScope,
+      applyWarehouseScopeOnly,
+    ]
   );
 
   const setManualBin = useCallback(
@@ -577,13 +638,7 @@ export const LocationTransferProvider: React.FC<{
       }
       const live = mockDomainRepository.getSnapshot();
       if (!binId) {
-        // Fall back to Shelf -> Room -> Warehouse
-        const fallbackId =
-          selectedShelfId ??
-          selectedRoomId ??
-          (selectedWarehouseId
-            ? buildP3WarehouseScopeId(selectedWarehouseId)
-            : null);
+        const fallbackId = selectedShelfId ?? selectedRoomId;
         if (fallbackId) {
           const fallbackRes = resolveP3DestinationScope(
             live,
@@ -593,6 +648,8 @@ export const LocationTransferProvider: React.FC<{
           applyResolvedScope(
             fallbackRes.valid && fallbackRes.scope ? fallbackRes.scope : null
           );
+        } else if (selectedWarehouseId) {
+          applyWarehouseScopeOnly(selectedWarehouseId);
         } else {
           applyResolvedScope(null);
         }
@@ -608,6 +665,7 @@ export const LocationTransferProvider: React.FC<{
       selectedRoomId,
       selectedWarehouseId,
       applyResolvedScope,
+      applyWarehouseScopeOnly,
     ]
   );
 
@@ -666,6 +724,21 @@ export const LocationTransferProvider: React.FC<{
     []
   );
 
+  const syncActiveResultsGuardForOperation = useCallback(
+    (nextOp: LocationTransferOperation | null) => {
+      const hasAnyRecorded = Boolean(
+        nextOp &&
+          (nextOp.recordedValidEpcs.length > 0 ||
+            nextOp.recordedInvalidEpcs.length > 0)
+      );
+      hasActiveResultsRef.current = hasAnyRecorded;
+      if (!hasAnyRecorded) {
+        clearPersistedP3WorkingSlot();
+      }
+    },
+    [clearPersistedP3WorkingSlot]
+  );
+
   const removeLocalScanSku = useCallback(
     (skuId: string, options?: { alsoRemoveRecordedEpcs?: boolean }) => {
       setLocalSelectedSkuIds((prev) => prev.filter((id) => id !== skuId));
@@ -673,11 +746,12 @@ export const LocationTransferProvider: React.FC<{
         setActiveOperation((prev) => {
           if (!prev) return prev;
           const res = removeSkusFromP3Operation(prev, [skuId]);
+          syncActiveResultsGuardForOperation(res.operation);
           return res.operation;
         });
       }
     },
-    []
+    [syncActiveResultsGuardForOperation]
   );
 
   const removeLocalScanSkusBatch = useCallback(
@@ -697,31 +771,40 @@ export const LocationTransferProvider: React.FC<{
         setActiveOperation((prev) => {
           if (!prev) return prev;
           const res = removeSkusFromP3Operation(prev, Array.from(target));
+          syncActiveResultsGuardForOperation(res.operation);
           return res.operation;
         });
       }
       return removedCount;
     },
-    []
+    [syncActiveResultsGuardForOperation]
   );
 
-  const prepareGlobalScan = useCallback((): boolean => {
-    if (!activeWarehouseId || !destinationLocationId) return false;
-    const live = mockDomainRepository.getSnapshot();
-    const check = resolveP3DestinationScope(
-      live,
-      activeWarehouseId,
-      destinationLocationId
-    );
-    if (!check.valid) return false;
-    setActiveScanMode(LocationScanMode.GLOBAL);
-    setActiveLocalSkuId(null);
-    setActiveLocalSkuCode(null);
-    return true;
-  }, [activeWarehouseId, destinationLocationId]);
+  const prepareGlobalScan = useCallback(
+    (originPath: P3SubScreenOriginPath = P3_ROUTE_PATHS.SETUP): boolean => {
+      if (!activeWarehouseId || !destinationLocationId) return false;
+      const live = mockDomainRepository.getSnapshot();
+      const check = resolveP3DestinationScope(
+        live,
+        activeWarehouseId,
+        destinationLocationId
+      );
+      if (!check.valid) return false;
+      setActiveScanMode(LocationScanMode.GLOBAL);
+      setActiveLocalSkuId(null);
+      setActiveLocalSkuCode(null);
+      setScannerOriginPath(originPath);
+      return true;
+    },
+    [activeWarehouseId, destinationLocationId]
+  );
 
   const prepareLocalScan = useCallback(
-    (skuId: string, skuCode: string): boolean => {
+    (
+      skuId: string,
+      skuCode: string,
+      originPath: P3SubScreenOriginPath = P3_ROUTE_PATHS.SETUP
+    ): boolean => {
       if (!activeWarehouseId || !destinationLocationId || !skuId) return false;
       const live = mockDomainRepository.getSnapshot();
       const check = resolveP3DestinationScope(
@@ -733,6 +816,7 @@ export const LocationTransferProvider: React.FC<{
       setActiveScanMode(LocationScanMode.LOCAL);
       setActiveLocalSkuId(skuId);
       setActiveLocalSkuCode(skuCode);
+      setScannerOriginPath(originPath);
       return true;
     },
     [activeWarehouseId, destinationLocationId]
@@ -856,40 +940,44 @@ export const LocationTransferProvider: React.FC<{
     ]
   );
 
-  const removeInvalidEpcs = useCallback((epcCodes: string[]) => {
-    if (epcCodes.length === 0) return;
-    const toRemove = new Set(epcCodes.map((c) => c.trim().toUpperCase()));
-    let clearedAllInvalid = false;
-    setActiveOperation((prev) => {
-      if (!prev) return prev;
-      const hadInvalid = prev.recordedInvalidEpcs.length > 0;
-      const nextInvalid = prev.recordedInvalidEpcs.filter(
-        (e) => !toRemove.has(e.epcCode.trim().toUpperCase())
-      );
-      if (hadInvalid && nextInvalid.length === 0) {
-        clearedAllInvalid = true;
-      }
-      return {
-        ...prev,
-        recordedInvalidEpcs: nextInvalid,
-        updatedAt: new Date().toISOString(),
-      };
-    });
+  const removeInvalidEpcs = useCallback(
+    (epcCodes: string[]) => {
+      if (epcCodes.length === 0) return;
+      const toRemove = new Set(epcCodes.map((c) => c.trim().toUpperCase()));
+      let clearedAllInvalid = false;
+      setActiveOperation((prev) => {
+        if (!prev) return prev;
+        const hadInvalid = prev.recordedInvalidEpcs.length > 0;
+        const nextInvalid = prev.recordedInvalidEpcs.filter(
+          (e) => !toRemove.has(e.epcCode.trim().toUpperCase())
+        );
+        if (hadInvalid && nextInvalid.length === 0) {
+          clearedAllInvalid = true;
+        }
+        const nextOp: LocationTransferOperation = {
+          ...prev,
+          recordedInvalidEpcs: nextInvalid,
+          updatedAt: new Date().toISOString(),
+        };
+        syncActiveResultsGuardForOperation(nextOp);
+        return nextOp;
+      });
     if (clearedAllInvalid) {
       setActiveResultTab('VALID');
     }
-  }, []);
+  }, [syncActiveResultsGuardForOperation]);
 
   const removeValidEpcs = useCallback(
     (epcCodes: string[]): number => {
       if (epcCodes.length === 0 || !activeOperation) return 0;
       const res = removeValidEpcsFromP3Operation(activeOperation, epcCodes);
       if (res.removedCount > 0) {
+        syncActiveResultsGuardForOperation(res.operation);
         setActiveOperation(res.operation);
       }
       return res.removedCount;
     },
-    [activeOperation]
+    [activeOperation, syncActiveResultsGuardForOperation]
   );
 
   const discardActiveOperation = useCallback(() => {
@@ -917,6 +1005,7 @@ export const LocationTransferProvider: React.FC<{
     setActiveOperation(null);
     setActiveResultTab('UNSCANNED');
     setEpcDetailSelection(null);
+    setScannerOriginPath(P3_ROUTE_PATHS.SETUP);
     setHasPendingScanAttemptState(false);
     setPendingCompletionSuccess(null);
     setPendingNavigationGuard(null);
@@ -1055,6 +1144,7 @@ export const LocationTransferProvider: React.FC<{
     setActiveOperation(null);
     setActiveResultTab('UNSCANNED');
     setEpcDetailSelection(null);
+    setScannerOriginPath(P3_ROUTE_PATHS.SETUP);
     setHasPendingScanAttemptState(false);
     setPendingCompletionSuccess(null);
     setPendingNavigationGuard(null);
@@ -1072,6 +1162,7 @@ export const LocationTransferProvider: React.FC<{
       destinationLocationPath,
       destinationScope,
       destinationSnapshot,
+      warehouseMovableCatalog,
       setManualWarehouse,
       setManualRoom,
       setManualShelf,
@@ -1086,6 +1177,7 @@ export const LocationTransferProvider: React.FC<{
       activeScanMode,
       activeLocalSkuId,
       activeLocalSkuCode,
+      scannerOriginPath,
       prepareGlobalScan,
       prepareLocalScan,
       activeOperation,
@@ -1135,6 +1227,7 @@ export const LocationTransferProvider: React.FC<{
       destinationLocationPath,
       destinationScope,
       destinationSnapshot,
+      warehouseMovableCatalog,
       setManualWarehouse,
       setManualRoom,
       setManualShelf,
@@ -1149,6 +1242,7 @@ export const LocationTransferProvider: React.FC<{
       activeScanMode,
       activeLocalSkuId,
       activeLocalSkuCode,
+      scannerOriginPath,
       prepareGlobalScan,
       prepareLocalScan,
       activeOperation,

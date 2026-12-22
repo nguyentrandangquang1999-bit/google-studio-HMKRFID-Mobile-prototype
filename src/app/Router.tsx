@@ -316,24 +316,28 @@ export const AppRouter: React.FC<AppRouterProps> = ({
         const previousPath =
           currentIdx > 0 ? navStackRef.current[currentIdx - 1] : null;
 
-        if (previousPath === parentRoute.path) {
-          bypassGuardRef.current = true;
-          window.history.back();
-          setTimeout(() => {
-            bypassGuardRef.current = false;
-          }, 0);
-          return;
+        if (previousPath === parentRoute.path && currentIdx > 0) {
+          const prevIdx = currentIdx - 1;
+          navStackRef.current = navStackRef.current.slice(0, currentIdx);
+          stackIndexRef.current = prevIdx;
+          const prevState: RouterHistoryState = {
+            hmkRfidPath: parentRoute.path,
+            hmkStackDepth: prevIdx,
+            hmkParentPath: parentRoute.parentPath,
+          };
+          window.history.replaceState(prevState, '', parentRoute.path);
+          window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+        } else {
+          // Direct/non-linear entry: replace current history entry with parent so browser Back won't loop to child
+          const nextState: RouterHistoryState = {
+            hmkRfidPath: parentRoute.path,
+            hmkStackDepth: currentIdx,
+            hmkParentPath: parentRoute.parentPath,
+          };
+          navStackRef.current[currentIdx] = parentRoute.path;
+          window.history.replaceState(nextState, '', parentRoute.path);
+          window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
         }
-
-        // Direct/non-linear entry: replace current history entry with parent so browser Back won't loop to child
-        const nextState: RouterHistoryState = {
-          hmkRfidPath: parentRoute.path,
-          hmkStackDepth: currentIdx,
-          hmkParentPath: parentRoute.parentPath,
-        };
-        navStackRef.current[currentIdx] = parentRoute.path;
-        window.history.replaceState(nextState, '', parentRoute.path);
-        window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
       }
 
       currentPathRef.current = parentRoute.path;

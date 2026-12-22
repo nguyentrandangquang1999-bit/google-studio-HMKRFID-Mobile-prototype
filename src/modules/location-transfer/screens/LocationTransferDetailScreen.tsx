@@ -1,5 +1,5 @@
 import { ArrowRight, MapPin, Search, X } from 'lucide-react';
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
 import {
@@ -81,6 +81,12 @@ export const LocationTransferDetailScreen: React.FC<
     closeMovementDetail();
     onNavigate(P3_ROUTE_PATHS.LIST);
   };
+
+  useEffect(() => {
+    if (!summary) {
+      onNavigate(P3_ROUTE_PATHS.LIST);
+    }
+  }, [summary, onNavigate]);
 
   if (!summary) {
     return (

@@ -44,18 +44,22 @@ import { useLocationTransfer } from '../state/LocationTransferContext';
  */
 export const LocationTransferResultScreen: React.FC<
   ModuleRouteRendererProps
-> = ({ activeWarehouse, onNavigate, onBack }) => {
+> = ({ activeWarehouse, onNavigate }) => {
   const {
     dataset,
+    destinationLocationId,
+    destinationLocationPath,
     activeOperation,
     activeResultTab,
     setActiveResultTab,
     localSelectedSkuIds,
     destinationSnapshot,
+    warehouseMovableCatalog,
     prepareGlobalScan,
     openEpcDetail,
     removeInvalidEpcs,
     discardActiveOperation,
+    startNewLocationTransfer,
     hasPendingScanAttempt,
     isMutating,
     injectNextCompletionFailure,
@@ -88,13 +92,20 @@ export const LocationTransferResultScreen: React.FC<
 
   const grouping = useMemo(() => {
     if (!activeOperation) {
-      return groupP3RecordedEpcsBySku([], []);
+      return groupP3RecordedEpcsBySku([], [], {
+        dataset,
+        activeWarehouseId: activeWarehouse.id,
+      });
     }
     return groupP3RecordedEpcsBySku(
       activeOperation.recordedValidEpcs,
-      activeOperation.recordedInvalidEpcs
+      activeOperation.recordedInvalidEpcs,
+      {
+        dataset,
+        activeWarehouseId: activeOperation.activeWarehouseId,
+      }
     );
-  }, [activeOperation]);
+  }, [activeOperation, dataset, activeWarehouse.id]);
 
   const unscannedLocalSkus = useMemo(
     () =>
@@ -102,9 +113,16 @@ export const LocationTransferResultScreen: React.FC<
         dataset,
         localSelectedSkuIds,
         grouping,
-        destinationSnapshot
+        destinationSnapshot,
+        warehouseMovableCatalog
       ),
-    [dataset, localSelectedSkuIds, grouping, destinationSnapshot]
+    [
+      dataset,
+      localSelectedSkuIds,
+      grouping,
+      destinationSnapshot,
+      warehouseMovableCatalog,
+    ]
   );
 
   // Live domain eligibility check (never bypassed by search filter; Chưa quét is never a blocker)
@@ -137,12 +155,13 @@ export const LocationTransferResultScreen: React.FC<
     openEpcDetail({
       skuKey: group.skuKey,
       mode: group.invalidCount > 0 ? 'INVALID' : 'VALID',
+      originPath: P3_ROUTE_PATHS.RESULTS,
     });
     onNavigate(P3_ROUTE_PATHS.EPC_DETAIL);
   };
 
   const handleScanMoreGlobal = () => {
-    if (prepareGlobalScan()) {
+    if (prepareGlobalScan(P3_ROUTE_PATHS.RESULTS)) {
       onNavigate(P3_ROUTE_PATHS.EPC_SCANNER);
     }
   };
@@ -163,19 +182,50 @@ export const LocationTransferResultScreen: React.FC<
     }, 350);
   };
 
+  const fallbackSetupOrListPath =
+    destinationLocationId && destinationLocationPath
+      ? P3_ROUTE_PATHS.SETUP
+      : P3_ROUTE_PATHS.LIST;
+
+  useEffect(() => {
+    if (!activeOperation && !pendingCompletionSuccess) {
+      onNavigate(fallbackSetupOrListPath);
+    }
+  }, [
+    activeOperation,
+    pendingCompletionSuccess,
+    fallbackSetupOrListPath,
+    onNavigate,
+  ]);
+
   /**
-   * REQ-06: Navigate directly to Danh sách Chuyển vị trí (`/locations/transfer`) and reset working state cleanly.
+   * REQ-06: Reset working state cleanly BEFORE navigating directly to Danh sách Chuyển vị trí (`/locations/transfer`).
    * Zero blank screen, zero "Chưa có kết quả quét chuyển vị trí", zero spurious discard guard.
    */
   const handleDismissSuccessToList = () => {
-    onNavigate(P3_ROUTE_PATHS.LIST);
     resetWorkflowAfterCompletion();
+    onNavigate(P3_ROUTE_PATHS.LIST);
   };
 
   const handleConfirmCancelOperation = () => {
     setCancelConfirmOpen(false);
     discardActiveOperation();
-    onNavigate(P3_ROUTE_PATHS.SETUP);
+    onNavigate(fallbackSetupOrListPath);
+  };
+
+  const handleHeaderBack = () => {
+    if (pendingCompletionSuccess) {
+      handleDismissSuccessToList();
+      return;
+    }
+    const hasRecordedWork =
+      grouping.totalValidEpcCount > 0 || grouping.totalInvalidEpcCount > 0;
+    if (hasRecordedWork) {
+      setCancelConfirmOpen(true);
+      return;
+    }
+    discardActiveOperation();
+    onNavigate(fallbackSetupOrListPath);
   };
 
   if (!activeOperation && !pendingCompletionSuccess) {
@@ -184,7 +234,7 @@ export const LocationTransferResultScreen: React.FC<
         <AppHeader
           title="Kết quả quét"
           variant="submenu"
-          onBack={() => onNavigate(P3_ROUTE_PATHS.LIST)}
+          onBack={() => onNavigate(fallbackSetupOrListPath)}
           backAriaLabel="Quay lại danh sách chuyển vị trí"
         />
         <main className="flex-1 bg-[#F9FAFB] px-[16px] py-[48px] text-center">
@@ -225,7 +275,7 @@ export const LocationTransferResultScreen: React.FC<
       <AppHeader
         title="Kết quả quét"
         variant="submenu"
-        onBack={pendingCompletionSuccess ? handleDismissSuccessToList : onBack}
+        onBack={handleHeaderBack}
         backAriaLabel="Quay lại thiết lập chuyển vị trí"
         sourceReference={masterSourceNodeId}
       />
@@ -259,6 +309,14 @@ export const LocationTransferResultScreen: React.FC<
           activeTab={activeResultTab}
           onTabChange={setActiveResultTab}
           onOpenGroupDetail={handleOpenGroupDetail}
+          onOpenUnscannedSkuDetail={(sku) => {
+            openEpcDetail({
+              skuKey: sku.skuId,
+              mode: 'UNSCANNED',
+              originPath: P3_ROUTE_PATHS.RESULTS,
+            });
+            onNavigate(P3_ROUTE_PATHS.EPC_DETAIL);
+          }}
           allowLocalScan={false}
           allowBulkSkuManagement={false}
           allowBulkInvalidRemoval={!pendingCompletionSuccess}
@@ -329,6 +387,7 @@ export const LocationTransferResultScreen: React.FC<
               });
               if (decision.kind === 'DIRECT_NAVIGATE') {
                 discardActiveOperation();
+                startNewLocationTransfer();
                 onNavigate(resolveModuleReturnDestination('P3'));
                 return;
               }
@@ -401,6 +460,7 @@ export const LocationTransferResultScreen: React.FC<
         onDiscardAndReturn={() => {
           setReturnGuardKind(null);
           discardActiveOperation();
+          startNewLocationTransfer();
           onNavigate(resolveModuleReturnDestination('P3'));
         }}
       />

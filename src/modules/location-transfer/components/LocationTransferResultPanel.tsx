@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   CheckSquare,
   ChevronRight,
+  MapPin,
   Minus,
   Plus,
   ScanLine,
@@ -58,9 +59,10 @@ export interface LocationTransferResultPanelProps {
   activeTab: P3ResultTabKey;
   onTabChange: (tab: P3ResultTabKey) => void;
   onOpenGroupDetail: (group: P3SkuEpcGroup) => void;
+  onOpenUnscannedSkuDetail?: (sku: P3UnscannedLocalSkuItem) => void;
   onStartLocalScan?: (skuId: string, skuCode: string) => void;
   onRemoveLocalSku?: (skuId: string) => void;
-  /** REQ-04: Explicit flag controlling whether SKU cards expose Local Scan ("Quét"). True on Setup, false on Result. */
+  /** REQ-04: Explicit flag controlling whether SKU cards expose Local Scan ("Quét theo SKU"). True on Setup, false on Result. */
   allowLocalScan?: boolean;
   /** REQ-03: Explicit flag controlling whether Chưa quét tab exposes "+ Thêm SKU" and multi-select checkboxes for bulk removal. */
   allowBulkSkuManagement?: boolean;
@@ -81,12 +83,12 @@ export interface LocationTransferResultPanelProps {
 }
 
 /**
- * Unified 3-Tab P3 SKU Result Panel (Refinement #13 — REQ-02, REQ-03, REQ-04).
+ * Unified 3-Tab P3 SKU Result Panel (Refinement #13 & Refinement #17 A02/A06).
  * - Section heading defaults to "Danh sách SKU cần chuyển".
  * - Tab "Chưa quét" hosts Search-to-add SKU ("+ Thêm SKU"), Multi-Select Checkboxes,
- *   Scoped Select All, Single Removal, and (on Setup only) Local Scan ("Quét").
+ *   Scoped Select All, Single Removal, Expected Movable EPC Count, Current EPC Location Summary,
+ *   drill-down into Unscanned Expected EPC Detail, and (on Setup) Local Scan ("Quét theo SKU").
  * - Removes redundant status badges that repeat the active tab name ("Chưa quét", "Hợp lệ", "Lỗi").
- * - Result Screen sets `allowLocalScan={false}` and `allowBulkSkuManagement={false}`.
  */
 export const LocationTransferResultPanel: React.FC<
   LocationTransferResultPanelProps
@@ -97,6 +99,7 @@ export const LocationTransferResultPanel: React.FC<
   activeTab,
   onTabChange,
   onOpenGroupDetail,
+  onOpenUnscannedSkuDetail,
   onStartLocalScan,
   onRemoveLocalSku,
   allowLocalScan = Boolean(onStartLocalScan),
@@ -442,7 +445,7 @@ export const LocationTransferResultPanel: React.FC<
                 </button>
               ) : (
                 <span className="text-[12px] font-medium text-[#6A7282]">
-                  Chọn SKU thuộc vị trí đã chọn
+                  Chọn SKU khả dụng trong kho làm việc
                 </span>
               )}
 
@@ -462,7 +465,7 @@ export const LocationTransferResultPanel: React.FC<
               <p className="text-[13px] leading-[19px] text-[#6A7282]">
                 {grouping.distinctSkuCount === 0
                   ? allowBulkSkuManagement
-                    ? 'Chưa có SKU nào được thêm. Nhấn "Thêm SKU" để chọn từ danh sách SKU thuộc vị trí đã chọn, hoặc dùng "Quét chung (Global Scan)".'
+                    ? 'Chưa có SKU nào được thêm. Nhấn "Thêm SKU" để chọn từ danh sách SKU khả dụng trong kho làm việc, hoặc dùng "Quét chung (Global Scan)".'
                     : 'Chưa có SKU nào đang chờ quét.'
                   : 'Tất cả SKU đã chọn đều đã có kết quả quét.'}
               </p>
@@ -475,73 +478,127 @@ export const LocationTransferResultPanel: React.FC<
               }}
             />
           ) : (
-            filteredUnscanned.map((sku) => {
+            filteredUnscanned.map((sku, idx) => {
               const isSelected = Boolean(
                 selectedUnscannedSkuIds?.has(sku.skuId)
               );
+              const sequenceLabel = formatEpcSequenceNumber(idx + 1);
+              const hasDrilldown = Boolean(onOpenUnscannedSkuDetail);
+              const hasFooterActions =
+                (allowLocalScan && Boolean(onStartLocalScan)) ||
+                Boolean(onRemoveLocalSku);
+
               return (
                 <div
                   key={sku.skuId}
-                  className={`min-h-[64px] rounded-[12px] border px-[12px] py-[12px] flex items-center justify-between gap-[10px] transition-colors ${
+                  data-p3-unscanned-sku-card={sku.skuCode}
+                  className={`rounded-[16px] border p-[14px] transition-colors ${
                     isSelected
                       ? 'border-[#155DFC] bg-[#EFF6FF]/40'
-                      : 'border-[#E5E7EB] bg-white'
+                      : 'border-[#E5E7EB] bg-white hover:border-[#CBD5E1]'
                   }`}
                 >
-                  {allowBulkSkuManagement && onToggleSelectUnscannedSku && (
+                  <div className="flex items-start gap-[10px]">
+                    {allowBulkSkuManagement && onToggleSelectUnscannedSku && (
+                      <button
+                        type="button"
+                        onClick={() => onToggleSelectUnscannedSku(sku.skuId)}
+                        aria-label={`Chọn ${sku.skuCode}`}
+                        aria-pressed={isSelected}
+                        className="shrink-0 w-[28px] h-[28px] -mt-[2px] flex items-center justify-center rounded-[6px] hover:bg-[#F3F4F6] cursor-pointer"
+                      >
+                        {isSelected ? (
+                          <CheckSquare size={20} className="text-[#155DFC]" />
+                        ) : (
+                          <Square size={20} className="text-[#99A1AF]" />
+                        )}
+                      </button>
+                    )}
+
                     <button
                       type="button"
-                      onClick={() => onToggleSelectUnscannedSku(sku.skuId)}
-                      aria-label={`Chọn ${sku.skuCode}`}
-                      aria-pressed={isSelected}
-                      className="shrink-0 w-[28px] h-[28px] flex items-center justify-center rounded-[6px] hover:bg-[#F3F4F6] cursor-pointer"
+                      disabled={!hasDrilldown}
+                      onClick={() => onOpenUnscannedSkuDetail?.(sku)}
+                      className={`min-w-0 flex-1 text-left ${
+                        hasDrilldown ? 'cursor-pointer' : 'cursor-default'
+                      }`}
                     >
-                      {isSelected ? (
-                        <CheckSquare size={20} className="text-[#155DFC]" />
-                      ) : (
-                        <Square size={20} className="text-[#99A1AF]" />
-                      )}
-                    </button>
-                  )}
+                      <div className="flex items-start justify-between gap-[8px]">
+                        <div className="flex items-center gap-[6px] min-w-0">
+                          <EpcSequenceBadge
+                            sequenceLabel={sequenceLabel}
+                            tone="neutral"
+                          />
+                          <p className="text-[15px] font-semibold leading-[21px] text-[#101828] break-words min-w-0">
+                            {sku.skuCode}
+                          </p>
+                        </div>
+                        <ChevronRight
+                          size={18}
+                          data-sku-card-chevron="upper-right"
+                          className="text-[#99A1AF] shrink-0 mt-[2px]"
+                          aria-hidden="true"
+                        />
+                      </div>
 
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-[6px]">
-                      <p className="text-[14px] font-semibold text-[#101828] truncate">
-                        {sku.skuCode}
+                      <p className="mt-[3px] text-[13px] leading-[19px] text-[#4A5565] break-words">
+                        {sku.skuName}
                       </p>
-                      {typeof sku.snapshotEpcCount === 'number' && (
-                        <span className="shrink-0 text-[11px] font-medium text-[#6A7282] tabular-nums">
-                          · {sku.snapshotEpcCount} EPC
-                        </span>
+
+                      <div className="mt-[10px] pt-[9px] border-t border-[#F3F4F6] space-y-[5px]">
+                        <div className="flex items-center justify-between gap-[8px]">
+                          <span className="text-[12.5px] font-medium text-[#4A5565]">
+                            Dự kiến:
+                          </span>
+                          <span className="text-[13px] font-semibold tabular-nums text-[#155DFC]">
+                            {formatCountTwoDigits(sku.expectedMovableEpcCount)}{' '}
+                            EPC
+                          </span>
+                        </div>
+                        <div className="flex items-start justify-between gap-[8px]">
+                          <span className="text-[12.5px] font-medium text-[#4A5565] inline-flex items-center gap-[4px] shrink-0">
+                            <MapPin
+                              size={12}
+                              className="text-[#6A7282] shrink-0"
+                              aria-hidden="true"
+                            />
+                            <span>Vị trí hiện tại:</span>
+                          </span>
+                          <span className="text-[12.5px] font-medium text-[#101828] text-right break-words">
+                            {sku.currentLocationSummary}
+                          </span>
+                        </div>
+                      </div>
+                    </button>
+                  </div>
+
+                  {hasFooterActions && (
+                    <div className="mt-[10px] pt-[9px] border-t border-[#F3F4F6] flex items-center justify-end gap-[8px]">
+                      {allowLocalScan && onStartLocalScan && (
+                        <button
+                          type="button"
+                          data-p3-local-scan-sku={sku.skuCode}
+                          onClick={() =>
+                            onStartLocalScan(sku.skuId, sku.skuCode)
+                          }
+                          className="h-[34px] px-[12px] rounded-[8px] border border-[#00A63E] bg-white hover:bg-[#F0FDF4] text-[#00A63E] text-[12px] font-semibold inline-flex items-center gap-[5px] transition-colors cursor-pointer"
+                        >
+                          <ScanLine size={14} aria-hidden="true" />
+                          <span>Quét theo SKU</span>
+                        </button>
+                      )}
+                      {onRemoveLocalSku && (
+                        <button
+                          type="button"
+                          onClick={() => onRemoveLocalSku(sku.skuId)}
+                          aria-label={`Bỏ chọn ${sku.skuCode}`}
+                          className="w-[34px] h-[34px] rounded-[8px] flex items-center justify-center text-[#E7000B] hover:bg-[#FEF2F2] transition-colors cursor-pointer"
+                        >
+                          <X size={16} aria-hidden="true" />
+                        </button>
                       )}
                     </div>
-                    <p className="mt-[2px] text-[12px] text-[#6A7282] truncate">
-                      {sku.skuName}
-                    </p>
-                  </div>
-
-                  <div className="flex items-center gap-[6px] shrink-0">
-                    {allowLocalScan && onStartLocalScan && (
-                      <button
-                        type="button"
-                        onClick={() => onStartLocalScan(sku.skuId, sku.skuCode)}
-                        className="h-[36px] px-[12px] rounded-[8px] border border-[#00A63E] bg-white hover:bg-[#F0FDF4] text-[#00A63E] text-[12px] font-semibold inline-flex items-center gap-[5px] transition-colors cursor-pointer"
-                      >
-                        <ScanLine size={14} aria-hidden="true" />
-                        <span>Quét</span>
-                      </button>
-                    )}
-                    {onRemoveLocalSku && (
-                      <button
-                        type="button"
-                        onClick={() => onRemoveLocalSku(sku.skuId)}
-                        aria-label={`Bỏ chọn ${sku.skuCode}`}
-                        className="w-[36px] h-[36px] rounded-[8px] flex items-center justify-center text-[#E7000B] hover:bg-[#FEF2F2] transition-colors cursor-pointer"
-                      >
-                        <X size={16} aria-hidden="true" />
-                      </button>
-                    )}
-                  </div>
+                  )}
                 </div>
               );
             })
@@ -616,13 +673,33 @@ export const LocationTransferResultPanel: React.FC<
                       {group.skuName}
                     </p>
 
-                    <div className="mt-[12px] pt-[10px] border-t border-[#B9F8CF]/70 flex items-center justify-between gap-[8px]">
-                      <span className="text-[14px] font-medium text-[#008236]">
-                        Đã quét:
-                      </span>
-                      <span className="text-[14px] font-bold tabular-nums text-[#0D542B]">
-                        {group.validCount} EPC
-                      </span>
+                    <div className="mt-[12px] pt-[10px] border-t border-[#B9F8CF]/70 space-y-[6px]">
+                      <div className="flex items-center justify-between gap-[8px]">
+                        <span className="text-[14px] font-medium text-[#008236]">
+                          Đã quét:
+                        </span>
+                        <span className="text-[14px] font-bold tabular-nums text-[#0D542B]">
+                          {group.validCount} EPC
+                        </span>
+                      </div>
+                      {group.validCurrentLocationSummary && (
+                        <div
+                          data-p3-scanned-sku-location-summary={group.skuCode}
+                          className="flex items-start justify-between gap-[8px]"
+                        >
+                          <span className="text-[12.5px] font-medium text-[#4A5565] inline-flex items-center gap-[4px] shrink-0">
+                            <MapPin
+                              size={12}
+                              className="text-[#6A7282] shrink-0"
+                              aria-hidden="true"
+                            />
+                            <span>Vị trí hiện tại:</span>
+                          </span>
+                          <span className="text-[12.5px] font-medium text-[#101828] text-right break-words">
+                            {group.validCurrentLocationSummary}
+                          </span>
+                        </div>
+                      )}
                     </div>
                   </button>
                 );
@@ -675,6 +752,24 @@ export const LocationTransferResultPanel: React.FC<
                         {group.invalidCount} EPC
                       </span>
                     </div>
+                    {group.validCount > 0 && group.validCurrentLocationSummary && (
+                      <div
+                        data-p3-scanned-sku-location-summary={group.skuCode}
+                        className="flex items-start justify-between gap-[8px] pt-[2px]"
+                      >
+                        <span className="text-[12.5px] font-medium text-[#4A5565] inline-flex items-center gap-[4px] shrink-0">
+                          <MapPin
+                            size={12}
+                            className="text-[#6A7282] shrink-0"
+                            aria-hidden="true"
+                          />
+                          <span>Vị trí hiện tại:</span>
+                        </span>
+                        <span className="text-[12.5px] font-medium text-[#101828] text-right break-words">
+                          {group.validCurrentLocationSummary}
+                        </span>
+                      </div>
+                    )}
                   </div>
                 </>
               );

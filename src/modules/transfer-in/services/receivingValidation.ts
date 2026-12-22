@@ -565,20 +565,36 @@ export function mergeP2ValidatedEpcs(
   };
 }
 
+export type NonRfidQuantityInvalidReasonKind =
+  | 'EMPTY'
+  | 'NON_INTEGER_OR_NEGATIVE'
+  | null;
+
 export interface NonRfidQuantityValidationResult {
   valid: boolean;
   parsedValue: number | null;
+  reasonKind: NonRfidQuantityInvalidReasonKind;
   errorMessage: string | null;
 }
 
 /**
- * Validates Non-RFID actual received quantity input (`APP-M2-F2-AE-05` / Phase 07 R2.0):
- * Allows non-negative safe integers (`>= 0`, including full line loss `actualQuantity = 0`).
- * Negative, decimal, empty, or non-numeric values are blocked.
+ * Validates Non-RFID actual received quantity input (`APP-M2-F2-AE-05` / Phase 07 R2.0 / Phase 08 Refinement #17 B01):
+ * - Allows non-negative safe integers (`>= 0`, including explicit `actualQuantity = 0` for full line shortage).
+ * - Strictly distinguishes empty/unset input (`""` / whitespace -> `reasonKind: 'EMPTY'`, `'Vui lòng nhập số lượng thực nhận.'`)
+ *   from malformed non-empty values (`-1`, `1.5`, `abc`, `01` -> `reasonKind: 'NON_INTEGER_OR_NEGATIVE'`, `'Số lượng phải là số nguyên không âm'`).
  */
 export function validateNonRfidActualQuantityInput(
-  rawInput: string | number
+  rawInput: string | number | null | undefined
 ): NonRfidQuantityValidationResult {
+  if (rawInput === null || rawInput === undefined) {
+    return {
+      valid: false,
+      parsedValue: null,
+      reasonKind: 'EMPTY',
+      errorMessage: 'Vui lòng nhập số lượng thực nhận.',
+    };
+  }
+
   if (typeof rawInput === 'number') {
     if (
       !Number.isFinite(rawInput) ||
@@ -588,21 +604,33 @@ export function validateNonRfidActualQuantityInput(
       return {
         valid: false,
         parsedValue: null,
+        reasonKind: 'NON_INTEGER_OR_NEGATIVE',
         errorMessage: 'Số lượng phải là số nguyên không âm',
       };
     }
     return {
       valid: true,
       parsedValue: rawInput,
+      reasonKind: null,
       errorMessage: null,
     };
   }
 
   const trimmed = rawInput.trim();
-  if (!trimmed || !/^(0|[1-9]\d*)$/.test(trimmed)) {
+  if (!trimmed) {
     return {
       valid: false,
       parsedValue: null,
+      reasonKind: 'EMPTY',
+      errorMessage: 'Vui lòng nhập số lượng thực nhận.',
+    };
+  }
+
+  if (!/^(0|[1-9]\d*)$/.test(trimmed)) {
+    return {
+      valid: false,
+      parsedValue: null,
+      reasonKind: 'NON_INTEGER_OR_NEGATIVE',
       errorMessage: 'Số lượng phải là số nguyên không âm',
     };
   }
@@ -612,6 +640,7 @@ export function validateNonRfidActualQuantityInput(
     return {
       valid: false,
       parsedValue: null,
+      reasonKind: 'NON_INTEGER_OR_NEGATIVE',
       errorMessage: 'Số lượng phải là số nguyên không âm',
     };
   }
@@ -619,11 +648,13 @@ export function validateNonRfidActualQuantityInput(
   return {
     valid: true,
     parsedValue: parsed,
+    reasonKind: null,
     errorMessage: null,
   };
 }
 
 export type NonRfidQuantityVisualStateKind =
+  | 'EMPTY'
   | 'INVALID'
   | 'EXCESS'
   | 'SHORTAGE'
@@ -638,12 +669,14 @@ export interface NonRfidQuantityVisualState {
 }
 
 /**
- * Deterministic visual state resolver for P2 Non-RFID Receiving SKU inputs (Phase 08 Refinement #10 — REQ-05).
- * Strict precedence:
- * 1. INVALID (non-integer, negative, decimal, text, or empty unset) -> Red error
- * 2. EXCESS (valid actual > expected) -> Amber/Yellow warning
- * 3. SHORTAGE (valid actual < expected, including explicit 0 when expected > 0) -> Purple semantic feedback
- * 4. MATCH (valid actual === expected) -> Neutral default
+ * Deterministic visual state resolver for P2 Non-RFID Receiving SKU inputs
+ * (Phase 08 Refinement #10 REQ-05 + Refinement #17 B01).
+ * 5 strictly separated states:
+ * 1. EMPTY (empty/whitespace input) -> Unset state (never counted as SHORTAGE, never fallback to expected or 0)
+ * 2. INVALID (non-integer, negative, decimal, leading-zero text, non-numeric) -> Red error
+ * 3. EXCESS (valid actual > expected) -> Amber/Yellow warning
+ * 4. SHORTAGE (valid 0 <= actual < expected, including explicit 0) -> Purple semantic feedback
+ * 5. MATCH (valid actual === expected) -> Neutral default
  */
 export function resolveNonRfidQuantityVisualState(
   expectedQuantity: number,
@@ -653,10 +686,20 @@ export function resolveNonRfidQuantityVisualState(
     typeof rawInput === 'string' ? rawInput.trim() === '' : false;
   const validation = validateNonRfidActualQuantityInput(rawInput);
 
+  if (isEmptyUnset) {
+    return {
+      state: 'EMPTY',
+      isEmptyUnset: true,
+      validation,
+      shortageCount: 0,
+      excessCount: 0,
+    };
+  }
+
   if (!validation.valid || validation.parsedValue === null) {
     return {
       state: 'INVALID',
-      isEmptyUnset,
+      isEmptyUnset: false,
       validation,
       shortageCount: 0,
       excessCount: 0,

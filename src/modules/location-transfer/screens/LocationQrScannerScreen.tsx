@@ -2,8 +2,18 @@ import { ChevronDown, ChevronUp, QrCode } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import { GlobalFloatingActionMenu } from '../../../components/shared/GlobalFloatingActionMenu';
 import { MobileAppShell } from '../../../components/shared/MobileAppShell';
+import {
+  createReturnToListFabAction,
+  ReturnToListGuardDialog,
+} from '../../../components/shared/ReturnToListControls';
 import { ResolvedP3DestinationScope } from '../../../domain/models/locationTransfer';
+import {
+  evaluateReturnToListGuard,
+  resolveModuleReturnDestination,
+  ReturnToListGuardDecisionKind,
+} from '../../../services/navigation/returnToListPolicy';
 import { ScannerMode } from '../../../services/scanner/scannerContracts';
 import { scanSimulationService } from '../../../services/scanner/scanSimulationService';
 import {
@@ -27,9 +37,14 @@ import { useLocationTransfer } from '../state/LocationTransferContext';
 export const LocationQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
   activeWarehouse,
   onNavigate,
-  onBack,
 }) => {
-  const { dataset, applyConfirmedQrDestinationScope } = useLocationTransfer();
+  const {
+    dataset,
+    activeOperation,
+    applyConfirmedQrDestinationScope,
+    discardActiveOperation,
+    startNewLocationTransfer,
+  } = useLocationTransfer();
 
   const [pendingSuccess, setPendingSuccess] =
     useState<ResolvedP3DestinationScope | null>(null);
@@ -38,6 +53,10 @@ export const LocationQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
   const [demoPanelOpen, setDemoPanelOpen] = useState(true);
   const [manualQrInput, setManualQrInput] = useState('');
   const [selectedValidScopeId, setSelectedValidScopeId] = useState<string>('');
+  const [returnGuardKind, setReturnGuardKind] = useState<Exclude<
+    ReturnToListGuardDecisionKind,
+    'DIRECT_NAVIGATE'
+  > | null>(null);
 
   const sessionIdRef = useRef<string | null>(null);
 
@@ -157,6 +176,46 @@ export const LocationQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
     processScannedQr(manualQrInput);
   };
 
+  const cancelQrSessionIfActive = () => {
+    if (sessionIdRef.current) {
+      const current = scanSimulationService.getSession(sessionIdRef.current);
+      if (
+        current &&
+        current.state !== 'STOPPED' &&
+        current.state !== 'CANCELLED'
+      ) {
+        scanSimulationService.cancel(sessionIdRef.current);
+      }
+      sessionIdRef.current = null;
+    }
+  };
+
+  const handleBackToSetup = () => {
+    cancelQrSessionIfActive();
+    onNavigate(P3_ROUTE_PATHS.SETUP);
+  };
+
+  const handleRequestReturnToList = () => {
+    const hasWork = Boolean(
+      activeOperation &&
+        (activeOperation.recordedValidEpcs.length > 0 ||
+          activeOperation.recordedInvalidEpcs.length > 0)
+    );
+    const decision = evaluateReturnToListGuard({
+      lifecycle: 'NEW_WORKING',
+      hasUncompletedWorkingSession: hasWork,
+      canSaveDraft: false,
+    });
+    if (decision.kind === 'DIRECT_NAVIGATE') {
+      cancelQrSessionIfActive();
+      discardActiveOperation();
+      startNewLocationTransfer();
+      onNavigate(resolveModuleReturnDestination('P3'));
+      return;
+    }
+    setReturnGuardKind(decision.kind);
+  };
+
   const sourceNodeId = retryCount > 0 ? '2458:3192' : '2458:3165';
 
   return (
@@ -164,7 +223,7 @@ export const LocationQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
       <AppHeader
         title="Quét Vị Trí Đích"
         variant="submenu"
-        onBack={onBack}
+        onBack={handleBackToSetup}
         backAriaLabel="Quay lại chọn vị trí đích"
         sourceReference={sourceNodeId}
       />
@@ -205,7 +264,7 @@ export const LocationQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
           </div>
 
           <p className="mt-[12px] text-[12px] leading-[18px] text-[#4A5565] text-center">
-            Hướng camera vào QR code vị trí đích (Kho, Phòng, Kệ hoặc Ô)
+            Hướng camera vào QR code vị trí đích (Phòng, Kệ hoặc Ô)
           </p>
         </section>
 
@@ -306,6 +365,20 @@ export const LocationQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
         </section>
       </main>
 
+      <GlobalFloatingActionMenu
+        actions={[
+          createReturnToListFabAction(handleRequestReturnToList, {
+            id: 'p3-qr-return-to-list',
+          }),
+        ]}
+        hidden={
+          Boolean(pendingSuccess) ||
+          Boolean(failureReason) ||
+          Boolean(returnGuardKind)
+        }
+        ariaLabel="Điều hướng quét QR vị trí đích"
+      />
+
       <LocationQrSuccessDialog
         open={Boolean(pendingSuccess)}
         fullPath={pendingSuccess?.fullPath ?? ''}
@@ -316,6 +389,23 @@ export const LocationQrScannerScreen: React.FC<ModuleRouteRendererProps> = ({
         open={Boolean(failureReason)}
         reason={failureReason ?? ''}
         onBack={handleRetryAfterFailure}
+      />
+
+      <ReturnToListGuardDialog
+        open={Boolean(returnGuardKind)}
+        kind={returnGuardKind}
+        canSaveDraft={false}
+        customTitle="Về danh sách Chuyển vị trí?"
+        customDescription="Kết quả quét chuyển vị trí hiện tại chưa được hoàn thành. Nếu quay về ngay bây giờ, dữ liệu quét tạm sẽ bị hủy."
+        discardAndReturnLabel="Rời đi & Về danh sách"
+        onStay={() => setReturnGuardKind(null)}
+        onDiscardAndReturn={() => {
+          setReturnGuardKind(null);
+          cancelQrSessionIfActive();
+          discardActiveOperation();
+          startNewLocationTransfer();
+          onNavigate(resolveModuleReturnDestination('P3'));
+        }}
       />
     </MobileAppShell>
   );

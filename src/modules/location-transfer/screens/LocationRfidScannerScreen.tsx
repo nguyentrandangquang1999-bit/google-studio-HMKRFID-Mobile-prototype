@@ -58,6 +58,7 @@ import { P3_ROUTE_PATHS } from '../p3Routes';
 import {
   buildP3LocalScanScenarios,
   buildP3ScanScenarios,
+  interleaveP3EpcsByLocationAndSku,
   P3ScanScenarioDefinition,
 } from '../services/locationFixtureProvider';
 import { useLocationTransfer } from '../state/LocationTransferContext';
@@ -73,7 +74,6 @@ import { useLocationTransfer } from '../state/LocationTransferContext';
 export const LocationRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
   activeWarehouse,
   onNavigate,
-  onBack,
 }) => {
   const {
     dataset,
@@ -82,9 +82,11 @@ export const LocationRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
     activeScanMode,
     activeLocalSkuId,
     activeLocalSkuCode,
+    scannerOriginPath,
     activeOperation,
     recordScannedBatch,
     discardActiveOperation,
+    startNewLocationTransfer,
     setHasPendingScanAttempt,
     showToast,
   } = useLocationTransfer();
@@ -296,8 +298,8 @@ export const LocationRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
     );
 
     const allKnownCodes = collectAllKnownDatasetEpcCodes(dataset);
-    const unrecordedWarehouseCodes = dataset.epcs
-      .filter(
+    const unrecordedWarehouseCodes = interleaveP3EpcsByLocationAndSku(
+      dataset.epcs.filter(
         (e) =>
           e.warehouseId === activeWarehouse.id &&
           (activeScanMode !== LocationScanMode.LOCAL ||
@@ -305,7 +307,7 @@ export const LocationRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
             e.skuId === activeLocalSkuId) &&
           !alreadyRecordedSet.has(normalizeRawScanEpc(e.epcCode))
       )
-      .map((e) => e.epcCode);
+    ).map((e) => e.epcCode);
 
     continuousStreamRef.current = new ContinuousRfidScanStream({
       seedCodes: [
@@ -452,30 +454,22 @@ export const LocationRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
     }, 350);
   };
 
-  const handleRequestCancel = () => {
-    if (scanState === ScanSessionState.SCANNING || validatingLoading) return;
-    if (scanBuffer.observations.length === 0) {
-      stopTimer();
-      if (sessionIdRef.current) {
-        const current = scanSimulationService.getSession(sessionIdRef.current);
-        if (
-          current &&
-          current.state !== ScanSessionState.STOPPED &&
-          current.state !== ScanSessionState.CANCELLED
-        ) {
-          scanSimulationService.cancel(sessionIdRef.current);
-        }
-      }
-      setScanState(ScanSessionState.CANCELLED);
-      setHasPendingScanAttempt(false);
-      onNavigate(P3_ROUTE_PATHS.SETUP);
-      return;
-    }
-    setCancelConfirmOpen(true);
-  };
+  const hasRecordedResults = Boolean(
+    activeOperation &&
+      (activeOperation.recordedValidEpcs.length > 0 ||
+        activeOperation.recordedInvalidEpcs.length > 0)
+  );
 
-  const handleConfirmCancel = () => {
-    setCancelConfirmOpen(false);
+  const cancelDestinationPath =
+    scannerOriginPath === P3_ROUTE_PATHS.RESULTS && hasRecordedResults
+      ? P3_ROUTE_PATHS.RESULTS
+      : destinationLocationId && destinationLocationPath
+      ? P3_ROUTE_PATHS.SETUP
+      : hasRecordedResults
+      ? P3_ROUTE_PATHS.RESULTS
+      : P3_ROUTE_PATHS.LIST;
+
+  const terminateScannerSessionCleanly = () => {
     stopTimer();
     if (sessionIdRef.current) {
       const current = scanSimulationService.getSession(sessionIdRef.current);
@@ -487,12 +481,54 @@ export const LocationRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
         scanSimulationService.cancel(sessionIdRef.current);
       }
     }
-    setScanBuffer(createEmptyRawScanSessionBuffer());
-    setSelectedIds(new Set());
     setScanState(ScanSessionState.CANCELLED);
     setHasPendingScanAttempt(false);
-    onNavigate(P3_ROUTE_PATHS.SETUP);
   };
+
+  const handleRequestCancel = () => {
+    if (scanState === ScanSessionState.SCANNING || validatingLoading) return;
+    if (scanBuffer.observations.length === 0) {
+      terminateScannerSessionCleanly();
+      onNavigate(cancelDestinationPath);
+      return;
+    }
+    setCancelConfirmOpen(true);
+  };
+
+  const handleHeaderBack = () => {
+    if (validatingLoading) return;
+    if (scanState === ScanSessionState.SCANNING) {
+      handlePauseScan();
+    }
+    if (scanBuffer.observations.length === 0) {
+      terminateScannerSessionCleanly();
+      onNavigate(cancelDestinationPath);
+      return;
+    }
+    setCancelConfirmOpen(true);
+  };
+
+  const handleConfirmCancel = () => {
+    setCancelConfirmOpen(false);
+    setScanBuffer(createEmptyRawScanSessionBuffer());
+    setSelectedIds(new Set());
+    terminateScannerSessionCleanly();
+    onNavigate(cancelDestinationPath);
+  };
+
+  // Auto-recover cleanly if browser history lands on EPC scanner without destination context
+  useEffect(() => {
+    if (!destinationLocationId || !destinationLocationPath) {
+      onNavigate(
+        hasRecordedResults ? P3_ROUTE_PATHS.RESULTS : P3_ROUTE_PATHS.SETUP
+      );
+    }
+  }, [
+    destinationLocationId,
+    destinationLocationPath,
+    hasRecordedResults,
+    onNavigate,
+  ]);
 
   // Guard: require valid destinationLocationId
   if (!destinationLocationId || !destinationLocationPath) {
@@ -593,11 +629,9 @@ export const LocationRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
           canSaveDraft: false,
         });
         if (decision.kind === 'DIRECT_NAVIGATE') {
-          if (sessionIdRef.current) {
-            scanSimulationService.cancel(sessionIdRef.current);
-          }
-          setHasPendingScanAttempt(false);
+          terminateScannerSessionCleanly();
           discardActiveOperation();
+          startNewLocationTransfer();
           onNavigate(resolveModuleReturnDestination('P3'));
           return;
         }
@@ -622,7 +656,7 @@ export const LocationRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
       <AppHeader
         title="Chuyển Vị Trí"
         variant="submenu"
-        onBack={onBack}
+        onBack={handleHeaderBack}
         backAriaLabel="Quay lại thiết lập chuyển vị trí"
         sourceReference={sourceNodeId}
       />
@@ -720,11 +754,9 @@ export const LocationRfidScannerScreen: React.FC<ModuleRouteRendererProps> = ({
         onStay={() => setReturnGuardKind(null)}
         onDiscardAndReturn={() => {
           setReturnGuardKind(null);
-          if (sessionIdRef.current) {
-            scanSimulationService.cancel(sessionIdRef.current);
-          }
-          setHasPendingScanAttempt(false);
+          terminateScannerSessionCleanly();
           discardActiveOperation();
+          startNewLocationTransfer();
           onNavigate(resolveModuleReturnDestination('P3'));
         }}
       />

@@ -1,11 +1,26 @@
-import { Check, CheckSquare, Minus, PackageSearch, Search, Square, X } from 'lucide-react';
+import {
+  Check,
+  CheckSquare,
+  MapPin,
+  Minus,
+  PackageSearch,
+  Search,
+  Square,
+  X,
+} from 'lucide-react';
 import React, { useEffect, useMemo, useState } from 'react';
-import { P3DestinationScopeSnapshot } from '../../../domain/models/locationTransfer';
+import {
+  P3DestinationScopeSnapshot,
+  P3WarehouseMovableSkuCatalog,
+} from '../../../domain/models/locationTransfer';
 import { normalizeVietnameseSearchText } from '../../foundation/searchUtils';
+import { formatCountTwoDigits } from '../../transfer-out/services/transferSelectors';
 
 export interface LocationSkuPickerModalProps {
   open: boolean;
-  snapshot: P3DestinationScopeSnapshot | null;
+  movableCatalog: P3WarehouseMovableSkuCatalog | null;
+  /** Optional destination snapshot kept for backwards compatibility */
+  snapshot?: P3DestinationScopeSnapshot | null;
   alreadyAddedSkuIds: readonly string[];
   onClose: () => void;
   onConfirmAdd: (skuIds: string[]) => void;
@@ -14,13 +29,16 @@ export interface LocationSkuPickerModalProps {
 type PickerTab = 'ALL' | 'SELECTED';
 
 /**
- * Phase 08 Refinement #13 (REQ-02 & REQ-03):
- * Multi-Select SKU Picker modal scoped strictly to the selected location's canonical snapshot.
- * Reuses P1 Refinement #08 bulk multi-select pattern (All/Selected tabs, persistent search,
- * scoped Select All, duplicate prevention) WITHOUT Non-RFID quantity steppers.
+ * Phase 08 Refinement #17 (A01 & A02):
+ * Multi-Select SKU Picker modal scoped to ALL eligible movable RFID SKUs across the
+ * Current Working Warehouse (`activeWarehouseId`) for the chosen destination location.
+ * - Even if the chosen destination (e.g., `Kho A > Phòng 3`) currently holds 0 EPCs,
+ *   operators can search & select movable SKUs stored anywhere else in `Kho A`.
+ * - Never auto-adds all warehouse SKUs; preserves explicit selection and multi-select UX.
  */
 export const LocationSkuPickerModal: React.FC<LocationSkuPickerModalProps> = ({
   open,
+  movableCatalog,
   snapshot,
   alreadyAddedSkuIds,
   onClose,
@@ -30,20 +48,40 @@ export const LocationSkuPickerModal: React.FC<LocationSkuPickerModalProps> = ({
   const [activeTab, setActiveTab] = useState<PickerTab>('ALL');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 
+  const scopeResetKey =
+    movableCatalog?.destinationScopeId ?? snapshot?.scopeId ?? 'NONE';
+
   useEffect(() => {
     if (open) {
       setSearchQuery('');
       setActiveTab('ALL');
       setSelectedIds(new Set());
     }
-  }, [open, snapshot?.scopeId]);
+  }, [open, scopeResetKey]);
 
   const alreadyAddedSet = useMemo(
     () => new Set(alreadyAddedSkuIds),
     [alreadyAddedSkuIds]
   );
 
-  const allItems = useMemo(() => snapshot?.skuItems ?? [], [snapshot]);
+  const allItems = useMemo(() => {
+    if (movableCatalog) {
+      return movableCatalog.skuItems.map((item) => ({
+        skuId: item.skuId,
+        skuCode: item.skuCode,
+        skuName: item.skuName,
+        epcCount: item.epcCount,
+        currentLocationSummary: item.currentLocationSummary,
+      }));
+    }
+    return (snapshot?.skuItems ?? []).map((item) => ({
+      skuId: item.skuId,
+      skuCode: item.skuCode,
+      skuName: item.skuName,
+      epcCount: item.epcCount,
+      currentLocationSummary: snapshot?.fullPath ?? '',
+    }));
+  }, [movableCatalog, snapshot]);
 
   const tabItems = useMemo(() => {
     if (activeTab === 'SELECTED') {
@@ -122,6 +160,10 @@ export const LocationSkuPickerModal: React.FC<LocationSkuPickerModalProps> = ({
     onClose();
   };
 
+  const destinationLabel =
+    movableCatalog?.destinationFullPath ?? snapshot?.fullPath ?? null;
+  const warehouseLabel = movableCatalog?.warehouseName ?? null;
+
   return (
     <div
       role="dialog"
@@ -143,9 +185,10 @@ export const LocationSkuPickerModal: React.FC<LocationSkuPickerModalProps> = ({
             >
               Thêm SKU cần chuyển
             </h2>
-            {snapshot && (
+            {destinationLabel && (
               <p className="mt-[2px] text-[12px] text-[#6A7282] truncate">
-                {snapshot.fullPath}
+                Đích: {destinationLabel}
+                {warehouseLabel ? ` · Nguồn: Toàn bộ ${warehouseLabel}` : ''}
               </p>
             )}
           </div>
@@ -172,7 +215,7 @@ export const LocationSkuPickerModal: React.FC<LocationSkuPickerModalProps> = ({
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Tìm mã SKU hoặc tên sản phẩm..."
-              aria-label="Tìm kiếm SKU trong vị trí đã chọn"
+              aria-label="Tìm kiếm SKU khả dụng trong kho làm việc"
               className="w-full h-[42px] pl-[36px] pr-[36px] rounded-[10px] border border-[#D1D5DC] bg-[#F9FAFB] focus:bg-white text-[14px] text-[#101828] placeholder:text-[#99A1AF] focus:outline-none focus:border-[#155DFC]"
             />
             {searchQuery && (
@@ -281,12 +324,12 @@ export const LocationSkuPickerModal: React.FC<LocationSkuPickerModalProps> = ({
                 <PackageSearch size={22} />
               </div>
               <p className="text-[14px] font-semibold text-[#101828]">
-                Không có SKU tại vị trí đã chọn
+                Không có SKU RFID khả dụng để chuyển
               </p>
               <p className="mt-[4px] text-[12px] leading-[18px] text-[#6A7282]">
-                Vị trí này hiện chưa ghi nhận EPC RFID khả dụng trong snapshot.
-                Bạn vẫn có thể sử dụng Quét chung (Global Scan) để quét EPC chuyển
-                đến vị trí này.
+                Kho hiện tại chưa có EPC RFID khả dụng ở vị trí khác cần chuyển
+                đến vị trí đích này. Bạn vẫn có thể sử dụng Quét chung (Global
+                Scan) nếu cần kiểm tra tem thực tế.
               </p>
             </div>
           ) : visibleItems.length === 0 ? (
@@ -307,7 +350,7 @@ export const LocationSkuPickerModal: React.FC<LocationSkuPickerModalProps> = ({
                   type="button"
                   disabled={isAlreadyAdded}
                   onClick={() => toggleItem(item.skuId)}
-                  className={`w-full text-left rounded-[12px] border px-[12px] py-[12px] flex items-center gap-[12px] transition-colors ${
+                  className={`w-full text-left rounded-[12px] border px-[12px] py-[12px] flex items-start gap-[12px] transition-colors ${
                     isAlreadyAdded
                       ? 'border-[#E5E7EB] bg-[#F3F4F6]/80 opacity-75 cursor-not-allowed'
                       : isSelected
@@ -315,7 +358,7 @@ export const LocationSkuPickerModal: React.FC<LocationSkuPickerModalProps> = ({
                       : 'border-[#E5E7EB] bg-white hover:border-[#BEDBFF] cursor-pointer'
                   }`}
                 >
-                  <span className="shrink-0 flex items-center justify-center">
+                  <span className="shrink-0 mt-[2px] flex items-center justify-center">
                     {isAlreadyAdded ? (
                       <CheckSquare size={20} className="text-[#99A1AF]" />
                     ) : isSelected ? (
@@ -335,14 +378,26 @@ export const LocationSkuPickerModal: React.FC<LocationSkuPickerModalProps> = ({
                           Đã thêm
                         </span>
                       ) : (
-                        <span className="shrink-0 text-[12px] font-medium text-[#155DFC] tabular-nums">
-                          {item.epcCount} EPC
+                        <span className="shrink-0 text-[12px] font-semibold text-[#155DFC] tabular-nums">
+                          Dự kiến: {formatCountTwoDigits(item.epcCount)} EPC
                         </span>
                       )}
                     </div>
-                    <p className="mt-[2px] text-[12px] text-[#6A7282] truncate">
+                    <p className="mt-[2px] text-[12px] text-[#4A5565] truncate">
                       {item.skuName}
                     </p>
+                    {item.currentLocationSummary && (
+                      <p className="mt-[6px] text-[11.5px] text-[#6A7282] flex items-center gap-[4px] truncate">
+                        <MapPin
+                          size={12}
+                          className="shrink-0 text-[#6A7282]"
+                          aria-hidden="true"
+                        />
+                        <span className="truncate">
+                          Vị trí hiện tại: {item.currentLocationSummary}
+                        </span>
+                      </p>
+                    )}
                   </div>
                 </button>
               );

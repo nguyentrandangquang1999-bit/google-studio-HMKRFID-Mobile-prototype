@@ -3,6 +3,12 @@ import React, { useMemo, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
 import {
+  ActiveEpcLookupBanner,
+  EpcLookupEmptyStateCard,
+  SingleEpcLookupScannerModal,
+  useDocumentEpcLookup,
+} from '../../../components/shared/DocumentEpcLookupControls';
+import {
   GlobalListFilterBar,
   GlobalListStatusTag,
 } from '../../../components/shared/GlobalListFilterBar';
@@ -30,7 +36,7 @@ import { useEpcBatch } from '../state/EpcBatchContext';
  * P8 EPC Batch List Screen — Sources 1251:29 (Empty), 1251:66 (Populated),
  * 1251:114 (Opening Transition), 1251:1295 / 1251:1346 (Updated Progress),
  * 1251:1401 / 1251:1545 (Completion Success Toast).
- * Standardized to Global Search & Filter Standard (Phase 08 Refinement #11 REQ-03).
+ * Standardized to Global Search & Filter Standard (Phase 08 Refinement #11 REQ-03 + Refinement #17 Part C).
  *
  * Mobile consumes Web-created batches only — strictly NO Create Batch FAB.
  */
@@ -40,6 +46,7 @@ export const EpcBatchListScreen: React.FC<ModuleRouteRendererProps> = ({
   onBack,
 }) => {
   const {
+    dataset,
     batches,
     listFilters,
     setListFilters,
@@ -57,10 +64,22 @@ export const EpcBatchListScreen: React.FC<ModuleRouteRendererProps> = ({
   const [openError, setOpenError] = useState<string | null>(null);
   const [filterSheetOpen, setFilterSheetOpen] = useState(false);
 
+  const epcLookup = useDocumentEpcLookup({
+    dataset,
+    moduleKey: 'P8_EPC_BATCH',
+    activeWarehouseId: activeWarehouse.id,
+  });
+
   const warehouseBatches = useMemo(
     () => batches.filter((b) => b.warehouseId === activeWarehouse.id),
     [batches, activeWarehouse.id]
   );
+
+  const epcScopedBatches = useMemo(() => {
+    if (!epcLookup.activeLookup) return batches;
+    const matchedSet = new Set(epcLookup.activeLookup.matchedDocumentIds);
+    return batches.filter((b) => matchedSet.has(b.id));
+  }, [batches, epcLookup.activeLookup]);
 
   const supplierOptions = useMemo(
     () => extractBatchSupplierOptions(batches, activeWarehouse.id),
@@ -68,14 +87,19 @@ export const EpcBatchListScreen: React.FC<ModuleRouteRendererProps> = ({
   );
 
   const statusCounts = useMemo(
-    () => computeBatchStatusCounts(batches, activeWarehouse.id, listFilters),
-    [batches, activeWarehouse.id, listFilters]
+    () =>
+      computeBatchStatusCounts(
+        epcScopedBatches,
+        activeWarehouse.id,
+        listFilters
+      ),
+    [epcScopedBatches, activeWarehouse.id, listFilters]
   );
 
   const filteredBatches = useMemo(() => {
     if (previewEmptyState) return [];
-    return filterEpcBatches(batches, activeWarehouse.id, listFilters);
-  }, [batches, activeWarehouse.id, listFilters, previewEmptyState]);
+    return filterEpcBatches(epcScopedBatches, activeWarehouse.id, listFilters);
+  }, [epcScopedBatches, activeWarehouse.id, listFilters, previewEmptyState]);
 
   const activeAdvancedFilterCount = countActiveBatchAdvancedFilters(listFilters);
   const hasFiltersActive =
@@ -126,8 +150,6 @@ export const EpcBatchListScreen: React.FC<ModuleRouteRendererProps> = ({
 
     selectBatchId(batch.id);
     const counters = calculateBatchPersistedCounters(batch);
-    // Section XXIII (452:2103): when opening a RECONCILING batch (including reopened batches)
-    // that already has confirmed EPCs, show Quét hợp lệ so previously received EPCs are visible.
     setDetailInitialTab(
       batch.status === EpcBatchStatus.RECONCILING && counters.confirmedCount > 0
         ? 'VALID'
@@ -137,7 +159,8 @@ export const EpcBatchListScreen: React.FC<ModuleRouteRendererProps> = ({
   };
 
   const isTrueEmpty = !previewEmptyState && warehouseBatches.length === 0;
-  const showEmptyState = previewEmptyState || isTrueEmpty;
+  const showEmptyState =
+    !epcLookup.isLookupActive && (previewEmptyState || isTrueEmpty);
   const sourceNodeId = showEmptyState ? '1251:29' : '1251:66';
 
   return (
@@ -150,7 +173,7 @@ export const EpcBatchListScreen: React.FC<ModuleRouteRendererProps> = ({
         sourceReference={sourceNodeId}
       />
 
-      {/* Global Search, Filter Button & Rounded Status Filter Tags (REQ-03) */}
+      {/* Global Search, EPC Lookup, Filter Button & Rounded Status Filter Tags */}
       <GlobalListFilterBar
         searchQuery={listFilters.searchQuery}
         onSearchChange={(val) =>
@@ -158,6 +181,23 @@ export const EpcBatchListScreen: React.FC<ModuleRouteRendererProps> = ({
         }
         searchPlaceholder="Tìm mã lô, nhà cung cấp..."
         searchAriaLabel="Tìm kiếm lô EPC hoặc nhà cung cấp"
+        onOpenEpcLookup={epcLookup.openScanner}
+        hasActiveEpcLookup={epcLookup.isLookupActive}
+        epcLookupBanner={
+          <ActiveEpcLookupBanner
+            lookupResult={epcLookup.activeLookup}
+            visibleMatchCount={filteredBatches.length}
+            totalModuleMatchCount={
+              epcLookup.activeLookup?.matchedDocumentIds.length ?? 0
+            }
+            onClearLookup={epcLookup.clearLookup}
+            onRevealAllMatched={() => {
+              setPreviewEmptyState(false);
+              resetListFilters();
+            }}
+            onRetryLookup={epcLookup.retryLookup}
+          />
+        }
         onOpenFilter={() => setFilterSheetOpen(true)}
         filterAriaLabel="Mở bộ lọc Lô EPC"
         activeFilterCount={activeAdvancedFilterCount}
@@ -211,8 +251,23 @@ export const EpcBatchListScreen: React.FC<ModuleRouteRendererProps> = ({
           </div>
         )}
 
-        {/* True Empty / Preview Empty State (Source 1251:29) */}
-        {showEmptyState ? (
+        {/* EPC Lookup Empty / Error State */}
+        {epcLookup.activeLookup && filteredBatches.length === 0 ? (
+          <EpcLookupEmptyStateCard
+            lookupResult={epcLookup.activeLookup}
+            totalModuleMatchCount={
+              epcLookup.activeLookup.matchedDocumentIds.length
+            }
+            onClearLookup={epcLookup.clearLookup}
+            onRevealAllMatched={() => {
+              setPreviewEmptyState(false);
+              resetListFilters();
+            }}
+            onRetryLookup={epcLookup.retryLookup}
+            onRescanEpc={epcLookup.openScanner}
+          />
+        ) : showEmptyState ? (
+          /* True Empty / Preview Empty State (Source 1251:29) */
           <section
             data-source-node="1251:29"
             className="py-[56px] px-[20px] flex flex-col items-center text-center"
@@ -272,7 +327,7 @@ export const EpcBatchListScreen: React.FC<ModuleRouteRendererProps> = ({
         )}
 
         {/* Non-destructive Empty-State QA preview toggle (does not mutate repository) */}
-        {!isTrueEmpty && !previewEmptyState && (
+        {!isTrueEmpty && !previewEmptyState && !epcLookup.isLookupActive && (
           <div className="pt-[8px] flex justify-center">
             <button
               type="button"
@@ -293,6 +348,15 @@ export const EpcBatchListScreen: React.FC<ModuleRouteRendererProps> = ({
         onApply={(next) => setListFilters(next)}
         onReset={resetListFilters}
         onClose={() => setFilterSheetOpen(false)}
+      />
+
+      <SingleEpcLookupScannerModal
+        open={epcLookup.scannerOpen}
+        moduleKey="P8_EPC_BATCH"
+        warehouseName={activeWarehouse.name}
+        sampleCandidates={epcLookup.sampleCandidates}
+        onCaptureSingleEpc={epcLookup.executeSingleEpcCapture}
+        onCancel={epcLookup.closeScanner}
       />
 
       {/* Transition Loading Overlay (Source 1251:114) */}

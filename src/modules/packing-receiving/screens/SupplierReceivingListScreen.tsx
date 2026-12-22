@@ -10,6 +10,12 @@ import { ClipboardList } from 'lucide-react';
 import React, { useMemo, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
+import {
+  ActiveEpcLookupBanner,
+  EpcLookupEmptyStateCard,
+  SingleEpcLookupScannerModal,
+  useDocumentEpcLookup,
+} from '../../../components/shared/DocumentEpcLookupControls';
 import { UnsavedWorkflowRecoveryBanner } from '../../../components/shared/DraftRecoveryControls';
 import {
   GlobalListFilterBar,
@@ -48,6 +54,7 @@ export const SupplierReceivingListScreen: React.FC<
   ModuleRouteRendererProps
 > = ({ activeWarehouse, onNavigate, onBack }) => {
   const {
+    dataset,
     packingLists,
     receivingDocuments,
     scopedReceivingPlId,
@@ -68,6 +75,12 @@ export const SupplierReceivingListScreen: React.FC<
   const [filterOpen, setFilterOpen] = useState(false);
   const [scopedTypeDialogOpen, setScopedTypeDialogOpen] = useState(false);
 
+  const epcLookup = useDocumentEpcLookup({
+    dataset,
+    moduleKey: 'P10_RECEIVING_DOCUMENT',
+    activeWarehouseId: activeWarehouse.id,
+  });
+
   const scopedPl = useMemo(() => {
     if (!scopedReceivingPlId) return null;
     return (
@@ -84,7 +97,7 @@ export const SupplierReceivingListScreen: React.FC<
     [scopedPl, receivingDocuments]
   );
 
-  const warehouseReceipts = useMemo(
+  const allWarehouseReceipts = useMemo(
     () =>
       receivingDocuments.filter(
         (r) =>
@@ -92,6 +105,22 @@ export const SupplierReceivingListScreen: React.FC<
           (!scopedPl || r.packingListId === scopedPl.id)
       ),
     [receivingDocuments, activeWarehouse.id, scopedPl]
+  );
+
+  const epcScopedReceivingDocuments = useMemo(() => {
+    if (!epcLookup.activeLookup) return receivingDocuments;
+    const matchedSet = new Set(epcLookup.activeLookup.matchedDocumentIds);
+    return receivingDocuments.filter((r) => matchedSet.has(r.id));
+  }, [receivingDocuments, epcLookup.activeLookup]);
+
+  const warehouseReceipts = useMemo(
+    () =>
+      epcScopedReceivingDocuments.filter(
+        (r) =>
+          r.warehouseId === activeWarehouse.id &&
+          (!scopedPl || r.packingListId === scopedPl.id)
+      ),
+    [epcScopedReceivingDocuments, activeWarehouse.id, scopedPl]
   );
 
   const counts = useMemo(() => {
@@ -109,21 +138,21 @@ export const SupplierReceivingListScreen: React.FC<
 
   const suppliers = useMemo(() => {
     const map = new Map<string, string>();
-    for (const r of warehouseReceipts) {
+    for (const r of allWarehouseReceipts) {
       map.set(r.supplierId, r.supplierName);
     }
     return [...map.entries()].map(([id, name]) => ({ id, name }));
-  }, [warehouseReceipts]);
+  }, [allWarehouseReceipts]);
 
   const visibleReceipts = useMemo(
     () =>
       filterSupplierReceivingDocuments(
-        receivingDocuments,
+        epcScopedReceivingDocuments,
         activeWarehouse.id,
         filters,
         scopedPl?.id ?? null
       ),
-    [receivingDocuments, activeWarehouse.id, filters, scopedPl?.id]
+    [epcScopedReceivingDocuments, activeWarehouse.id, filters, scopedPl?.id]
   );
 
   const activeFilterCount =
@@ -181,6 +210,13 @@ export const SupplierReceivingListScreen: React.FC<
     onNavigate(P10_ROUTE_PATHS.RECEIPT_DETAIL);
   };
 
+  const handleRevealAllMatchedReceipts = () => {
+    setFilters(DEFAULT_RECEIVING_LIST_FILTERS);
+    if (scopedPl) {
+      setScopedReceivingPlId(null);
+    }
+  };
+
   return (
     <MobileAppShell screenId="P10-RECEIVING-LIST" sourceNodeId="1710:304">
       <AppHeader
@@ -213,7 +249,7 @@ export const SupplierReceivingListScreen: React.FC<
           </div>
         )}
 
-        {/* Visual Anchor — Global Search, Filter & Status Filter Tags (REQ-03) */}
+        {/* Visual Anchor — Global Search, EPC Lookup, Filter & Status Filter Tags */}
         <GlobalListFilterBar
           searchQuery={filters.searchQuery}
           onSearchChange={(val) =>
@@ -221,6 +257,20 @@ export const SupplierReceivingListScreen: React.FC<
           }
           searchPlaceholder="Tìm mã PN, mã PL, nhà cung cấp..."
           searchAriaLabel="Tìm mã PN, mã PL, nhà cung cấp"
+          onOpenEpcLookup={epcLookup.openScanner}
+          hasActiveEpcLookup={epcLookup.isLookupActive}
+          epcLookupBanner={
+            <ActiveEpcLookupBanner
+              lookupResult={epcLookup.activeLookup}
+              visibleMatchCount={visibleReceipts.length}
+              totalModuleMatchCount={
+                epcLookup.activeLookup?.matchedDocumentIds.length ?? 0
+              }
+              onClearLookup={epcLookup.clearLookup}
+              onRevealAllMatched={handleRevealAllMatchedReceipts}
+              onRetryLookup={epcLookup.retryLookup}
+            />
+          }
           onOpenFilter={() => setFilterOpen(true)}
           filterAriaLabel="Mở bộ lọc Phiếu nhập hàng"
           activeFilterCount={activeFilterCount}
@@ -252,18 +302,29 @@ export const SupplierReceivingListScreen: React.FC<
             />
           ))}
 
-          {visibleReceipts.length === 0 ? (
+          {epcLookup.activeLookup && visibleReceipts.length === 0 ? (
+            <EpcLookupEmptyStateCard
+              lookupResult={epcLookup.activeLookup}
+              totalModuleMatchCount={
+                epcLookup.activeLookup.matchedDocumentIds.length
+              }
+              onClearLookup={epcLookup.clearLookup}
+              onRevealAllMatched={handleRevealAllMatchedReceipts}
+              onRetryLookup={epcLookup.retryLookup}
+              onRescanEpc={epcLookup.openScanner}
+            />
+          ) : visibleReceipts.length === 0 ? (
             <div className="rounded-[12px] border border-[#E5E7EB] bg-white p-[24px] text-center space-y-[8px]">
               <div className="w-[44px] h-[44px] rounded-full bg-[#F3F4F6] text-[#6A7282] mx-auto flex items-center justify-center">
                 <ClipboardList size={22} />
               </div>
               <p className="text-[14px] font-semibold text-[#101828]">
-                {warehouseReceipts.length === 0
+                {allWarehouseReceipts.length === 0
                   ? 'Chưa có Phiếu Nhập hàng nào'
                   : 'Không tìm thấy Phiếu Nhập hàng phù hợp'}
               </p>
               <p className="text-[12px] text-[#6A7282]">
-                {warehouseReceipts.length === 0
+                {allWarehouseReceipts.length === 0
                   ? 'Nhấn nút + và chọn "Tạo phiếu nhập hàng" để chọn Packing List và tạo phiếu nhập mới.'
                   : 'Thử thay đổi từ khóa tìm kiếm hoặc đặt lại bộ lọc.'}
               </p>
@@ -355,7 +416,7 @@ export const SupplierReceivingListScreen: React.FC<
         {/* Speed-Dial Floating Action Button — Tạo phiếu nhập hàng */}
         <P10CreateReceiptSpeedDialFab
           onCreateReceivingNote={handleFabCreate}
-          hidden={filterOpen || scopedTypeDialogOpen}
+          hidden={filterOpen || scopedTypeDialogOpen || epcLookup.scannerOpen}
           sourceNodeId="1710:304"
         />
       </main>
@@ -367,6 +428,15 @@ export const SupplierReceivingListScreen: React.FC<
         onApply={setFilters}
         onReset={() => setFilters(DEFAULT_RECEIVING_LIST_FILTERS)}
         onClose={() => setFilterOpen(false)}
+      />
+
+      <SingleEpcLookupScannerModal
+        open={epcLookup.scannerOpen}
+        moduleKey="P10_RECEIVING_DOCUMENT"
+        warehouseName={activeWarehouse.name}
+        sampleCandidates={epcLookup.sampleCandidates}
+        onCaptureSingleEpc={epcLookup.executeSingleEpcCapture}
+        onCancel={epcLookup.closeScanner}
       />
 
       {scopedPl && scopedPlSummary && (

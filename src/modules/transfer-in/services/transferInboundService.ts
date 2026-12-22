@@ -1697,6 +1697,14 @@ export function completeNonRfidReceipt(
       const nonRfidActualLines: NonRfidActualLine[] = [];
       const discrepancies: TransferReceiptDiscrepancy[] = [];
 
+      const emptyExpectedLines = expectedLines.filter((expected) => {
+        if (!(expected.skuId in params.actualQuantitiesBySkuId)) return false;
+        const rawQty = params.actualQuantitiesBySkuId[expected.skuId];
+        return (
+          typeof rawQty === 'string' && rawQty.trim() === ''
+        );
+      });
+
       for (const expected of expectedLines) {
         if (!(expected.skuId in params.actualQuantitiesBySkuId)) {
           failureCode = 'MISSING_NON_RFID_LINE';
@@ -1708,7 +1716,10 @@ export function completeNonRfidReceipt(
         const check = validateNonRfidActualQuantityInput(rawQty);
         if (!check.valid || check.parsedValue === null) {
           failureCode = 'INVALID_NON_RFID_QUANTITY';
-          failureMessage = `Số lượng thực nhận không hợp lệ cho ${expected.skuCode}: ${check.errorMessage}`;
+          failureMessage =
+            check.reasonKind === 'EMPTY'
+              ? `Còn ${emptyExpectedLines.length} SKU chưa nhập số lượng thực nhận (${expected.skuCode}): ${check.errorMessage}`
+              : `Số lượng thực nhận không hợp lệ cho ${expected.skuCode}: ${check.errorMessage}`;
           throw new Error(failureMessage);
         }
 

@@ -875,7 +875,14 @@ runTest(
         false,
         `Expected invalid for ${String(badInput)}`
       );
-      assert.equal(check.errorMessage, 'Số lượng phải là số nguyên không âm');
+      const isEmptyString =
+        typeof badInput === 'string' && badInput.trim().length === 0;
+      assert.equal(
+        check.errorMessage,
+        isEmptyString
+          ? 'Vui lòng nhập số lượng thực nhận.'
+          : 'Số lượng phải là số nguyên không âm'
+      );
 
       const res = completeNonRfidReceipt(repo, {
         transferId: trf.id,

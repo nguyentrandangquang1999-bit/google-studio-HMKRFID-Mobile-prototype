@@ -3,6 +3,12 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { ModuleRouteRendererProps } from '../../../app/Router';
 import { AppHeader } from '../../../components/shared/AppHeader';
 import {
+  ActiveEpcLookupBanner,
+  EpcLookupEmptyStateCard,
+  SingleEpcLookupScannerModal,
+  useDocumentEpcLookup,
+} from '../../../components/shared/DocumentEpcLookupControls';
+import {
   GlobalListFilterBar,
   GlobalListStatusTag,
 } from '../../../components/shared/GlobalListFilterBar';
@@ -25,7 +31,7 @@ import { useReceivingWorkflow } from '../state/ReceivingWorkflowContext';
 /**
  * P2 Receiving Document List Screen (Section XI — Nodes 2458:620, 2458:655, 2458:2209, 2458:2358).
  * Strictly scoped to destinationWarehouseId === activeWarehouse.id.
- * Excludes P1 DRAFT transfers and exposes NO Create FAB.
+ * Excludes P1 DRAFT transfers, supports Single-EPC Document Search (Refinement #17 Part C), and exposes NO Create FAB.
  */
 export const TransferInboundListScreen: React.FC<ModuleRouteRendererProps> = ({
   activeWarehouse,
@@ -53,6 +59,12 @@ export const TransferInboundListScreen: React.FC<ModuleRouteRendererProps> = ({
 
   const [filterSheetOpen, setFilterSheetOpen] = useState(false);
 
+  const epcLookup = useDocumentEpcLookup({
+    dataset,
+    moduleKey: 'P2_TRANSFER_IN',
+    activeWarehouseId: activeWarehouse.id,
+  });
+
   // Defensively clear stale post-completion success dialog state if user returned to list via browser history
   useEffect(() => {
     if (pendingCompletionSuccess) {
@@ -60,24 +72,82 @@ export const TransferInboundListScreen: React.FC<ModuleRouteRendererProps> = ({
     }
   }, [pendingCompletionSuccess, dismissCompletionSuccess]);
 
-  const filtered = useMemo(
-    () =>
-      filterInboundTransfers(inboundTransfers, {
+  const filtered = useMemo(() => {
+    if (!epcLookup.activeLookup) {
+      return filterInboundTransfers(inboundTransfers, {
         destinationWarehouseId: activeWarehouse.id,
         searchQuery: listSearchQuery,
         statusTab: listStatusTab,
         filters: appliedFilters,
         warehouses: dataset.warehouses,
-      }),
-    [
-      inboundTransfers,
-      activeWarehouse.id,
-      listSearchQuery,
-      listStatusTab,
-      appliedFilters,
-      dataset.warehouses,
-    ]
-  );
+      });
+    }
+
+    const matchedTransferSet = new Set(
+      epcLookup.activeLookup.matchedTransferIds
+    );
+    const matchedAttemptSet = new Set(
+      epcLookup.activeLookup.matchedCancelledAttemptIds
+    );
+
+    const activeScopedDocs = inboundTransfers
+      .filter((doc) => matchedTransferSet.has(doc.id))
+      .map((doc) => ({
+        ...doc,
+        cancelledReceivingAttempts: [],
+      }));
+
+    const baseActive = filterInboundTransfers(activeScopedDocs, {
+      destinationWarehouseId: activeWarehouse.id,
+      searchQuery: listSearchQuery,
+      statusTab: listStatusTab,
+      filters: appliedFilters,
+      warehouses: dataset.warehouses,
+    });
+
+    const attemptCarrierDocs = inboundTransfers
+      .map((doc) => ({
+        ...doc,
+        cancelledReceivingAttempts: (
+          doc.cancelledReceivingAttempts ?? []
+        ).filter((a) => matchedAttemptSet.has(a.attemptId)),
+      }))
+      .filter((doc) => doc.cancelledReceivingAttempts.length > 0);
+
+    const baseAttempts = filterInboundTransfers(attemptCarrierDocs, {
+      destinationWarehouseId: activeWarehouse.id,
+      searchQuery: listSearchQuery,
+      statusTab: 'ALL',
+      filters: appliedFilters,
+      warehouses: dataset.warehouses,
+    });
+
+    const visibleCancelledAttempts =
+      listStatusTab === 'ALL' || listStatusTab === 'CANCELLED'
+        ? baseAttempts.cancelledAttempts
+        : [];
+
+    return {
+      items: baseActive.items,
+      cancelledAttempts: visibleCancelledAttempts,
+      allCount:
+        baseActive.inTransitCount +
+        baseActive.completedCount +
+        baseAttempts.cancelledAttempts.length,
+      inTransitCount: baseActive.inTransitCount,
+      completedCount: baseActive.completedCount,
+      cancelledCount: baseAttempts.cancelledAttempts.length,
+      activeFilterCount: baseActive.activeFilterCount,
+    };
+  }, [
+    inboundTransfers,
+    epcLookup.activeLookup,
+    activeWarehouse.id,
+    listSearchQuery,
+    listStatusTab,
+    appliedFilters,
+    dataset.warehouses,
+  ]);
 
   const proceedOpenReceipt = (doc: TransferDocument) => {
     if (openReceipt(doc.id)) {
@@ -105,6 +175,12 @@ export const TransferInboundListScreen: React.FC<ModuleRouteRendererProps> = ({
     onNavigate(P2_ROUTE_PATHS.DETAIL);
   };
 
+  const handleRevealAllEpcMatches = () => {
+    setListStatusTab('ALL');
+    resetFilters();
+    setListSearchQuery('');
+  };
+
   const statusTags: GlobalListStatusTag[] = [
     { id: 'ALL', label: 'Tất cả', count: filtered.allCount },
     { id: 'IN_TRANSIT', label: 'Đang đi', count: filtered.inTransitCount },
@@ -122,6 +198,8 @@ export const TransferInboundListScreen: React.FC<ModuleRouteRendererProps> = ({
     listSearchQuery.trim().length > 0 ||
     filtered.activeFilterCount > 0 ||
     listStatusTab !== 'ALL';
+  const visibleMatchCount =
+    filtered.items.length + filtered.cancelledAttempts.length;
 
   const listSourceNodeId = !hasAnyWarehouseReceipts
     ? '2458:620'
@@ -142,13 +220,27 @@ export const TransferInboundListScreen: React.FC<ModuleRouteRendererProps> = ({
         sourceReference={listSourceNodeId}
       />
 
-      {/* Sticky Global Search + Filter + Rounded Status Filter Tags (REQ-03) */}
+      {/* Sticky Global Search + EPC Lookup + Filter + Rounded Status Filter Tags */}
       <div className="sticky top-[61px] z-10">
         <GlobalListFilterBar
           searchQuery={listSearchQuery}
           onSearchChange={setListSearchQuery}
           searchPlaceholder="Tìm kiếm phiếu nhận..."
           searchAriaLabel="Tìm kiếm phiếu nhận"
+          onOpenEpcLookup={epcLookup.openScanner}
+          hasActiveEpcLookup={epcLookup.isLookupActive}
+          epcLookupBanner={
+            <ActiveEpcLookupBanner
+              lookupResult={epcLookup.activeLookup}
+              visibleMatchCount={visibleMatchCount}
+              totalModuleMatchCount={
+                epcLookup.activeLookup?.matchedDocumentIds.length ?? 0
+              }
+              onClearLookup={epcLookup.clearLookup}
+              onRevealAllMatched={handleRevealAllEpcMatches}
+              onRetryLookup={epcLookup.retryLookup}
+            />
+          }
           onOpenFilter={() => setFilterSheetOpen(true)}
           filterAriaLabel="Mở bộ lọc phiếu nhận"
           activeFilterCount={filtered.activeFilterCount}
@@ -163,7 +255,18 @@ export const TransferInboundListScreen: React.FC<ModuleRouteRendererProps> = ({
 
       {/* Main Scrollable List / Empty State */}
       <main className="flex-1 bg-[#F9FAFB] px-[16px] py-[16px]">
-        {!hasAnyWarehouseReceipts ? (
+        {epcLookup.activeLookup && visibleMatchCount === 0 ? (
+          <EpcLookupEmptyStateCard
+            lookupResult={epcLookup.activeLookup}
+            totalModuleMatchCount={
+              epcLookup.activeLookup.matchedDocumentIds.length
+            }
+            onClearLookup={epcLookup.clearLookup}
+            onRevealAllMatched={handleRevealAllEpcMatches}
+            onRetryLookup={epcLookup.retryLookup}
+            onRescanEpc={epcLookup.openScanner}
+          />
+        ) : !hasAnyWarehouseReceipts ? (
           <div className="py-[56px] px-[20px] flex flex-col items-center text-center">
             <div className="w-[72px] h-[72px] rounded-full bg-[#F3F4F6] flex items-center justify-center">
               <Package size={36} className="text-[#99A1AF]" strokeWidth={1.6} />
@@ -175,7 +278,7 @@ export const TransferInboundListScreen: React.FC<ModuleRouteRendererProps> = ({
               Hãy tạo phiếu chuyển hàng bạn nhé !
             </p>
           </div>
-        ) : filtered.items.length === 0 && filtered.cancelledAttempts.length === 0 ? (
+        ) : visibleMatchCount === 0 ? (
           <div className="py-[48px] px-[20px] flex flex-col items-center text-center">
             <div className="w-[64px] h-[64px] rounded-full bg-[#F3F4F6] flex items-center justify-center">
               <Package size={30} className="text-[#99A1AF]" strokeWidth={1.6} />
@@ -262,6 +365,15 @@ export const TransferInboundListScreen: React.FC<ModuleRouteRendererProps> = ({
         onClose={() => setFilterSheetOpen(false)}
         onApply={setAppliedFilters}
         onReset={resetFilters}
+      />
+
+      <SingleEpcLookupScannerModal
+        open={epcLookup.scannerOpen}
+        moduleKey="P2_TRANSFER_IN"
+        warehouseName={activeWarehouse.name}
+        sampleCandidates={epcLookup.sampleCandidates}
+        onCaptureSingleEpc={epcLookup.executeSingleEpcCapture}
+        onCancel={epcLookup.closeScanner}
       />
 
       {/* Transient Toast */}

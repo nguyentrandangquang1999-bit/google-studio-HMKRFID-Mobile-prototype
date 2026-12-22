@@ -58,8 +58,8 @@ console.log('=== PHASE 08 — CROSS-MODULE SKU CARD UPPER-RIGHT CHEVRON TESTS ==
   const matches = p3Panel.match(/data-sku-card-chevron="upper-right"/g) ?? [];
   assert.equal(
     matches.length,
-    2,
-    'P3 LocationTransferResultPanel must render upper-right ChevronRight on both Valid and Invalid SKU cards'
+    3,
+    'P3 LocationTransferResultPanel must render upper-right ChevronRight on Unscanned, Valid, and Invalid drill-down SKU cards'
   );
   assert.equal(
     p3Panel.includes('<span>{group.validCount} EPC</span>\n                        <ChevronRight'),
